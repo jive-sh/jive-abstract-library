@@ -70,6 +70,9 @@ export class OSPlatformImpl extends implementing(libraryModules.OSPlatform) impl
         const proc = Bun.spawn([
           "bun", "build",
           "--compile",
+          // A compiled command resolves a package it imports from disk at run time (jive importing an abstract's
+          // create code) only when it may read package.json files then, which Bun leaves off by default.
+          "--compile-autoload-package-json",
           "--target", input.target,
           "--outfile", input.outfile,
           "--root", input.root,

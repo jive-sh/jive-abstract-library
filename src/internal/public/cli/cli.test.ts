@@ -57,6 +57,15 @@ const jive = Cli.make("jive", {
   provision: {
     package: Cli.command({ *run() {} }),
   },
+  make: Cli.passThroughCommand({
+    description: "Make something of a kind",
+    *run() {},
+    *complete({ typed, current }) {
+      if (typed.length === 0) return yield* (yield* Repos).orgs();
+      if (typed[0] === "offline") return yield* Effect.die(new Error("no kinds"));
+      return current.startsWith("--") ? ["--name", "--license"] : ["MIT", "Apache-2.0"];
+    },
+  }),
   ssh: Cli.passThroughCommand({
     description: "Run ssh with these words",
     *run({ args }) { yield* (yield* Repos).load({ org: "ssh", repo: JSON.stringify(args), shallow: false, branch: Option.none() }); },
@@ -203,6 +212,7 @@ describe("help and version", () => {
       "",
       "Commands:",
       "  load        Clone a repo into the workspace",
+      "  make        Make something of a kind",
       "  provision",
       "  ssh         Run ssh with these words",
       "",
@@ -264,7 +274,7 @@ describe("Tab completion (--compgen)", () => {
   };
 
   test("offers a group's subcommands with their descriptions", async () => {
-    expect((await completes("")).lines).toEqual(["load\tClone a repo into the workspace", "provision", "ssh\tRun ssh with these words"]);
+    expect((await completes("")).lines).toEqual(["load\tClone a repo into the workspace", "make\tMake something of a kind", "provision", "ssh\tRun ssh with these words"]);
     expect((await completes("pro")).lines).toEqual(["provision"]);
     expect((await completes("provision", "")).lines).toEqual(["package"]);
   });
@@ -321,6 +331,24 @@ describe("Tab completion (--compgen)", () => {
     ));
     expect(stdout.join("")).toBe("x\n");
     expect(logged).toEqual([]);
+  });
+});
+
+describe("Tab completion of a pass-through command that says what its words may be", () => {
+  const candidates = async (...words: ReadonlyArray<string>) => (await invoke(["--compgen", "make", ...words])).stdout.split("\n").filter((line) => line !== "");
+
+  test("offers what it lists for the words typed before the cursor, that start with the word being typed", async () => {
+    expect(await candidates("")).toEqual(["chaine-dance", "jive-sh"]);
+    expect(await candidates("j")).toEqual(["jive-sh"]);
+    expect(await candidates("widget", "")).toEqual(["MIT", "Apache-2.0"]);
+    expect(await candidates("widget", "--")).toEqual(["--name", "--license"]);
+    expect(await candidates("widget", "--l")).toEqual(["--license"]);
+  });
+
+  test("offers nothing, and says why, when its listing fails", async () => {
+    const { stdout, stderr } = await invoke(["--compgen", "make", "offline", ""]);
+    expect(stdout).toBe("");
+    expect(stderr).toContain("could not list choices: no kinds");
   });
 });
 

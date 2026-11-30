@@ -59,8 +59,11 @@ export function complete(cli: Cli<any, any>, words: ReadonlyArray<string>): Effe
 }
 
 function completeCommand(command: Command<any, any, any>, typed: ReadonlyArray<string>, current: string): Effect.Effect<Completion, never, any> {
-  // What the words mean is up to the program it runs.
-  if (command.passesWordsThrough) return Effect.succeed(NOTHING);
+  // What the words mean is up to the program it runs, so only the command can say what they may be.
+  if (command.passesWordsThrough) {
+    const { completeWords } = command;
+    return Option.isSome(completeWords) ? fromChoices(() => completeWords.value({ typed, current })) : Effect.succeed(NOTHING);
+  }
   const flags: FlagSet = command.flags;
   const given = new Set<string>();
   for (let i = 0; i < typed.length; i++) {

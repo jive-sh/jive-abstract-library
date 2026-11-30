@@ -10,6 +10,14 @@ import { Effect, Option } from "effect";
  * inferred from what it yields and carried up the tree to `Cli.run`'s type.
  */
 
+/** What a pass-through command's `complete` is given: the words typed after the command, and the one the cursor is on. */
+export interface PassThroughWords {
+  /** The words before the cursor's, each exactly as typed. */
+  readonly typed: ReadonlyArray<string>;
+  /** The word the cursor is on, "" right after a space. */
+  readonly current: string;
+}
+
 /** Any effect a generator may yield. */
 type AnyEffect = Effect.Effect<any, any, any>;
 
@@ -62,6 +70,8 @@ export class Command<Flags extends FlagSet, E, R> {
     readonly flags: Flags,
     readonly run: (input: CommandInput<Flags>) => Generator<AnyEffect, void, never>,
     readonly passesWordsThrough: boolean,
+    /** What Tab offers after a `passThroughCommand`, when it says. */
+    readonly completeWords: Option.Option<(words: PassThroughWords) => ReturnType<ListChoices>> = Option.none(),
   ) {}
 }
 
@@ -141,17 +151,21 @@ export function command<const Flags extends FlagSet = {}, Eff extends AnyEffect 
 /**
  * A command that runs another program with the words typed after it, exactly as typed: `-p 2222`, `--` and any other
  * flag are the program's, so it declares no flags of its own. Only `--help` or `-h` as the first word shows the
- * command's own help; anywhere after that it goes to the program too.
+ * command's own help; anywhere after that it goes to the program too. With `complete`, Tab after the command offers what it
+ * lists that starts with the word being typed; without, Tab offers nothing.
  */
-export function passThroughCommand<Eff extends AnyEffect = never>(options: {
+export function passThroughCommand<Eff extends AnyEffect = never, CompleteEff extends AnyEffect = never>(options: {
   readonly description?: string;
   run(input: { readonly args: ReadonlyArray<string> }): Generator<Eff, void, never>;
-}): Command<{}, ErrorOf<NoInfer<Eff>>, ServicesOf<NoInfer<Eff>>> {
+  complete?(words: PassThroughWords): Generator<CompleteEff, ReadonlyArray<string>, never>;
+}): Command<{}, ErrorOf<NoInfer<Eff>>, ServicesOf<NoInfer<Eff>> | ServicesOf<NoInfer<CompleteEff>>> {
+  const { complete } = options;
   return new Command(
     Option.fromUndefinedOr(options.description),
     {},
     ({ args }) => options.run({ args }),
     true,
+    complete === undefined ? Option.none() : Option.some((words) => complete.call(options, words)),
   );
 }
 

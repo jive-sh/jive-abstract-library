@@ -88,8 +88,9 @@ Every field is required: the schema is how an author finds out what can be confi
   build fails, naming each entry, on one that is reserved, doesn't exist, isn't written from the package root, or is
   listed twice.
 - **`provisionWithJive`**: `null` to publish to npm directly, or `{"serverUrl": "https://api.jive.sh"}` to have each
-  deploy sign in to that Jive server with the job's GitHub OIDC token and ask it to provision the package right
-  before publishing. The deploy publishes nothing if Jive refuses.
+  deploy provision the package through its organization's signed GitHub Actions gate before publishing. A refusal
+  stops the release. A publishing wrapper that supplies no provisioning configuration can opt in on its deploy
+  hook with `JIVE_PROVISION_NPM=organization`.
 
 `files`, `exports` and `repository` are refused in a source `package.json`: the build writes them.
 

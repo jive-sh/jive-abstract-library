@@ -8,8 +8,8 @@ import { publishPackage } from "./release";
 
 /**
  * publishPackage when Jive refuses to provision the package: the refusal must stop it before anything is packed or
- * published. Provisioning runs the jive CLI (`bun x @jive-sh/jive@… login --cicd`, then `… provision …`), so a fake
- * `bun` first on PATH stands in for it: it records each command, signs in, and refuses the provision. publishPackage
+ * published. Provisioning runs the jive CLI (`bun x @jive-sh/jive@… provision …`), so a fake
+ * `bun` first on PATH stands in for it: it records the command and refuses the provision. publishPackage
  * composes its own layer, as every abstract calling it does, so the fake is reached through the environment.
  */
 
@@ -33,14 +33,22 @@ const registry = Bun.serve({
 });
 
 const originalPath = process.env["PATH"];
-afterEach(() => { process.env["PATH"] = originalPath; });
+const originalOptIn = process.env["JIVE_PROVISION_NPM"];
+afterEach(() => {
+  process.env["PATH"] = originalPath;
+  if (originalOptIn === undefined) delete process.env["JIVE_PROVISION_NPM"];
+  else process.env["JIVE_PROVISION_NPM"] = originalOptIn;
+});
 afterAll(() => {
   registry.stop(true);
   rmSync(scratch, { recursive: true, force: true });
 });
 
-test("a package Jive refuses is neither packed nor published", async () => {
+test.each(["manifest", "wrapper opt-in"] as const)("a package Jive refuses is neither packed nor published (%s)", async (optIn) => {
   process.env["PATH"] = `${fakeBin}${delimiter}${originalPath}`;
+  if (optIn === "wrapper opt-in") process.env["JIVE_PROVISION_NPM"] = "organization";
+  else delete process.env["JIVE_PROVISION_NPM"];
+  writeFileSync(commandLog, "");
   const packageDir = mkdtempSync(join(scratch, "package-"));
   const outDir = mkdtempSync(join(scratch, "out-"));
   // The package publishes to this fake, so even a publishPackage that skipped Jive could never reach npm.
@@ -55,13 +63,12 @@ test("a package Jive refuses is neither packed nor published", async () => {
     outDir,
     version: "1.0.0",
     distTag: "latest",
-    provisionWithJive: Option.some({ serverUrl: "https://api.jive.sh" }),
+    provisionWithJive: optIn === "manifest" ? Option.some({ serverUrl: "https://api.jive.sh" }) : Option.none(),
   })));
 
   expect(Result.isFailure(result) && result.failure).toContain("could not provision @test/client");
   expect(Result.isFailure(result) && result.failure).toContain("nothing was published");
   expect(readFileSync(commandLog, "utf8").trim().split("\n")).toEqual([
-    `x ${JIVE_CLI_PACKAGE} login --cicd`,
     `x ${JIVE_CLI_PACKAGE} provision connector-package-registry @test/client --instance {"packageName":"@test/client"}`,
   ]);
   expect(registryRequests).toBe(0);

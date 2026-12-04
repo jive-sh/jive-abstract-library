@@ -7,9 +7,8 @@ export interface ProvisionPackageInput {
 /** Jive, reached as the pipeline job this process runs in. */
 export interface IJiveServer {
   /**
-   * Signs this job in to Jive (`jive login --cicd`), then makes sure the package exists and this job's workflow may
-   * publish it (`jive provision connector-package-registry <name>`). A refusal, an outside system needing a person,
-   * or a failure of either command fails with jive's reason: the caller must not publish.
+   * Makes sure the package exists and the signed job may publish it
+   * (`jive provision connector-package-registry <name>`). A refusal fails the deploy before publish.
    */
   provisionPackage(input: ProvisionPackageInput): EffectGen<void, string>;
 }

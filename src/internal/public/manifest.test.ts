@@ -127,7 +127,7 @@ describe("provisionWithJive", () => {
     const document = JsonSchema.toDocumentDraft07(Schema.toJsonSchemaDocument(makePackageJsonSchema({ daemonNames: [], copyablePaths: [] })));
     const node = (document.schema as any).properties.jive.properties.library;
     expect(node.required).toContain("provisionWithJive");
-    expect(JSON.stringify(node.properties.provisionWithJive)).toContain("packages.provision");
+    expect(JSON.stringify(node.properties.provisionWithJive)).toContain("its organization server with GitHub OIDC");
     expect(JSON.stringify(node.properties.provisionWithJive)).toContain("The Jive server deployment's URL");
   });
 });

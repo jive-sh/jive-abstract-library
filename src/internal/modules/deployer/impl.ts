@@ -5,6 +5,7 @@ import { isEnvironment, LOCAL_ENVIRONMENT, type ProvisionWithJive } from "../../
 import { LOCAL_ALIAS_SUFFIX, OUTDIR, POSTINSTALL_SCRIPT, REPAIR_ONLY_FLAG } from "../../common/constants";
 import type { DeployPlan } from "../../public/deploy-plan";
 import { libraryModules } from "../index";
+import { organizationNpmOptIn } from "../jive-server/impl";
 import { BASE_PACKAGE_DIR, PLATFORMS } from "../builder/interface";
 import type { PackedTarball } from "../npm/interface";
 import type { DeployInput, IDeployer, PlanInput } from "./interface";
@@ -135,7 +136,7 @@ export class DeployerImpl extends implementing(libraryModules.Deployer)
 
     const unpublished = yield* this.platformPackagesToPublish({ name, registry, platformPackages, tarballOf });
 
-    if (Option.isSome(provisionWithJive)) {
+    if (Option.isSome(provisionWithJive) || organizationNpmOptIn()) {
       yield* this.dependencies.JiveServer.provisionPackage({ packageName: name });
     }
 

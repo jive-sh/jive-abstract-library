@@ -28,23 +28,18 @@ function provision(exitCodes: ReadonlyArray<number>) {
   return { outcome, commands };
 }
 
-test("signs the job in with jive login --cicd, then provisions the package by kind, naming no registry", async () => {
-  const { outcome, commands } = provision([0, 0]);
+test("provisions the package through the publishing job's organization, without a main-server session", async () => {
+  const { outcome, commands } = provision([0]);
   expect(Result.isSuccess(await outcome)).toBe(true);
   expect(commands).toEqual([
-    ["bun", "x", JIVE_CLI_PACKAGE, "login", "--cicd"],
     ["bun", "x", JIVE_CLI_PACKAGE, "provision", "connector-package-registry", "@acme/widget", "--instance", '{"packageName":"@acme/widget"}'],
   ]);
 });
 
-test("a failed sign-in stops before provisioning, and the deploy publishes nothing", async () => {
+test("a refused provisioning fails the deploy before publishing", async () => {
   const { outcome, commands } = provision([1]);
   const result = await outcome;
   expect(Result.isFailure(result) && result.failure).toContain("nothing was published");
-  expect(commands.length).toBe(1);
-});
-
-test("a refused provisioning fails the deploy", async () => {
-  const result = await provision([0, 1]).outcome;
   expect(Result.isFailure(result) && result.failure).toContain("could not provision @acme/widget");
+  expect(commands.length).toBe(1);
 });

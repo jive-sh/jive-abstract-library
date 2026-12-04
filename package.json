@@ -2,8 +2,12 @@
   "$schema": "./package.schema.json",
   "license": "MIT",
   "name": "jive-abstract-library",
-  "version": "0.17.0",
+  "version": "0.17.1",
   "type": "module",
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "peerDependencies": {
     "effect": "^4.0.0",
     "typescript": "^5.9.3"
@@ -43,9 +47,7 @@
       },
       "runsOnPullRequests": true,
       "runsOn": "ubuntu-latest",
-      "requiredSecrets": [
-        "NPM_TOKEN"
-      ]
+      "requiredSecrets": []
     },
     "library": {
       "daemons": [],
@@ -53,7 +55,9 @@
         "README.md",
         "tsconfig.json"
       ],
-      "provisionWithJive": null
+      "provisionWithJive": {
+        "serverUrl": "https://api.jive.sh"
+      }
     },
     "abstract": {
       "replacements": {

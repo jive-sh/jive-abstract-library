@@ -6,7 +6,7 @@ import type { DeployPlan } from "./deploy-plan";
 import type { ProvisionWithJive } from "./manifest";
 import { resolve } from "node:path";
 import { libraryModules } from "../modules";
-import { JiveCliProvisioningImpl } from "../modules/jive-server/impl";
+import { JiveCliProvisioningImpl, organizationNpmOptIn } from "../modules/jive-server/impl";
 import { NpmImpl } from "../modules/npm/impl";
 import { OSPlatformImpl } from "../modules/os-platform/impl";
 import { baseDistTag, baseVersion } from "../modules/deployer/versions";
@@ -105,7 +105,7 @@ export function publishPackage(target: ReleaseTarget): Effect.Effect<void, strin
         return yield* Effect.fail(`${manifestPath} has no name`);
       }
 
-      if (Option.isSome(target.provisionWithJive)) {
+      if (Option.isSome(target.provisionWithJive) || organizationNpmOptIn()) {
         yield* (yield* libraryModules.JiveServer).provisionPackage({ packageName: name });
       }
       yield* Effect.log(`Packing ${target.version}`);

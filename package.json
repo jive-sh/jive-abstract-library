@@ -29,7 +29,7 @@
     "jive:cicd:audit": "tsc --noEmit -p tsconfig.json && bun test",
     "jive:cicd:deploy:plan": "jive-library cicd deploy-plan",
     "jive:cicd:upload-artifacts": "jive-library cicd upload-artifacts",
-    "jive:cicd:deploy": "bun scripts/check-npm-trust.ts",
+    "jive:cicd:deploy": "JIVE_ORGANIZATION=jive-sh bun src/entrypoints/jive-library.ts cicd deploy",
     "dev": "bun src/entrypoints/jive-library.ts dev",
     "platform-download-times": "bun scripts/platform-download-times.ts"
   },

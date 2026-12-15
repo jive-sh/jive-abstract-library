@@ -1,11 +1,27 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { CLI_CMD_NAME, NODE_MODULES_DIR, OUTDIR } from "../../common/constants";
+import { platformBinaryFile } from "../../modules/builder/impl";
+import { PLATFORMS } from "../../modules/builder/interface";
 
-const ENTRYPOINT = resolve(import.meta.dir, "../../../entrypoints/jive-library.ts");
+const PACKAGE_ROOT = resolve(import.meta.dir, "../../../..");
+const ENTRYPOINT = resolve(PACKAGE_ROOT, "src/entrypoints/jive-library.ts");
+
+/** How the hook is started: from this package's source, or as the binary its build compiled for this machine, which a consumer's `jive-library` runs. */
+interface Launch {
+  readonly cmd: ReadonlyArray<string>;
+  readonly argv0: string;
+}
+const FROM_SOURCE: Launch = { cmd: ["bun", ENTRYPOINT, "cicd", "audit"], argv0: "bun" };
+const hostPlatform = PLATFORMS.find((platform) => platform.os === process.platform && platform.cpu === process.arch);
+const compiledBinary = hostPlatform === undefined ? undefined : resolve(PACKAGE_ROOT, OUTDIR, hostPlatform.id, platformBinaryFile(hostPlatform));
+const compiled = compiledBinary !== undefined && existsSync(compiledBinary);
+if (!compiled && process.env["CI"] !== undefined) throw new Error(`${compiledBinary} is missing: CI runs the build before this test`);
+
 /** This package's own dependencies, which give the package under audit its `tsc` and Bun's types. */
-const NODE_MODULES = resolve(import.meta.dir, "../../../../node_modules");
+const NODE_MODULES = resolve(PACKAGE_ROOT, NODE_MODULES_DIR);
 
 /** GitHub's run history as the fake API serves it: the commit the last passed run tested, if any. */
 let lastPassedCommit: string | null = null;
@@ -56,11 +72,12 @@ function makePackage(): { readonly dir: string; readonly firstCommit: string } {
 }
 
 /** Runs the `audit` hook in `dir` as a GitHub Actions push run of `main` would, with the fake API as GitHub's. */
-async function audit(dir: string) {
+async function audit(input: { readonly dir: string; readonly launch: Launch }) {
   const { GITHUB_TOKEN: _token, ...env } = process.env;
   // Async spawn: the fake API is served from this process, so a synchronous spawn would block it.
-  const child = Bun.spawn(["bun", ENTRYPOINT, "cicd", "audit"], {
-    cwd: dir,
+  const child = Bun.spawn([...input.launch.cmd], {
+    argv0: input.launch.argv0,
+    cwd: input.dir,
     env: {
       ...env,
       GITHUB_ACTIONS: "true",
@@ -81,7 +98,7 @@ async function audit(dir: string) {
 test("runs only the tests that import a file changed since the last passed run", async () => {
   const { dir, firstCommit } = makePackage();
   lastPassedCommit = firstCommit;
-  const { output, exitCode } = await audit(dir);
+  const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
   expect(output).toContain(`1 file(s) changed since ${firstCommit}, which the last passed run https://github.com/o/r/actions/runs/1 tested:\n  src/a.ts`);
   expect(output).toContain("Running the 1 of 2 test files that depend on a changed file:\n  src/a.test.ts");
@@ -91,7 +108,7 @@ test("runs only the tests that import a file changed since the last passed run",
 test("runs every test when no run has passed on the branch", async () => {
   const { dir } = makePackage();
   lastPassedCommit = null;
-  const { output, exitCode } = await audit(dir);
+  const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
   expect(output).toContain("Running every test file: there is no passed run to compare with: no push run of pipeline.yml has passed on main in o/r");
   expect(output).toContain("Ran 2 tests across 2 files.");
@@ -101,7 +118,7 @@ test("fails on a type error before running any test", async () => {
   const { dir, firstCommit } = makePackage();
   lastPassedCommit = firstCommit;
   writeFileSync(join(dir, "src", "b.ts"), "export const b: number = \"two\";\n");
-  const { output, exitCode } = await audit(dir);
+  const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
   expect(output).toContain("✗ tsc exited");
   expect(output).not.toContain("Running");
@@ -112,7 +129,17 @@ test("fails when a selected test fails", async () => {
   lastPassedCommit = firstCommit;
   writeFileSync(join(dir, "src", "a.ts"), "export const a: number = -1;\n");
   git({ cwd: dir, args: ["commit", "--quiet", "-am", "third"] });
-  const { output, exitCode } = await audit(dir);
+  const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
   expect(output).toContain("✗ bun test exited 1");
+}, 60_000);
+
+test.skipIf(!compiled)("the binary the build compiled, which a consumer runs, runs only the tests a change affects", async () => {
+  const { dir, firstCommit } = makePackage();
+  lastPassedCommit = firstCommit;
+  // The multi-call binary runs the command it is invoked as.
+  const { output, exitCode } = await audit({ dir, launch: { cmd: [compiledBinary ?? "", "cicd", "audit"], argv0: CLI_CMD_NAME } });
+  expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+  expect(output).toContain("Running the 1 of 2 test files that depend on a changed file:\n  src/a.test.ts");
+  expect(output).toContain("Ran 1 test across 1 file.");
 }, 60_000);

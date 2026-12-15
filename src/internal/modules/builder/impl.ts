@@ -458,7 +458,7 @@ function platformAliasName(context: BuildContext, platform: Platform): string {
   return `${context.packageJson.name}-${platform.id}`;
 }
 
-function platformBinaryFile(platform: Platform): string {
+export function platformBinaryFile(platform: Platform): string {
   return platform.os === "win32" ? `${MULTI_CALL_BINARY}${WINDOWS_EXECUTABLE_SUFFIX}` : MULTI_CALL_BINARY;
 }
 

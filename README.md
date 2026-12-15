@@ -163,8 +163,8 @@ helpers (`releaseVersion`, `planNpmRelease`, `publishPackage`).
 
 ```sh
 bun install
+bun run jive:cicd:audit   # type check and tests
 bun run jive:cicd:build   # dist/base and the platform packages, a local install, then the template step
-bun run jive:cicd:audit   # type check and tests, with the jive-library the build installed
 ```
 
 This package builds itself from source, then runs `jive-abstraction build-template` from its devDependency on

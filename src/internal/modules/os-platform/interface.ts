@@ -31,7 +31,10 @@ export interface ProcessResult {
 }
 
 export interface IOSPlatform {
-  /** Runs a host process to completion with explicit stdio behavior. */
+  /**
+   * Runs a host process to completion with explicit stdio behavior. Interrupting it sends the process SIGTERM, then
+   * SIGKILL if it is still running 5 seconds later, and finishes only once the process has exited.
+   */
   spawnProcess(input: SpawnProcessInput): EffectGen<ProcessResult, string>;
   /**
    * Runs a process in a session and process group of its own and waits for it to exit, returning its exit

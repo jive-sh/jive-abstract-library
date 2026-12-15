@@ -8,14 +8,17 @@ import type {
   DetachedProcessInput,
   IOSPlatform,
   ProcessResult,
+  ProcessStdio,
   SpawnProcessInput,
 } from "./interface";
 
 export class OSPlatformImpl extends implementing(libraryModules.OSPlatform) implements IOSPlatform {
   *spawnProcess(input: SpawnProcessInput): EffectGen<ProcessResult, string> {
-    return yield* Effect.tryPromise({
-      try: async () => {
-        const proc = Bun.spawn([input.command, ...(input.args ?? [])], {
+    const failed = (e: unknown) => `Failed to run ${input.command}: ${e instanceof Error ? e.message : String(e)}`;
+    return yield* Effect.callback<ProcessResult, string>((resume) => {
+      let proc: Bun.Subprocess<ProcessStdio, ProcessStdio, ProcessStdio>;
+      try {
+        proc = Bun.spawn([input.command, ...(input.args ?? [])], {
           ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
           // Bun's default is the environment this process started with, not what `process.env` holds now.
           env: input.env ?? process.env,
@@ -24,14 +27,21 @@ export class OSPlatformImpl extends implementing(libraryModules.OSPlatform) impl
           stderr: input.stderr ?? "pipe",
           ...(input.timeoutMs === undefined ? {} : { timeout: input.timeoutMs }),
         });
-        const [exitCode, stdout, stderr] = await Promise.all([
-          proc.exited,
-          proc.stdout ? new Response(proc.stdout).text() : Promise.resolve(""),
-          proc.stderr ? new Response(proc.stderr).text() : Promise.resolve(""),
-        ]);
-        return { exitCode, stdout, stderr };
-      },
-      catch: (e) => `Failed to run ${input.command}: ${e instanceof Error ? e.message : String(e)}`,
+      } catch (e) {
+        resume(Effect.fail(failed(e)));
+        return;
+      }
+      const running = proc;
+      Promise.all([
+        running.exited,
+        running.stdout instanceof ReadableStream ? new Response(running.stdout).text() : Promise.resolve(""),
+        running.stderr instanceof ReadableStream ? new Response(running.stderr).text() : Promise.resolve(""),
+      ]).then(
+        ([exitCode, stdout, stderr]) => resume(Effect.succeed({ exitCode, stdout, stderr })),
+        (e) => resume(Effect.fail(failed(e))),
+      );
+      // Runs when the caller is interrupted, which finishes only once this resolves, so the process is gone by then.
+      return Effect.promise(() => stopProcess(running));
     });
   }
 
@@ -126,6 +136,21 @@ export class OSPlatformImpl extends implementing(libraryModules.OSPlatform) impl
     // the installer made in the package's bin directory — exactly what its registration recorded.
     return yield* Effect.sync(() => process.execPath);
   }
+}
+
+/**
+ * How long an interrupted `spawnProcess` waits after SIGTERM before it sends SIGKILL. Only a process that ignores or
+ * hangs on SIGTERM keeps its caller waiting this long, so it is short, while still giving a process that handles
+ * SIGTERM time to clean up before it exits.
+ */
+export const PROCESS_STOP_GRACE_MS = 5_000;
+
+/** Sends SIGTERM, then SIGKILL if the process is still running after the grace period, and resolves once it has exited. */
+async function stopProcess(proc: { readonly exited: Promise<number>; kill(signal: NodeJS.Signals): void }): Promise<void> {
+  proc.kill("SIGTERM");
+  const forceKill = setTimeout(() => proc.kill("SIGKILL"), PROCESS_STOP_GRACE_MS);
+  await proc.exited;
+  clearTimeout(forceKill);
 }
 
 /** `detached` gives the child its own session (setsid), and with it its own process group. */

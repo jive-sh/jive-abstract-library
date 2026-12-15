@@ -1,0 +1,89 @@
+import { afterAll, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Effect, Layer, Option, pipe } from "effect";
+import { effunct, type EffectGen } from "effective-modules";
+import { libraryModules } from "../index";
+import { OSPlatformImpl } from "../os-platform/impl";
+import type { SpawnProcessInput } from "../os-platform/interface";
+import { GitImpl } from "./impl";
+import type { IGit } from "./interface";
+
+const repositories: string[] = [];
+afterAll(() => repositories.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
+
+/** Runs git in `cwd` as a committer of its own, so a machine with no git identity can commit. */
+function git(input: { readonly cwd: string; readonly args: ReadonlyArray<string> }): string {
+  const result = Bun.spawnSync(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", ...input.args], { cwd: input.cwd });
+  if (result.exitCode !== 0) throw new Error(`git ${input.args.join(" ")}: ${result.stderr.toString()}`);
+  return result.stdout.toString().trim();
+}
+
+/** A repository with `package/` holding a.ts, b.ts and c.ts in its first commit, and its second commit's changes. */
+function makeRepository(): { readonly root: string; readonly packageDir: string; readonly firstCommit: string } {
+  const root = mkdtempSync(join(tmpdir(), "git-impl-"));
+  repositories.push(root);
+  const packageDir = join(root, "package");
+  mkdirSync(join(packageDir, "src"), { recursive: true });
+  git({ cwd: root, args: ["init", "--quiet"] });
+  for (const file of ["a.ts", "b.ts", "c.ts"]) writeFileSync(join(packageDir, "src", file), `export const ${file[0]} = 1;\n`);
+  writeFileSync(join(root, "outside.ts"), "export {};\n");
+  git({ cwd: root, args: ["add", "."] });
+  git({ cwd: root, args: ["commit", "--quiet", "-m", "first"] });
+  const firstCommit = git({ cwd: root, args: ["rev-parse", "HEAD"] });
+
+  writeFileSync(join(packageDir, "src", "a.ts"), "export const a = 2;\n");
+  git({ cwd: root, args: ["mv", "package/src/b.ts", "package/src/renamed b.ts"] });
+  writeFileSync(join(root, "outside.ts"), "export const changed = true;\n");
+  git({ cwd: root, args: ["commit", "--quiet", "-am", "second"] });
+  // Left uncommitted: what a build writes to the working tree is not part of the commit.
+  writeFileSync(join(packageDir, "src", "c.ts"), "export const c = 3;\n");
+  return { root, packageDir, firstCommit };
+}
+
+/** Runs `use` against the Git module with git run in `cwd`, as the package's own process would be. */
+function withGit<A>(input: { readonly cwd: string; readonly use: (git: IGit) => EffectGen<A, string> }): Promise<A> {
+  const real = new OSPlatformImpl();
+  const osPlatform = OSPlatformImpl.mockLayer({
+    *spawnProcess(spawn: SpawnProcessInput) {
+      return yield* real.spawnProcess({ ...spawn, cwd: input.cwd });
+    },
+  });
+  return Effect.runPromise(pipe(
+    effunct(function* () {
+      return yield* input.use(yield* libraryModules.Git);
+    })(),
+    Effect.provide(pipe(GitImpl.Layer, Layer.provideMerge(osPlatform))),
+  ));
+}
+
+test("lists the files git tracks under the current directory, from it", async () => {
+  const { packageDir } = makeRepository();
+  expect(await withGit({ cwd: packageDir, use: (git) => git.listTrackedFiles() }))
+    .toEqual(["src/a.ts", "src/c.ts", "src/renamed b.ts"]);
+});
+
+test("lists the files under the current directory that a commit changed since, a rename as both its paths", async () => {
+  const { packageDir, firstCommit } = makeRepository();
+  expect(await withGit({ cwd: packageDir, use: (git) => git.listFilesChangedSince(firstCommit) }))
+    .toEqual(Option.some(["src/a.ts", "src/b.ts", "src/renamed b.ts"]));
+});
+
+test("fetches the commit from origin when a shallow clone lacks it", async () => {
+  const { root, firstCommit } = makeRepository();
+  git({ cwd: root, args: ["config", "uploadpack.allowAnySHA1InWant", "true"] });
+  const cloneParent = mkdtempSync(join(tmpdir(), "git-impl-clone-"));
+  repositories.push(cloneParent);
+  git({ cwd: cloneParent, args: ["clone", "--quiet", "--depth=1", `file://${root}`, "clone"] });
+  const clonedPackage = join(cloneParent, "clone", "package");
+  expect(Bun.spawnSync(["git", "cat-file", "-e", `${firstCommit}^{commit}`], { cwd: clonedPackage }).exitCode).not.toBe(0);
+  expect(await withGit({ cwd: clonedPackage, use: (git) => git.listFilesChangedSince(firstCommit) }))
+    .toEqual(Option.some(["src/a.ts", "src/b.ts", "src/renamed b.ts"]));
+});
+
+test("is none for a commit origin can't supply", async () => {
+  const { packageDir } = makeRepository();
+  expect(await withGit({ cwd: packageDir, use: (git) => git.listFilesChangedSince("0123456789abcdef0123456789abcdef01234567") }))
+    .toEqual(Option.none());
+});

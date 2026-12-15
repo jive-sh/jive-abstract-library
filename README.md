@@ -6,6 +6,8 @@ configuration of its own:
 
 - a build that type-checks and emits its TypeScript, compiles each of its commands into a standalone binary for
   macOS, Linux and Windows, and lays the result out as npm packages;
+- an audit that type-checks it and runs the test files that import a file changed since its branch last passed
+  ([which tests the audit runs](#which-tests-the-audit-runs));
 - a publish to npm on every push to a branch it deploys, skipped when that version is already on the registry;
 - a JSON Schema for the `jive` block of its `package.json`, so an editor completes and checks it;
 - one strict `tsconfig.json` shared with every other package built with this abstract.
@@ -23,7 +25,7 @@ configuration of its own:
   "scripts": {
     "jive:cicd:get-config": "jive-library cicd get-config",
     "jive:cicd:build": "jive-library cicd build",
-    "jive:cicd:audit": "tsc --noEmit -p tsconfig.json && bun test src",
+    "jive:cicd:audit": "jive-library cicd audit",
     "jive:cicd:deploy:plan": "jive-library cicd deploy-plan",
     "jive:cicd:upload-artifacts": "jive-library cicd upload-artifacts",
     "jive:cicd:deploy": "jive-library cicd deploy",
@@ -65,13 +67,46 @@ Jive's reusable pipeline runs each `jive:cicd:*` script with no arguments
 | --- | --- |
 | `get-config` | Prints the package's `jive` block, checked against the schema, as JSON on stdout |
 | `build` | Builds `dist/base` and one package per platform under `dist/`, writes `package.schema.json`, then installs the result on this machine, so the audit sees the package as a consumer would |
-| `audit` | Nothing; a package runs its own checks here (`tsc` and `bun test` above) |
+| `audit` | Type-checks the package with its own `tsc --noEmit -p tsconfig.json`, then runs `bun test` on the test files that depend on a file changed since the branch last passed ([below](#which-tests-the-audit-runs)) |
 | `deploy-plan` | Prints `{"deploy":false}` when npm already lists the environment's version, else `{"deploy":true,"url":"<its npm page>"}` |
 | `upload-artifacts` | Nothing; publishing happens in `deploy`, per environment |
 | `deploy` | Stamps the packages with the environment's version (bare on `latest`, a prerelease elsewhere), provisions the package with Jive when `provisionWithJive` says so, and publishes them under the environment's dist-tag |
 
 A push without a version bump publishes nothing: `deploy-plan` finds the version on npm. `jive-library dev` keeps
 `package.schema.json` current while `package.json` and `src` change.
+
+## Which tests the audit runs
+
+The audit type-checks the whole package, then runs only the test files whose result the changes since the branch
+last passed can alter:
+
+1. It asks GitHub's API for the newest push run of the same workflow that passed on the branch, and the commit that
+   run tested. Jive's pipeline gives the audit step the run's `GITHUB_TOKEN` for this; `tsc` and the tests don't get
+   it.
+2. `git diff` lists the files that differ between that commit and this one, after fetching that commit into the
+   shallow checkout.
+3. From those files it walks the dependency graph backwards to the test files (the names `bun test` finds) that
+   depend on any of them, directly or through other files, and passes them to `bun test`.
+
+A file depends on:
+
+- every module it imports, exports from, `import()`s or `require()`s, resolved by TypeScript's module resolution
+  with the package's own `tsconfig.json`, and followed through a workspace package's `node_modules` link to its
+  source. `import type` and `export type` are left out: they are erased before a test runs.
+- every tracked file or folder one of its strings names, from its own folder or from the package root: a test that
+  runs `bun src/entrypoints/cli.ts` depends on that entrypoint and everything it imports, and one that reads
+  `join(import.meta.dir, "fixtures", name)` depends on every file in `fixtures/`.
+
+Every test file runs when:
+
+- there is nothing to compare with: a pull request run (it builds a merge commit no earlier run tested), a run
+  outside GitHub Actions, a branch no push run has passed on yet, an API that doesn't answer, or a passed commit that
+  can no longer be fetched;
+- a `package.json`, lockfile, `bunfig.toml` or `tsconfig*.json` changed;
+- a test depends on a file with an import the graph can't follow: a computed `import(name)` or `require(name)`, or a
+  relative import of a file that isn't there.
+
+Its log names the passed run, the changed files and the test files it runs, or why it runs every one.
 
 ## The `library` block
 
@@ -128,8 +163,8 @@ helpers (`releaseVersion`, `planNpmRelease`, `publishPackage`).
 
 ```sh
 bun install
-bun run jive:cicd:audit   # type check and tests
 bun run jive:cicd:build   # dist/base and the platform packages, a local install, then the template step
+bun run jive:cicd:audit   # type check and tests, with the jive-library the build installed
 ```
 
 This package builds itself from source, then runs `jive-abstraction build-template` from its devDependency on

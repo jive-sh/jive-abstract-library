@@ -16,6 +16,7 @@ import {
   WORKDIR,
 } from "../../common/constants";
 import { COMMAND_LAUNCHER_SOURCE, POSTINSTALL_SOURCE } from "../../common/postinstall-script";
+import { typeScriptCompilerPath } from "../../common/typescript";
 import { COMPLETION_PROTOCOL, COMPLETION_PROTOCOL_FLAG } from "../../public/cli/parse";
 import { libraryModules } from "../index";
 import { BASE_PACKAGE_DIR, PLATFORMS, type BuildInput, type BuildResult, type IBuilder, type Platform } from "./interface";
@@ -241,7 +242,7 @@ export class BuilderImpl extends implementing(libraryModules.Builder)
     const tsconfigPath = resolve(context.rootDir, "tsconfig.json");
 
     const { os } = yield* this.dependencies.OSPlatform.getCurrentPlatform();
-    const tscPath = resolve(context.rootDir, "node_modules", ".bin", os === "win32" ? "tsc.cmd" : "tsc");
+    const tscPath = typeScriptCompilerPath({ rootDir: context.rootDir, os });
     if (!(yield* this.exists(tscPath))) {
       return yield* Effect.fail("TypeScript is required to emit library source. Install typescript as a devDependency.");
     }

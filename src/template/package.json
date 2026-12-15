@@ -8,7 +8,7 @@
   "scripts": {
     "jive:cicd:get-config": "jive-library cicd get-config",
     "jive:cicd:build": "jive-library cicd build",
-    "jive:cicd:audit": "tsc --noEmit -p tsconfig.json && bun test src",
+    "jive:cicd:audit": "jive-library cicd audit",
     "jive:cicd:deploy:plan": "jive-library cicd deploy-plan",
     "jive:cicd:upload-artifacts": "jive-library cicd upload-artifacts",
     "jive:cicd:deploy": "jive-library cicd deploy",
@@ -20,7 +20,7 @@
   },
   "devDependencies": {
     "@types/bun": "^1.4.4",
-    "jive-abstract-library": "0.17.2",
+    "jive-abstract-library": "0.18.0",
     "typescript": "^5.9.3"
   },
   "jive": {

@@ -1,10 +1,71 @@
-import { Effect } from "effect";
+import { Effect, Option } from "effect";
+import type { EffectGen } from "effective-modules";
+import { typeScriptCompilerPath } from "../../common/typescript";
 import { makeCicdCommand } from "../../common/command";
+import { libraryModules, type LibraryModules } from "../../modules";
+import { TestSelection } from "../../modules/test-selection/interface";
+
+type AuditModules = LibraryModules.OSPlatform | LibraryModules.Git | LibraryModules.PipelineHistory | LibraryModules.TestSelection;
+
+/** Type-checks the whole package, then runs the test files that depend on what changed since the branch last passed. */
+export function* typeCheckAndTestChanges(): EffectGen<void, string, AuditModules> {
+  const osPlatform = yield* libraryModules.OSPlatform;
+  const rootDir = yield* osPlatform.getCurrentDirectory();
+  const { os } = yield* osPlatform.getCurrentPlatform();
+  // The checks get this process's environment without the token the pipeline gives the audit to read its run history.
+  const { GITHUB_TOKEN: _runHistoryToken, ...checkEnv } = process.env;
+
+  const tscPath = typeScriptCompilerPath({ rootDir, os });
+  yield* Effect.log(`Type-checking with ${tscPath} --noEmit -p tsconfig.json`);
+  const typeCheck = yield* osPlatform.spawnProcess({
+    command: tscPath,
+    args: ["--noEmit", "-p", "tsconfig.json"],
+    env: checkEnv,
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  if (typeCheck.exitCode !== 0) return yield* Effect.fail(`tsc exited ${typeCheck.exitCode}`);
+
+  const selection = yield* selectTests();
+  if (selection._tag === "Affected" && selection.testFiles.length === 0) {
+    yield* Effect.log(`None of the ${selection.total} test files depends on a changed file, so no test runs`);
+    return;
+  }
+  yield* Effect.log(selection._tag === "Everything"
+    ? `Running every test file: ${selection.reason}`
+    : `Running the ${selection.testFiles.length} of ${selection.total} test files that depend on a changed file:\n  ${selection.testFiles.join("\n  ")}`);
+  const tests = yield* osPlatform.spawnProcess({
+    command: "bun",
+    // `bun test` takes an argument starting with ./ as a path, and any other as a filter on paths.
+    args: ["test", ...(selection._tag === "Everything" ? [] : selection.testFiles.map((file) => `./${file}`))],
+    env: checkEnv,
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  if (tests.exitCode !== 0) return yield* Effect.fail(`bun test exited ${tests.exitCode}`);
+}
+
+/** The tests the files changed since this branch's last passed pipeline run need, or every test when there is none. */
+function* selectTests(): EffectGen<TestSelection, string, AuditModules> {
+  const lastPassedRun = yield* (yield* libraryModules.PipelineHistory).findLastPassedRun();
+  if (lastPassedRun._tag === "NotFound") {
+    return TestSelection.Everything({ reason: `there is no passed run to compare with: ${lastPassedRun.reason}` });
+  }
+  const { commitSha, url } = lastPassedRun;
+  const maybeChangedFiles = yield* (yield* libraryModules.Git).listFilesChangedSince(commitSha);
+  if (Option.isNone(maybeChangedFiles)) {
+    return TestSelection.Everything({ reason: `${commitSha}, which the last passed run ${url} tested, can't be fetched` });
+  }
+  const changedFiles = maybeChangedFiles.value;
+  yield* Effect.log(
+    `${changedFiles.length} file(s) changed since ${commitSha}, which the last passed run ${url} tested`
+    + (changedFiles.length > 0 ? `:\n  ${changedFiles.join("\n  ")}` : ""),
+  );
+  return yield* (yield* libraryModules.TestSelection).selectTestsAffectedBy(changedFiles);
+}
 
 export const audit = makeCicdCommand(
   "audit",
-  "no-op: this package has no checks to run yet",
-  function* () {
-    yield* Effect.log("Nothing to audit");
-  },
+  "type-check the package, then run the test files that depend on a file changed since the branch's last passed pipeline run",
+  typeCheckAndTestChanges,
 );

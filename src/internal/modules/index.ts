@@ -10,6 +10,8 @@ import type { IDaemon } from "./daemon/interface";
 import type { IInstalledPackage } from "./installed-package/interface";
 import type { IJiveServer } from "./jive-server/interface";
 import type { IShellCompletion } from "./shell-completion/interface";
+import type { IPipelineHistory } from "./pipeline-history/interface";
+import type { ITestSelection } from "./test-selection/interface";
 
 export enum LibraryModules {
   OSPlatform = "OSPlatform",
@@ -23,6 +25,8 @@ export enum LibraryModules {
   InstalledPackage = "InstalledPackage",
   JiveServer = "JiveServer",
   ShellCompletion = "ShellCompletion",
+  PipelineHistory = "PipelineHistory",
+  TestSelection = "TestSelection",
 }
 
 export const libraryModules = interfaces<LibraryModules, {
@@ -37,4 +41,6 @@ export const libraryModules = interfaces<LibraryModules, {
   InstalledPackage: IInstalledPackage;
   JiveServer: IJiveServer;
   ShellCompletion: IShellCompletion;
+  PipelineHistory: IPipelineHistory;
+  TestSelection: ITestSelection;
 }>(LibraryModules);

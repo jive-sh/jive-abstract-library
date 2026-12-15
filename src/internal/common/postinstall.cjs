@@ -20,12 +20,15 @@
 const { spawnSync } = require("child_process");
 const {
   chmodSync,
+  closeSync,
   copyFileSync,
   existsSync,
   linkSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -379,10 +382,10 @@ function registerLaunchd(input) {
   const agentsDir = join(homedir(), "Library", "LaunchAgents");
   const plistPath = join(agentsDir, `${label}.plist`);
   const domain = `gui/${process.getuid()}`;
-  const unregister = ["launchctl", "bootout", `${domain}/${label}`];
+  const serviceTarget = `${domain}/${label}`;
+  const unregister = ["launchctl", "bootout", serviceTarget];
 
-  mkdirSync(agentsDir, { recursive: true });
-  writeFileSync(plistPath, [
+  const contents = [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
     '<plist version="1.0">',
@@ -398,7 +401,7 @@ function registerLaunchd(input) {
     "</dict>",
     "</plist>",
     "",
-  ].join("\n"));
+  ].join("\n");
 
   const start = () => {
     // Booting out first: bootstrap refuses a label that is already loaded, and a reinstall is the common case. bootout
@@ -414,7 +417,10 @@ function registerLaunchd(input) {
     }
     return started;
   };
-  return { kind: "launchd", unit: label, files: [plistPath], unregister, start };
+  // kickstart without -k starts the daemon if it is not running and leaves a running one alone.
+  const keepRunning = () => (run(["launchctl", "print", serviceTarget], true) && run(["launchctl", "kickstart", serviceTarget], true))
+    || start();
+  return { kind: "launchd", unit: label, unitFile: { path: plistPath, contents }, files: [plistPath], unregister, start, keepRunning };
 }
 
 /**
@@ -433,8 +439,7 @@ function registerSystemd(input) {
   const unitPath = join(unitDir, unit);
   const unregister = ["systemctl", "--user", "disable", "--now", unit];
 
-  mkdirSync(unitDir, { recursive: true });
-  writeFileSync(unitPath, [
+  const contents = [
     "[Unit]",
     `Description=Jive daemon ${name} for ${packageName}`,
     "",
@@ -450,7 +455,7 @@ function registerSystemd(input) {
     "[Install]",
     "WantedBy=default.target",
     "",
-  ].join("\n"));
+  ].join("\n");
 
   const start = () => {
     if (!run(["loginctl", "enable-linger", "--no-ask-password"], false)) {
@@ -462,7 +467,10 @@ function registerSystemd(input) {
     return run(["systemctl", "--user", "enable", unit], false)
       && run(["systemctl", "--user", "restart", unit], false);
   };
-  return { kind: "systemd", unit, files: [unitPath], unregister, start };
+  // start, unlike restart, leaves a running daemon alone.
+  const keepRunning = () => (run(["systemctl", "--user", "enable", unit], true) && run(["systemctl", "--user", "start", unit], true))
+    || start();
+  return { kind: "systemd", unit, unitFile: { path: unitPath, contents }, files: [unitPath], unregister, start, keepRunning };
 }
 
 /**
@@ -479,7 +487,7 @@ function registerScheduledTask(input) {
   const shimPath = join(registryDir(), `${id}.cmd`);
   const unregister = ["schtasks", "/Delete", "/F", "/TN", taskName];
 
-  writeFileSync(shimPath, [
+  const contents = [
     "@echo off",
     `cd /d "${workingDirectory}"`,
     ":jive_loop",
@@ -488,7 +496,7 @@ function registerScheduledTask(input) {
     "timeout /t 5 /nobreak > nul",
     "goto jive_loop",
     "",
-  ].join("\r\n"));
+  ].join("\r\n");
 
   // An ONLOGON task waits for the next login, so it is also run now, as launchd and systemd start theirs.
   const start = () => run([
@@ -498,7 +506,10 @@ function registerScheduledTask(input) {
     "/TR", `"${shimPath}"`,
     "/RL", "LIMITED",
   ], false) && run(["schtasks", "/Run", "/TN", taskName], false);
-  return { kind: "scheduled-task", unit: taskName, files: [shimPath], unregister, start };
+  // A task schtasks creates ignores /Run while an instance of it is running.
+  const keepRunning = () => (run(["schtasks", "/Query", "/TN", taskName], true) && run(["schtasks", "/Run", "/TN", taskName], true))
+    || start();
+  return { kind: "scheduled-task", unit: taskName, unitFile: { path: shimPath, contents }, files: [shimPath], unregister, start, keepRunning };
 }
 
 const DAEMON_REGISTRARS = {
@@ -513,6 +524,42 @@ function readRecord(path) {
   } catch {
     return undefined;
   }
+}
+
+function readTextIfPresent(path) {
+  try {
+    return readFileSync(path, "utf-8");
+  } catch {
+    return undefined;
+  }
+}
+
+/** SHA-256 of a file's content, read a megabyte at a time: a compiled daemon is tens of megabytes. */
+function contentDigest(path) {
+  const hash = createHash("sha256");
+  const buffer = Buffer.alloc(1024 * 1024);
+  const fd = openSync(path, "r");
+  try {
+    let bytesRead;
+    while ((bytesRead = readSync(fd, buffer, 0, buffer.length, null)) > 0) hash.update(buffer.subarray(0, bytesRead));
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest("hex");
+}
+
+/**
+ * Whether the daemon already registered under this id runs exactly what this install would register: the same unit file
+ * on disk, and an executable with the same content as when it was registered. The executable is compared by content,
+ * not by path or version, because its path stays the same across upgrades and a folder install has no version change.
+ */
+function registrationIsCurrent(input) {
+  const { previous, registration, executableDigest } = input;
+  return previous !== undefined
+    && previous.kind === registration.kind
+    && previous.unit === registration.unit
+    && previous.executableDigest === executableDigest
+    && readTextIfPresent(registration.unitFile.path) === registration.unitFile.contents;
 }
 
 function removeRegistration(record, reason) {
@@ -599,17 +646,32 @@ function registerDaemons(pkg, repairOnly) {
     const workingDirectory = installRoot(pkg);
     const executable = commandTarget({ packageDir: pkg.packageDir, command: name });
     const logPath = join(logDir(), `${id}.log`);
+    const executableDigest = contentDigest(executable);
+    const registration = registrar({ id, name, packageName: pkg.name, executable, workingDirectory, logPath });
+
+    // A package manager reruns this script on installs that have nothing to do with this package (bun reruns a trusted
+    // folder dependency's postinstall on every later global install). Re-registering stops and starts the daemon, so
+    // that happens only when what it would run has changed; otherwise the daemon is left as it is, and only started if
+    // it is not running. The record is left as it is too, since it still describes the running daemon.
+    if (registrationIsCurrent({ previous, registration, executableDigest })) {
+      console.log(`Keeping daemon ${id} (${name} from ${pkg.name}): its unit file and executable are unchanged`);
+      if (!registration.keepRunning()) {
+        console.error(`  ${id} is registered but could not be started; it will start at your next login`);
+      }
+      continue;
+    }
 
     console.log(
       `${previous ? "Replacing existing" : "Creating"} daemon ${id}`
       + ` (${name} from ${pkg.name}) in ${workingDirectory}`,
     );
 
-    // The registrar writes its unit file and says how it will be loaded; the record goes down, whole, before the unit is
-    // loaded, because loading it starts the daemon, and the first thing the daemon does is read this file to find out
-    // how it was registered. Whole, so an install stopped at any point leaves either the previous record or this one,
-    // never one missing the kind and unit a listing command asks the platform about.
-    const registration = registrar({ id, name, packageName: pkg.name, executable, workingDirectory, logPath });
+    // The unit file goes down first, then the record, whole, before the unit is loaded, because loading it starts the
+    // daemon, and the first thing the daemon does is read this file to find out how it was registered. Whole, so an
+    // install stopped at any point leaves either the previous record or this one, never one missing the kind and unit a
+    // listing command asks the platform about.
+    mkdirSync(dirname(registration.unitFile.path), { recursive: true });
+    writeFileSync(registration.unitFile.path, registration.unitFile.contents);
     writeFileSync(path, `${JSON.stringify({
       id,
       name,
@@ -617,6 +679,7 @@ function registerDaemons(pkg, repairOnly) {
       packageDir: pkg.packageDir,
       workingDirectory,
       executable,
+      executableDigest,
       registeredAt: new Date().toISOString(),
       searchPath: [...new Set((process.env.PATH || "").split(delimiter).filter(Boolean))].join(delimiter),
       kind: registration.kind,
@@ -639,7 +702,7 @@ function registerDaemons(pkg, repairOnly) {
  *
  * Every step replaces what an earlier run did rather than assuming it is the first: package.json's postinstall names
  * this file, and a package manager may run it again at any later install (bun reruns a trusted folder dependency's on
- * later global installs).
+ * later global installs). A daemon whose unit file and executable that rerun finds unchanged keeps running.
  */
 function setUp(input) {
   const pkg = readPackage(input.packageDir);

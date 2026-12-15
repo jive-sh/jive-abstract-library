@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Effect, Layer, Logger, pipe } from "effect";
@@ -222,7 +222,7 @@ describe.skipIf(!(process.platform in SERVICE_MANAGER_KIND))("postinstall.cjs", 
     expect(registration.id).toStartWith(`${DAEMON_ID_PREFIX}.test.demo.demo-daemon.`);
   });
 
-  test("runs every time, stays in place, and replaces its daemon's registration", () => {
+  test("runs every time, stays in place, and keeps its unchanged daemon's registration", () => {
     const { installScript, launcher } = install({ platforms: [reported], daemons: ["demo-daemon"] });
     const { env, records } = scratchHome();
     const runs = [1, 2].map(() => spawnSync("node", [installScript], { encoding: "utf8", env }));
@@ -230,7 +230,7 @@ describe.skipIf(!(process.platform in SERVICE_MANAGER_KIND))("postinstall.cjs", 
     expect(runs.map((result) => ({ status: result.status, stderr: result.stderr })))
       .toEqual([{ status: 0, stderr: "" }, { status: 0, stderr: "" }]);
     expect(runs[0]!.stdout).toContain(`Creating daemon ${DAEMON_ID_PREFIX}.test.demo.demo-daemon.`);
-    expect(runs[1]!.stdout).toContain(`Replacing existing daemon ${DAEMON_ID_PREFIX}.test.demo.demo-daemon.`);
+    expect(runs[1]!.stdout).toContain(`Keeping daemon ${DAEMON_ID_PREFIX}.test.demo.demo-daemon.`);
     expect(existsSync(installScript)).toBe(true);
     expect(spawnSync(launcher("demo"), ["hello"], { encoding: "utf8" }).stdout.trim()).toBe(`${reported} hello`);
     expect(records()).toHaveLength(1);
@@ -327,6 +327,166 @@ describe.skipIf(!(process.platform in SERVICE_MANAGER_KIND))("a bun global insta
     const second = bunAdd(other);
     expect({ status: second.status, stderr: second.stderr }).toMatchObject({ status: 0 });
     expect(existsSync(join(installed, POSTINSTALL_SCRIPT))).toBe(true);
+  }, 60_000);
+});
+
+/**
+ * A scratch HOME whose launchctl, systemctl and loginctl keep state the way the real ones do for what the installer asks
+ * of them: which units are loaded (and so running), and every start and stop of a daemon, in order, in daemon-events.
+ * `node` on its PATH is the real node made to report `platform`, so the launchd and the systemd registrar each run on
+ * any macOS or Linux machine, CI's included.
+ */
+function serviceManagerHome(input: { readonly platform: "darwin" | "linux" }) {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "postinstall-service-manager-")));
+  const fakeBin = join(home, "fake-bin");
+  mkdirSync(fakeBin);
+  const realNode = spawnSync("node", ["-p", "process.execPath"], { encoding: "utf8" }).stdout.trim();
+  const reportPlatform = join(home, "report-platform.cjs");
+  writeFileSync(reportPlatform, `Object.defineProperty(process, "platform", { value: ${JSON.stringify(input.platform)} });\n`);
+  const scripts: Record<string, ReadonlyArray<string>> = {
+    node: [`exec ${JSON.stringify(realNode)} --require ${JSON.stringify(reportPlatform)} "$@"`],
+    launchctl: [
+      'case "$1" in',
+      '  bootout) label="${2##*/}"; [ -e "$state/$label" ] || exit 3; rm "$state/$label"; echo "stop $label" >> "$events";;',
+      '  bootstrap) label="$(basename "$3" .plist)"; [ -e "$state/$label" ] && exit 5; touch "$state/$label"; echo "start $label" >> "$events";;',
+      '  print) [ -e "$state/${2##*/}" ] || exit 113;;',
+      '  kickstart) if [ "$2" = "-k" ]; then label="${3##*/}"; [ -e "$state/$label" ] || exit 113; echo "stop $label" >> "$events"; echo "start $label" >> "$events"; else [ -e "$state/${2##*/}" ] || exit 113; fi;;',
+      "esac",
+    ],
+    systemctl: [
+      '[ "$1" = "--user" ] && shift',
+      'case "$1" in',
+      '  start) [ -e "$state/$2" ] || { touch "$state/$2"; echo "start $2" >> "$events"; };;',
+      '  restart) if [ -e "$state/$2" ]; then echo "stop $2" >> "$events"; fi; touch "$state/$2"; echo "start $2" >> "$events";;',
+      '  disable) if [ -e "$state/$3" ]; then rm "$state/$3"; echo "stop $3" >> "$events"; fi;;',
+      "esac",
+    ],
+    loginctl: [],
+  };
+  for (const [command, body] of Object.entries(scripts)) {
+    writeFileSync(join(fakeBin, command), [
+      "#!/bin/sh",
+      ...(command === "node" ? [] : [
+        `echo "${command} $*" >> "$HOME/service-manager-calls"`,
+        'state="$HOME/service-manager-state"; events="$HOME/daemon-events"; mkdir -p "$state"',
+      ]),
+      ...body,
+      ...(command === "node" ? [] : ["exit 0"]),
+      "",
+    ].join("\n"));
+    chmodSync(join(fakeBin, command), 0o755);
+  }
+  const lines = (file: string) => existsSync(join(home, file)) ? readFileSync(join(home, file), "utf-8").trim().split("\n") : [];
+  const records = () => {
+    const registry = join(home, DAEMON_HOME_DIR, DAEMON_REGISTRY_SUBDIR);
+    return existsSync(registry) ? readdirSync(registry).filter((entry) => entry.endsWith(".json")).map((entry) => join(registry, entry)) : [];
+  };
+  return {
+    home,
+    env: { HOME: home, PATH: [fakeBin, dirname(process.execPath), "/usr/bin", "/bin"].join(":") },
+    node: join(fakeBin, "node"),
+    events: () => lines("daemon-events"),
+    serviceManagerCalls: () => lines("service-manager-calls"),
+    record: () => {
+      expect(records()).toHaveLength(1);
+      return JSON.parse(readFileSync(records()[0]!, "utf8"));
+    },
+    /** The service manager forgets the unit, as after `launchctl bootout` or `systemctl --user stop` by hand. */
+    unload: (unit: string) => rmSync(join(home, "service-manager-state", unit), { force: true }),
+  };
+}
+
+/** Replaces a file the way a package manager's upgrade does: new content at a new inode, renamed over the old path. */
+function replaceFile(input: { readonly path: string; readonly contents: string }) {
+  writeFileSync(`${input.path}.new`, input.contents);
+  chmodSync(`${input.path}.new`, 0o755);
+  renameSync(`${input.path}.new`, input.path);
+}
+
+describe.skipIf(process.platform === "win32").each([
+  { kind: "launchd", platform: "darwin" as const },
+  { kind: "systemd", platform: "linux" as const },
+])("installing over a running $kind daemon", ({ platform }) => {
+  const installed = () => {
+    const pkg = install({ platforms: [reported], daemons: ["demo-daemon"] });
+    const machine = serviceManagerHome({ platform });
+    const runInstall = () => spawnSync(machine.node, [pkg.installScript], { encoding: "utf8", env: machine.env });
+    const first = runInstall();
+    expect({ status: first.status, stderr: first.stderr }).toEqual({ status: 0, stderr: "" });
+    const record = machine.record();
+    expect(machine.events()).toEqual([`start ${record.unit}`]);
+    return { pkg, machine, runInstall, record };
+  };
+
+  test("leaves the daemon running when its unit file and executable are unchanged", () => {
+    const { machine, runInstall, record } = installed();
+    const second = runInstall();
+
+    expect({ status: second.status, stderr: second.stderr }).toEqual({ status: 0, stderr: "" });
+    expect(second.stdout).toContain(`Keeping daemon ${record.id} (demo-daemon from ${PKG}): its unit file and executable are unchanged`);
+    expect(machine.events()).toEqual([`start ${record.unit}`]);
+    expect(machine.record()).toEqual(record);
+  });
+
+  test("restarts the daemon on the new executable when the executable's content changed", () => {
+    const { pkg, machine, runInstall, record } = installed();
+    replaceFile({ path: pkg.binaries[reported]!, contents: "#!/bin/sh\necho upgraded\n" });
+    const second = runInstall();
+
+    expect({ status: second.status, stderr: second.stderr }).toEqual({ status: 0, stderr: "" });
+    expect(second.stdout).toContain(`Replacing existing daemon ${record.id}`);
+    expect(machine.events()).toEqual([`start ${record.unit}`, `stop ${record.unit}`, `start ${record.unit}`]);
+    expect(machine.record().executableDigest).not.toBe(record.executableDigest);
+    expect(sameFile(pkg.launcher("demo-daemon"), pkg.binaries[reported]!)).toBe(true);
+  });
+
+  test("restarts the daemon and rewrites its unit file when the unit file on disk differs", () => {
+    const { machine, runInstall, record } = installed();
+    const unitFile = record.files[0];
+    const rendered = readFileSync(unitFile, "utf8");
+    writeFileSync(unitFile, `${rendered}\n# changed\n`);
+    const second = runInstall();
+
+    expect({ status: second.status, stderr: second.stderr }).toEqual({ status: 0, stderr: "" });
+    expect(machine.events()).toEqual([`start ${record.unit}`, `stop ${record.unit}`, `start ${record.unit}`]);
+    expect(readFileSync(unitFile, "utf8")).toBe(rendered);
+  });
+
+  test("starts an unchanged daemon the service manager no longer has loaded, without stopping anything", () => {
+    const { machine, runInstall, record } = installed();
+    machine.unload(record.unit);
+    const second = runInstall();
+
+    expect({ status: second.status, stderr: second.stderr }).toEqual({ status: 0, stderr: "" });
+    expect(machine.events()).toEqual([`start ${record.unit}`, `start ${record.unit}`]);
+  });
+
+  /**
+   * What took agenticloud-connect's tunnel down: it is installed with `bun add -g --trust <checkout>/dist/base`, and bun
+   * reruns that trusted folder dependency's postinstall on every later global install, such as skill-sync upgrading
+   * itself with `bun add --no-cache -g @jive-sh/skill-sync@<version>`.
+   */
+  test("leaves a trusted folder package's daemon running through a bun global install of another package", () => {
+    const { base, binaries } = install({ platforms: [reported], daemons: ["demo-daemon"] });
+    const machine = serviceManagerHome({ platform });
+    const manifest = JSON.parse(readFileSync(join(base, "package.json"), "utf8"));
+    manifest.optionalDependencies = { [`${PKG}-${reported}`]: `file:${dirname(binaries[reported]!)}` };
+    writeFileSync(join(base, "package.json"), JSON.stringify(manifest));
+    const other = join(machine.home, "other");
+    mkdirSync(other);
+    writeFileSync(join(other, "package.json"), JSON.stringify({ name: "@test/other", version: "1.0.0" }));
+    const bunAdd = (...args: Array<string>) =>
+      spawnSync(process.execPath, ["add", "-g", ...args], { encoding: "utf8", env: { ...machine.env, BUN_INSTALL: join(machine.home, ".bun") } });
+
+    expect(bunAdd("--trust", base).status).toBe(0);
+    const record = machine.record();
+    expect(machine.events()).toEqual([`start ${record.unit}`]);
+    const callsBefore = machine.serviceManagerCalls().length;
+
+    expect(bunAdd(other).status).toBe(0);
+    // The second install did rerun the postinstall (it asked the service manager about the daemon), and stopped nothing.
+    expect(machine.serviceManagerCalls().length).toBeGreaterThan(callsBefore);
+    expect(machine.events()).toEqual([`start ${record.unit}`]);
   }, 60_000);
 });
 

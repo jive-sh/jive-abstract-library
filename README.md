@@ -113,7 +113,13 @@ Its log names the passed run, the changed files and the test files it runs, or w
 Every field is required: the schema is how an author finds out what can be configured.
 
 - **`daemons`**: every `src/daemons/` entry, by file name without its extension. The build fails if this list and the
-  files disagree.
+  files disagree. Installing the package registers each daemon to start at login (a LaunchAgent on macOS, a
+  `systemctl --user` unit on Linux, a scheduled task on Windows) and starts it. A package manager may rerun that step
+  on installs of other packages: bun reruns a trusted folder dependency's postinstall on every later global install.
+  So a daemon is stopped and started again only when the unit file the install would write, or the content of the
+  executable it runs, differs from what is registered. An upgrade of the package changes the executable, so it
+  restarts the daemon on the new version. Any other install leaves a running daemon alone, and starts it only if the
+  service manager no longer runs it.
 - **`copy`**: the files and folders, by path from the package root, that the build copies verbatim into the published
   package and adds to its `files` and `exports` (a file as `"./<path>"`, a folder as `"./<path>/*"`). A README or
   LICENSE ships only when `copy` lists it. Anything the build generates or manages can't be listed: `package.json`,

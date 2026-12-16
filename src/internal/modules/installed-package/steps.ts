@@ -42,9 +42,18 @@ function installCommand(install: Install, spec: string): string[] {
 
 const quoteSh = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 
-/** A POSIX shell script running the steps in `cwd`, stopping at the first failure with its exit code. */
-export function shellScript(steps: ReadonlyArray<InstallStep>, cwd: string): string {
+/**
+ * A POSIX shell script running the steps in `cwd`, stopping at the first failure with its exit code. Everything it and
+ * its steps print goes to the files `output` names, replacing what they held.
+ */
+export function shellScript(input: {
+  readonly steps: ReadonlyArray<InstallStep>;
+  readonly cwd: string;
+  readonly output: { readonly stdoutPath: string; readonly stderrPath: string };
+}): string {
+  const { steps, cwd, output } = input;
   return [
+    `exec >${quoteSh(output.stdoutPath)} 2>${quoteSh(output.stderrPath)}`,
     `cd ${quoteSh(cwd)} || exit 1`,
     ...steps.map((step) => {
       const run = `echo ${quoteSh(`Running: ${step.argv.join(" ")}`)}; ${step.argv.map(quoteSh).join(" ")} || exit $?`;

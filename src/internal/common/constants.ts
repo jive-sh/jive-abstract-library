@@ -17,6 +17,8 @@ export const DAEMON_ID_PREFIX = "jive-daemon";
 export const DAEMON_HOME_DIR = ".jive";
 export const DAEMON_REGISTRY_SUBDIR = "daemons";
 export const DAEMON_LOG_SUBDIR = "logs";
+/** Under the log directory: one directory per install a daemon keeps upgraded, holding its installs' output. */
+export const UPGRADE_LOG_SUBDIR = "upgrades";
 /**
  * Tells `postinstall.cjs` to link the command targets and stop, leaving daemons unregistered.
  *

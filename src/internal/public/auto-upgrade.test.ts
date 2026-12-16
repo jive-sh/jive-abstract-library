@@ -1,81 +1,283 @@
 import { describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { Effect, Exit, Layer, Logger, Option, pipe } from "effect";
+import { BunFileSystem } from "@effect/platform-bun";
+import { TestClock } from "effect/testing";
+import { effunct } from "effective-modules";
 import { PLATFORMS } from "../modules/builder/interface";
+import { DaemonImpl } from "../modules/daemon/impl";
+import type { DaemonRegistration } from "../modules/daemon/interface";
+import { InstalledPackageImpl } from "../modules/installed-package/impl";
+import { OSPlatformImpl } from "../modules/os-platform/impl";
+import { keepUpgraded, RESTART_EXIT_CODE } from "./auto-upgrade";
 
 const PKG = "@test/demo";
 const platform = PLATFORMS.find((p) => p.os === process.platform && p.cpu === process.arch)!.id;
+/** Dist-tags naming `version` as latest, with this platform's build of it published. */
+const published = (version: string) => ({ latest: version, [`latest-${platform}`]: `${version}-latest-${platform}` });
+const quoteSh = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
+
+type FakeInstall = ReturnType<typeof fakeInstall>;
 
 /**
- * A bun global install of `PKG` 1.0.0 in a throwaway directory, and a fake `bun` that answers `info` with
- * the given dist-tags, records `add`, and records running the install script.
+ * A bun global install of `PKG` 1.0.0 in a throwaway directory, as `postinstall.cjs` leaves one: the command hard-linked
+ * to the platform package's program. A fake `bun` first on `searchPath` answers `info` with `tags.json`, and `add`
+ * installs the version it names the same way, unless `add-fails` exists, when it prints to both streams and exits 1.
+ * It appends each call to `calls` and records the install script's.
  */
 function fakeInstall(tags: Record<string, string>) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "auto-upgrade-test-")));
   const global = join(root, ".bun/install/global");
   const packageDir = join(global, "node_modules", PKG);
+  const platformDir = join(global, "node_modules", `${PKG}-${platform}`);
+  const program = join(platformDir, "multi-call-binary");
+  const commandPath = join(packageDir, "bin", "demo");
   mkdirSync(join(packageDir, "bin"), { recursive: true });
+  mkdirSync(platformDir, { recursive: true });
   writeFileSync(join(global, "package.json"), "{}");
-  writeFileSync(join(packageDir, "package.json"), JSON.stringify({ name: PKG, version: "1.0.0" }));
-  writeFileSync(join(packageDir, "bin", "demo"), "");
   writeFileSync(join(packageDir, "postinstall.cjs"), "");
-  mkdirSync(join(global, "node_modules", `${PKG}-${platform}`), { recursive: true });
-  writeFileSync(join(global, "node_modules", `${PKG}-${platform}`, "package.json"), JSON.stringify({ name: PKG }));
+  writeFileSync(join(platformDir, "package.json"), JSON.stringify({ name: `${PKG}-${platform}` }));
+  writeFileSync(join(root, "tags.json"), JSON.stringify(tags));
 
   const bin = join(root, "fake-bin");
   mkdirSync(bin);
-  writeFileSync(join(root, "tags.json"), JSON.stringify(tags));
   writeFileSync(join(bin, "bun"), [
     "#!/bin/sh",
-    `if [ "$1" = info ]; then echo "$PWD" > "${root}/info-cwd"; cat "${root}/tags.json"; exit 0; fi`,
-    `if [ "$1" = add ]; then echo "$@ BUN_INSTALL=$BUN_INSTALL" > "${root}/added"; exit 0; fi`,
-    `echo "$@" > "${root}/install-script-ran"`,
+    `echo "$*" >> ${quoteSh(join(root, "calls"))}`,
+    `if [ "$1" = info ]; then echo "$PWD" > ${quoteSh(join(root, "info-cwd"))}; cat ${quoteSh(join(root, "tags.json"))}; exit 0; fi`,
+    `if [ "$1" = add ]; then`,
+    `  echo "$@ BUN_INSTALL=$BUN_INSTALL" > ${quoteSh(join(root, "added"))}`,
+    `  if [ -e ${quoteSh(join(root, "add-fails"))} ]; then echo "resolving $4"; echo "error: EACCES: permission denied, open 'bun.lock'" >&2; exit 1; fi`,
+    `  version="\${4##*@}"`,
+    `  printf '{"name":"${PKG}","version":"%s"}' "$version" > ${quoteSh(join(packageDir, "package.json"))}`,
+    `  printf 'program %s\\n' "$version" > ${quoteSh(`${program}.next`)} && mv -f ${quoteSh(`${program}.next`)} ${quoteSh(program)}`,
+    `  ln -f ${quoteSh(program)} ${quoteSh(`${commandPath}.next`)} && mv -f ${quoteSh(`${commandPath}.next`)} ${quoteSh(commandPath)}`,
+    `  exit 0`,
+    `fi`,
+    `echo "$@" > ${quoteSh(join(root, "install-script-ran"))}`,
   ].join("\n"));
   chmodSync(join(bin, "bun"), 0o755);
-  return { root, commandPath: join(packageDir, "bin", "demo"), searchPath: `${bin}:/bin:/usr/bin` };
+
+  const install = { root, global, packageDir, program, commandPath, searchPath: `${bin}:/bin:/usr/bin` };
+  installAsAnotherProcess({ install, version: "1.0.0" });
+  finishInstall(install);
+  return install;
 }
 
-/** Runs autoUpgrade in its own process, as a daemon would, until `done` holds or 20 seconds pass. */
-async function runAutoUpgrade(install: ReturnType<typeof fakeInstall>, done: () => boolean): Promise<string> {
+/** Puts `content` at `file` as a new file, the way an install replaces one, so a process holding the old one keeps it. */
+function replaceFile(file: string, content: string) {
+  writeFileSync(`${file}.next`, content);
+  renameSync(`${file}.next`, file);
+}
+
+/**
+ * What another process's install of `version` leaves before `postinstall.cjs` has run: the new manifest and program, and
+ * at the command the launcher the package ships.
+ */
+function installAsAnotherProcess(input: { readonly install: FakeInstall; readonly version: string }) {
+  writeFileSync(join(input.install.packageDir, "package.json"), JSON.stringify({ name: PKG, version: input.version }));
+  replaceFile(input.install.program, `program ${input.version}\n`);
+  replaceFile(input.install.commandPath, "#!/usr/bin/env node\n// the launcher the package ships\n");
+}
+
+/** What `postinstall.cjs` does to finish an install: links the command to the program. */
+function finishInstall(install: FakeInstall) {
+  linkSync(install.program, `${install.commandPath}.next`);
+  renameSync(`${install.commandPath}.next`, install.commandPath);
+}
+
+const callsOf = (install: FakeInstall, command: string) => existsSync(join(install.root, "calls"))
+  ? readFileSync(join(install.root, "calls"), "utf8").split("\n").filter((line) => line.startsWith(`${command} `)).length
+  : 0;
+
+/** A registration naming `executable`, as `postinstall.cjs` records one, whose `searchPath` finds the fake bun. */
+function registration(install: FakeInstall, executable: string): DaemonRegistration {
+  return {
+    id: "jive-daemon.test.demo.demo.0000000000", name: "demo", packageName: PKG, packageDir: install.packageDir,
+    workingDirectory: install.global, kind: "launchd", unit: "jive-daemon.test.demo.demo.0000000000",
+    logPath: join(install.root, "demo.log"), executable, registeredAt: "2026-12-16T00:00:00.000Z",
+    searchPath: install.searchPath, files: [], unregister: [],
+  };
+}
+
+interface Seen {
+  readonly logs: ReadonlyArray<string>;
+  /** Whether `keepUpgraded` has returned. */
+  readonly returned: boolean;
+}
+
+/**
+ * Runs `keepUpgraded` in this process against `install`, as a daemon its service manager started (so it finds the fake
+ * bun on its registration's search path), with `install.root` as its home, moving the clock 5 minutes at a time so each
+ * move runs one more check. Each stage moves the clock until its `until` holds, then makes its `change`. A move made
+ * before a check has reached its sleep only delays that check to the next move.
+ */
+async function checkInProcess(input: {
+  readonly install: FakeInstall;
+  readonly stages: ReadonlyArray<{ readonly until: (seen: Seen) => boolean; readonly change?: () => void }>;
+}) {
+  const logs: string[] = [];
+  const capture = Logger.make(({ message }) => { logs.push(Array.isArray(message) ? message.join(" ") : String(message)); });
+  const host = new OSPlatformImpl();
+  const osPlatform = OSPlatformImpl.mockLayer({
+    *getHomeDirectory() { return input.install.root; },
+    getCurrentPlatform: host.getCurrentPlatform,
+    spawnProcess: host.spawnProcess,
+    runDetached: host.runDetached,
+  });
+  const daemon = DaemonImpl.mockLayer({
+    *currentRegistration() { return Option.some(registration(input.install, input.install.commandPath)); },
+  });
+  const exit = await Effect.runPromise(pipe(
+    Effect.gen(function* () {
+      const fiber = yield* Effect.forkChild(effunct(keepUpgraded)({ packageName: PKG, commandPath: input.install.commandPath }));
+      for (const stage of input.stages) {
+        for (let moves = 0; !stage.until({ logs, returned: fiber.pollUnsafe() !== undefined }); moves++) {
+          if (moves === 400) return yield* Effect.die(`a stage never ended; logged:\n${logs.join("\n")}`);
+          yield* Effect.promise(() => Bun.sleep(25));
+          yield* TestClock.adjust("5 minutes");
+        }
+        stage.change?.();
+      }
+      return Option.fromUndefinedOr(fiber.pollUnsafe());
+    }),
+    Effect.provide(pipe(
+      InstalledPackageImpl.Layer,
+      Layer.provideMerge(daemon),
+      Layer.provideMerge(osPlatform),
+      Layer.provideMerge(BunFileSystem.layer),
+    )),
+    Effect.provide(TestClock.layer()),
+    Effect.provide(Logger.layer([capture])),
+  ));
+  return { logs, exit };
+}
+
+const logged = (text: string) => ({ logs }: Seen) => logs.some((line) => line.includes(text));
+const returned = ({ returned }: Seen) => returned;
+
+describe.skipIf(process.platform === "win32")("autoUpgrade, in this process with a moved clock", () => {
+  test("restarts onto an install another process made, once that install has finished", async () => {
+    const install = fakeInstall(published("1.0.0"));
+    const { logs, exit } = await checkInProcess({
+      install,
+      stages: [
+        { until: logged(`Keeping ${PKG} 1.0.0 up to date`), change: () => installAsAnotherProcess({ install, version: "1.0.1" }) },
+        { until: logged(`${install.commandPath} is being replaced by an install of ${PKG}; waiting for it to finish`), change: () => finishInstall(install) },
+        { until: returned },
+      ],
+    });
+    expect(exit).toEqual(Option.some(Exit.succeed(Option.some(RESTART_EXIT_CODE))));
+    expect(logs).toContain(`${install.packageDir} now holds ${PKG} 1.0.1 in place of 1.0.0; exiting so the service manager starts this daemon on it`);
+    expect(callsOf(install, "add")).toBe(0);
+  }, 30_000);
+
+  test.skipIf(process.getuid?.() === 0)("leaves installing to whoever can write the install, and restarts once they have", async () => {
+    const install = fakeInstall(published("1.0.1"));
+    chmodSync(install.global, 0o555);
+    const { logs, exit } = await checkInProcess({
+      install,
+      stages: [
+        { until: () => callsOf(install, "info") >= 3, change: () => {
+          installAsAnotherProcess({ install, version: "1.0.1" });
+          finishInstall(install);
+        } },
+        { until: returned },
+      ],
+    });
+    chmodSync(install.global, 0o755);
+    expect(exit).toEqual(Option.some(Exit.succeed(Option.some(RESTART_EXIT_CODE))));
+    expect(callsOf(install, "add")).toBe(0);
+    expect(logs.filter((line) => line.includes("cannot write"))).toEqual([
+      `${PKG} 1.0.1 is published, but this process cannot write ${install.global}, so it leaves installing it to whoever can and restarts on it once they have`,
+    ]);
+    expect(logs).toContain(`${install.packageDir} now holds ${PKG} 1.0.1 in place of 1.0.0; exiting so the service manager starts this daemon on it`);
+  }, 30_000);
+
+  test("keeps each failed install's output and exit code, the newest five", async () => {
+    const install = fakeInstall(published("1.0.1"));
+    writeFileSync(join(install.root, "add-fails"), "");
+    const { logs } = await checkInProcess({
+      install,
+      stages: [{ until: ({ logs }) => logs.filter((line) => line.includes("failed:")).length >= 6 }],
+    });
+    const upgrades = join(install.root, ".jive/logs/upgrades");
+    const [directory] = readdirSync(upgrades).map((name) => join(upgrades, name));
+    const records = readdirSync(directory!).filter((name) => name.startsWith("failed-install-")).sort();
+    expect(records.length).toBe(5);
+    const newest = join(directory!, records.at(-1)!);
+    expect(readFileSync(newest, "utf8")).toMatch(new RegExp([
+      `^Installing ${PKG}@1\\.0\\.1 in ${install.global} exited with code 1 at [0-9T:.Z-]+\\.\\n`,
+      "\\nStandard output:\\n",
+      `Running: bun add --no-cache -g ${PKG}@1\\.0\\.1\\nresolving ${PKG}@1\\.0\\.1\\n`,
+      "\\nStandard error:\\n",
+      "error: EACCES: permission denied, open 'bun\\.lock'\\n$",
+    ].join("")));
+    expect(logs.filter((line) => line.includes("failed:")).at(-1)).toBe(
+      `Upgrading ${PKG} to 1.0.1 failed: installing ${PKG}@1.0.1 exited with code 1: error: EACCES: permission denied, open 'bun.lock'; its output is in ${newest}; trying again in 5 minutes`,
+    );
+  }, 30_000);
+});
+
+/** Runs autoUpgrade in its own process, as a daemon would, until it exits, `done` holds or 20 seconds pass. */
+async function runAutoUpgrade(install: FakeInstall, done: () => boolean): Promise<{ output: string; exitCode: number | null }> {
   const library = resolve(import.meta.dir, "auto-upgrade.ts");
   const child = spawn(process.execPath, ["-e", `import { autoUpgrade } from ${JSON.stringify(library)};
     autoUpgrade({ packageName: ${JSON.stringify(PKG)}, commandPath: ${JSON.stringify(install.commandPath)} });`], {
-    cwd: install.root, env: { ...process.env, PATH: install.searchPath }, stdio: ["ignore", "pipe", "pipe"],
+    cwd: install.root, env: { ...process.env, PATH: install.searchPath, HOME: install.root }, stdio: ["ignore", "pipe", "pipe"],
   });
   let output = "";
+  let exitCode: number | null = null;
   child.stdout.on("data", (chunk) => { output += chunk; });
   child.stderr.on("data", (chunk) => { output += chunk; });
-  for (let waited = 0; waited < 20_000 && !done(); waited += 100) await Bun.sleep(100);
+  child.on("exit", (code) => { exitCode = code; });
+  for (let waited = 0; waited < 20_000 && exitCode === null && !done(); waited += 100) await Bun.sleep(100);
   await Bun.sleep(300);
   child.kill();
-  return output;
+  return { output, exitCode };
 }
 
-describe.skipIf(process.platform === "win32")("autoUpgrade", () => {
+describe.skipIf(process.platform === "win32")("autoUpgrade, in its own process", () => {
   test("installs a newer version once this platform's build is out, with the manager that installed it", async () => {
-    const install = fakeInstall({ latest: "1.0.1", [`latest-${platform}`]: `1.0.1-latest-${platform}` });
-    const output = await runAutoUpgrade(install, () => existsSync(join(install.root, "install-script-ran")));
-    expect(readFileSync(join(install.root, "info-cwd"), "utf8").trim()).toBe(join(install.root, ".bun/install/global"));
+    const install = fakeInstall(published("1.0.1"));
+    const { output } = await runAutoUpgrade(install, () => existsSync(join(install.root, "install-script-ran")));
+    expect(readFileSync(join(install.root, "info-cwd"), "utf8").trim()).toBe(install.global);
     expect(readFileSync(join(install.root, "added"), "utf8").trim())
       .toBe(`add --no-cache -g ${PKG}@1.0.1 BUN_INSTALL=${join(install.root, ".bun")}`);
     expect(readFileSync(join(install.root, "install-script-ran"), "utf8").trim())
-      .toBe(join(install.root, ".bun/install/global/node_modules", PKG, "postinstall.cjs"));
+      .toBe(join(install.packageDir, "postinstall.cjs"));
     expect(output).toContain(`Upgrading ${PKG} from 1.0.0 to 1.0.1 with bun`);
-    expect(output).toContain("this process was not restarted");
+    expect(output).toContain(`${install.packageDir} now holds ${PKG} 1.0.1 in place of 1.0.0, but no service manager started this process, so it runs 1.0.0 until it is restarted`);
+  }, 30_000);
+
+  test("a daemon its service manager started exits for it to start the version it installed", async () => {
+    const install = fakeInstall(published("1.0.1"));
+    mkdirSync(join(install.root, ".jive/daemons"), { recursive: true });
+    writeFileSync(
+      join(install.root, ".jive/daemons/jive-daemon.test.demo.demo.0000000000.json"),
+      JSON.stringify(registration(install, realpathSync(process.execPath))),
+    );
+    const { output, exitCode } = await runAutoUpgrade(install, () => false);
+    expect(exitCode).toBe(RESTART_EXIT_CODE);
+    expect(output).toContain(`Upgrading ${PKG} from 1.0.0 to 1.0.1 with bun`);
+    expect(output).toContain(`${install.packageDir} now holds ${PKG} 1.0.1 in place of 1.0.0; exiting so the service manager starts this daemon on it`);
   }, 30_000);
 
   test("waits while this platform's build of the new version is not published", async () => {
     const install = fakeInstall({ latest: "1.0.1", [`latest-${platform}`]: `1.0.0-latest-${platform}` });
-    const output = await runAutoUpgrade(install, () => existsSync(join(install.root, "info-cwd")));
+    const { output } = await runAutoUpgrade(install, () => existsSync(join(install.root, "info-cwd")));
     expect(existsSync(join(install.root, "added"))).toBe(false);
     expect(output).toContain(`${PKG} 1.0.1 is published but its ${platform} build is not yet`);
   }, 30_000);
 
   test("does nothing when the installed version is the latest", async () => {
-    const install = fakeInstall({ latest: "1.0.0", [`latest-${platform}`]: `1.0.0-latest-${platform}` });
-    const output = await runAutoUpgrade(install, () => existsSync(join(install.root, "info-cwd")));
+    const install = fakeInstall(published("1.0.0"));
+    const { output } = await runAutoUpgrade(install, () => existsSync(join(install.root, "info-cwd")));
     expect(existsSync(join(install.root, "added"))).toBe(false);
     expect(output).toContain(`Keeping ${PKG} 1.0.0 up to date`);
     expect(output).not.toContain(`Upgrading ${PKG} from`);
@@ -86,7 +288,7 @@ describe.skipIf(process.platform === "win32")("autoUpgrade", () => {
     const commandPath = join(install.root, "checkout/dist/base/bin/demo");
     mkdirSync(join(commandPath, ".."), { recursive: true });
     writeFileSync(commandPath, "");
-    const output = await runAutoUpgrade({ ...install, commandPath }, () => false);
+    const { output } = await runAutoUpgrade({ ...install, commandPath }, () => false);
     expect(output.match(/Not upgrading/g)).toEqual(["Not upgrading"]);
   }, 30_000);
 });

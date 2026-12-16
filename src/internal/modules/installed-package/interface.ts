@@ -24,6 +24,23 @@ export interface Install {
   readonly env: Readonly<Record<string, string | undefined>>;
 }
 
+/** The platform package installed with a package, which holds the one program all of the package's commands run. */
+export interface PlatformPackage {
+  /** The platform id, such as `darwin-arm64`. */
+  readonly id: string;
+  /** The program, which `postinstall.cjs` hard-links every command to, or copies it to on Windows. */
+  readonly programPath: string;
+}
+
+/**
+ * A file on disk, by the device and inode that identify it whatever its path: an install replaces a command by linking a
+ * new file at its path, while a running process keeps the file it started from.
+ */
+export interface FileIdentity {
+  readonly device: number;
+  readonly inode: number;
+}
+
 /** Where `installVersion` runs the install, which decides what it can survive. */
 export type InstallRun = Data.TaggedEnum<{
   /** A child of this process, with its output, failing when a step fails. */
@@ -32,8 +49,12 @@ export type InstallRun = Data.TaggedEnum<{
    * In a process of its own that survives this one being stopped: its own session on macOS and Linux, and a
    * transient systemd user unit when this process runs in one, whose stop kills its whole cgroup. Waits for
    * it, so a failure is still reported if this process outlives it.
+   *
+   * Its standard output and error go to files in `outputDirectory`, since a transient unit's would go to the
+   * journal, where nobody reading this process's log looks. A failed run leaves a record there of both and its
+   * exit code, and the newest few records are kept.
    */
-  Detached: { readonly systemdUnit: boolean };
+  Detached: { readonly systemdUnit: boolean; readonly outputDirectory: string };
   /**
    * Windows, where a running executable cannot be replaced: a helper waits for this process to exit, then
    * installs. `afterFailure` runs if the install fails, to bring back what this process's exit stopped.
@@ -52,10 +73,27 @@ export interface IInstalledPackage {
   /** The version the installed package's manifest names. */
   version(install: Install): EffectGen<string, string>;
   /**
-   * The platform id (`darwin-arm64`, …) of the platform package installed beside the package, which holds
-   * its commands' binary. None when it has none.
+   * The platform package installed beside the package, which holds its commands' binary. None when it has none.
+   * Resolved as Node would, so ask once: Bun remembers a lookup that failed for the rest of the process, so asking
+   * again after an install would not see a platform package that was missing while it ran.
    */
-  platform(input: { readonly packageName: string; readonly install: Install }): EffectGen<Option.Option<string>>;
+  platform(input: { readonly packageName: string; readonly install: Install }): EffectGen<Option.Option<PlatformPackage>>;
+  /**
+   * The platform package's program, when the command at `commandPath` is that same file: `postinstall.cjs` hard-links
+   * every command to it once an install has finished. None while an install is replacing the package (the command or
+   * the program is missing, or the command is still the launcher the package ships), and on Windows, whose commands
+   * are copies of the program rather than links to it.
+   */
+  installedProgram(input: {
+    readonly commandPath: string;
+    readonly platformPackage: PlatformPackage;
+  }): EffectGen<Option.Option<FileIdentity>>;
+  /**
+   * The first directory installing the package writes that this process cannot: the one the package manager runs in, or
+   * the one holding the package. None when it can write both. Installing without that access fails, so it is left to
+   * whoever has it.
+   */
+  unwritableInstallDirectory(install: Install): EffectGen<Option.Option<string>>;
   /** The package's dist-tags as the manager that installed it reports them, from the registry it is configured for. */
   distTags(input: { readonly packageName: string; readonly install: Install }): EffectGen<Readonly<Record<string, string>>, string>;
   /**

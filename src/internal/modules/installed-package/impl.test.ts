@@ -1,12 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Option, Result } from "effect";
-import { effunct } from "effective-modules";
+import { effunct, type EffectGen } from "effective-modules";
 import { installedPackageLayer } from "../../public/upgrade";
 import { libraryModules } from "../index";
-import type { Install, PackageManagerName } from "./interface";
+import type { IInstalledPackage, Install, PackageManagerName, PlatformPackage } from "./interface";
 
 const PKG = "@jive-sh/skill-sync";
 const TAGS = { latest: "0.4.5", "latest-darwin-arm64": "0.4.5-latest-darwin-arm64" };
@@ -58,14 +58,17 @@ describe("platform", () => {
     installedPackageLayer,
   ));
 
-  test("is the platform package installed beside the package", async () => {
-    const root = mkdtempSync(join(tmpdir(), "platform-test-"));
+  test("is the platform package installed beside the package, with the program its commands run", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "platform-test-")));
     for (const dir of [PKG, `${PKG}-linux-arm64`]) {
       mkdirSync(join(root, "node_modules", dir), { recursive: true });
       writeFileSync(join(root, "node_modules", dir, "package.json"), JSON.stringify({ name: PKG }));
     }
     const install: Install = { packageManager: "bun", scope: "global", cwd: root, packageDir: join(root, "node_modules", PKG), env: {} };
-    expect(await platformOf(install)).toEqual(Option.some("linux-arm64"));
+    expect(await platformOf(install)).toEqual(Option.some({
+      id: "linux-arm64",
+      programPath: join(root, "node_modules", `${PKG}-linux-arm64`, "multi-call-binary"),
+    }));
   });
 
   test("is none when no platform package is installed", async () => {
@@ -73,5 +76,61 @@ describe("platform", () => {
     mkdirSync(join(root, "node_modules", PKG), { recursive: true });
     const install: Install = { packageManager: "bun", scope: "global", cwd: root, packageDir: join(root, "node_modules", PKG), env: {} };
     expect(await platformOf(install)).toEqual(Option.none());
+  });
+});
+
+const onInstalledPackage = <A>(use: (installedPackage: IInstalledPackage) => EffectGen<A, string>) => Effect.runPromise(Effect.provide(
+  effunct(function* () {
+    return yield* use(yield* libraryModules.InstalledPackage);
+  })(),
+  installedPackageLayer,
+));
+
+describe.skipIf(process.platform === "win32")("installedProgram", () => {
+  /** A command and the platform package's program, as separate files until a test links them. */
+  function files() {
+    const dir = mkdtempSync(join(tmpdir(), "installed-program-test-"));
+    const platformPackage: PlatformPackage = { id: "linux-x64", programPath: join(dir, "multi-call-binary") };
+    writeFileSync(platformPackage.programPath, "program");
+    return { commandPath: join(dir, "command"), platformPackage };
+  }
+  const programOf = (input: ReturnType<typeof files>) => onInstalledPackage((installedPackage) => installedPackage.installedProgram(input));
+
+  test("is the program's file once the command is linked to it, as postinstall.cjs leaves it", async () => {
+    const input = files();
+    linkSync(input.platformPackage.programPath, input.commandPath);
+    const { dev, ino } = statSync(input.platformPackage.programPath);
+    expect(await programOf(input)).toEqual(Option.some({ device: dev, inode: ino }));
+  });
+
+  test("is none while the command is another file, such as the launcher the package ships, or missing", async () => {
+    const input = files();
+    expect(await programOf(input)).toEqual(Option.none());
+    writeFileSync(input.commandPath, "#!/usr/bin/env node");
+    expect(await programOf(input)).toEqual(Option.none());
+  });
+});
+
+describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)("unwritableInstallDirectory", () => {
+  const unwritableOf = (install: Install) => onInstalledPackage((installedPackage) => installedPackage.unwritableInstallDirectory(install));
+  function install() {
+    const root = mkdtempSync(join(tmpdir(), "unwritable-install-test-"));
+    mkdirSync(join(root, "node_modules", PKG), { recursive: true });
+    return { packageManager: "bun", scope: "local", cwd: root, packageDir: join(root, "node_modules", PKG), env: {} } satisfies Install;
+  }
+
+  test("is none when this process can write where the manager runs and where the package is", async () => {
+    expect(await unwritableOf(install())).toEqual(Option.none());
+  });
+
+  test("is the first of those it cannot write", async () => {
+    const unwritableRoot = install();
+    chmodSync(unwritableRoot.cwd, 0o555);
+    const unwritableScope = install();
+    chmodSync(join(unwritableScope.cwd, "node_modules", "@jive-sh"), 0o555);
+    const found = [await unwritableOf(unwritableRoot), await unwritableOf(unwritableScope)];
+    chmodSync(unwritableRoot.cwd, 0o755);
+    chmodSync(join(unwritableScope.cwd, "node_modules", "@jive-sh"), 0o755);
+    expect(found).toEqual([Option.some(unwritableRoot.cwd), Option.some(join(unwritableScope.cwd, "node_modules", "@jive-sh"))]);
   });
 });

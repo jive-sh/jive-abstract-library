@@ -42,35 +42,18 @@ function installCommand(install: Install, spec: string): string[] {
 
 const quoteSh = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 
-/**
- * A POSIX shell script running the steps in `cwd`, stopping at the first failure with its exit code.
- *
- * Everything it prints goes to a file in `outputDir`, and `outputDir` is deleted once every step has succeeded. A
- * detached install has no reader for its output (under systemd-run it goes to the journal), so a failure's cause is
- * read back from that file, and only a failure leaves it.
- */
-export function shellScript(input: {
-  readonly steps: ReadonlyArray<InstallStep>;
-  readonly cwd: string;
-  readonly outputDir: string;
-}): string {
+/** A POSIX shell script running the steps in `cwd`, stopping at the first failure with its exit code. */
+export function shellScript(steps: ReadonlyArray<InstallStep>, cwd: string): string {
   return [
-    `exec >${quoteSh(installOutputFile(input.outputDir))} 2>&1`,
-    `cd ${quoteSh(input.cwd)} || exit 1`,
-    ...input.steps.map((step) => {
+    `cd ${quoteSh(cwd)} || exit 1`,
+    ...steps.map((step) => {
       const run = `echo ${quoteSh(`Running: ${step.argv.join(" ")}`)}; ${step.argv.map(quoteSh).join(" ")} || exit $?`;
       return Option.match(step.onlyIfExists, {
         onNone: () => run,
         onSome: (file) => `if [ -e ${quoteSh(file)} ]; then ${run}; fi`,
       });
     }),
-    `rm -rf ${quoteSh(input.outputDir)}`,
   ].join("\n");
-}
-
-/** Where `shellScript` writes what its steps print. */
-export function installOutputFile(outputDir: string): string {
-  return path.join(outputDir, "output");
 }
 
 const quotePowerShell = (value: string): string => `'${value.replace(/'/g, "''")}'`;

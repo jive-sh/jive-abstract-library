@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Option } from "effect";
 import type { Install } from "./interface";
-import { installOutputFile, installSteps, shellScript } from "./steps";
+import { installSteps, shellScript } from "./steps";
 
 const PKG = "@jive-sh/skill-sync";
 const install = (overrides: Partial<Install>): Install => ({
@@ -47,21 +47,21 @@ describe.skipIf(process.platform === "win32")("shellScript", () => {
 
   test("runs every step in order in the directory, quoting arguments", () => {
     const dir = mkdtempSync(join(tmpdir(), "steps-test-"));
-    const result = run(shellScript({ steps: [
+    const result = run(shellScript([
       { argv: ["sh", "-c", "echo \"it's $1\" > out", "-", "one two"], onlyIfExists: Option.none() },
       { argv: ["sh", "-c", "echo second >> out"], onlyIfExists: Option.none() },
-    ], cwd: dir, outputDir: mkdtempSync(join(tmpdir(), "steps-output-")) }));
+    ], dir));
     expect(result.status).toBe(0);
     expect(readFileSync(join(dir, "out"), "utf8")).toBe("it's one two\nsecond\n");
   });
 
   test("a step whose file is missing is skipped, and one whose file an earlier step created runs", () => {
     const dir = mkdtempSync(join(tmpdir(), "steps-test-"));
-    const result = run(shellScript({ steps: [
+    const result = run(shellScript([
       { argv: ["touch", "made"], onlyIfExists: Option.none() },
       { argv: ["touch", "ran-made"], onlyIfExists: Option.some(join(dir, "made")) },
       { argv: ["touch", "ran-missing"], onlyIfExists: Option.some(join(dir, "missing")) },
-    ], cwd: dir, outputDir: mkdtempSync(join(tmpdir(), "steps-output-")) }));
+    ], dir));
     expect(result.status).toBe(0);
     expect([existsSync(join(dir, "ran-made")), existsSync(join(dir, "ran-missing"))]).toEqual([true, false]);
   });
@@ -69,28 +69,11 @@ describe.skipIf(process.platform === "win32")("shellScript", () => {
   test("stops at the first failure with its exit code", () => {
     const dir = mkdtempSync(join(tmpdir(), "steps-test-"));
     writeFileSync(join(dir, "marker"), "");
-    const result = run(shellScript({ steps: [
+    const result = run(shellScript([
       { argv: ["sh", "-c", "exit 7"], onlyIfExists: Option.none() },
       { argv: ["rm", "marker"], onlyIfExists: Option.none() },
-    ], cwd: dir, outputDir: mkdtempSync(join(tmpdir(), "steps-output-")) }));
+    ], dir));
     expect(result.status).toBe(7);
     expect(existsSync(join(dir, "marker"))).toBe(true);
-  });
-
-  test("a failure leaves everything the steps printed in the output file, and success deletes it", () => {
-    const dir = mkdtempSync(join(tmpdir(), "steps-test-"));
-    const failedOutput = mkdtempSync(join(tmpdir(), "steps-output-"));
-    const failed = run(shellScript({ steps: [
-      { argv: ["sh", "-c", "echo fetched; echo 'EACCES: permission denied' >&2; exit 1"], onlyIfExists: Option.none() },
-    ], cwd: dir, outputDir: failedOutput }));
-    expect(failed.status).toBe(1);
-    expect(failed.stdout + failed.stderr).toBe("");
-    expect(readFileSync(installOutputFile(failedOutput), "utf8"))
-      .toBe("Running: sh -c echo fetched; echo 'EACCES: permission denied' >&2; exit 1\nfetched\nEACCES: permission denied\n");
-
-    const succeededOutput = mkdtempSync(join(tmpdir(), "steps-output-"));
-    const succeeded = run(shellScript({ steps: [{ argv: ["true"], onlyIfExists: Option.none() }], cwd: dir, outputDir: succeededOutput }));
-    expect(succeeded.status).toBe(0);
-    expect(existsSync(succeededOutput)).toBe(false);
   });
 });

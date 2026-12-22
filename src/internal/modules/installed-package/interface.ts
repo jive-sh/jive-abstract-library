@@ -31,7 +31,7 @@ export type InstallRun = Data.TaggedEnum<{
   /**
    * In a process of its own that survives this one being stopped: its own session on macOS and Linux, and a
    * transient systemd user unit when this process runs in one, whose stop kills its whole cgroup. Waits for
-   * it, so a failure is still reported if this process outlives it.
+   * it, so a failure is still reported if this process outlives it, with the end of what the install printed.
    */
   Detached: { readonly systemdUnit: boolean };
   /**

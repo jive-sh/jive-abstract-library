@@ -1,15 +1,17 @@
 import { createRequire } from "node:module";
 import * as path from "node:path";
-import { Effect, FileSystem, Option, Schema, SchemaIssue, pipe } from "effect";
-import { implementing, type EffectGen } from "effective-modules";
+import { Effect, FileSystem, Option, Result, Schema, SchemaIssue, pipe } from "effect";
+import { effunct, implementing, type EffectGen } from "effective-modules";
 import { PLATFORMS } from "../builder/interface";
 import { libraryModules } from "../index";
 import { detectInstall } from "./detect";
 import type { IInstalledPackage, Install, InstallRun } from "./interface";
-import { installSteps, powerShellProgram, shellScript } from "./steps";
+import { installOutputFile, installSteps, powerShellProgram, shellScript } from "./steps";
 
 const DistTags = Schema.Record(Schema.String, Schema.String);
 const formatSchemaError = SchemaIssue.makeFormatterDefault();
+/** How much of a failed install's output its failure carries: the end, where the error is. */
+const INSTALL_OUTPUT_LINES = 30;
 
 export class InstalledPackageImpl extends implementing(libraryModules.InstalledPackage)
   .uses(libraryModules.OSPlatform, FileSystem.FileSystem)
@@ -101,7 +103,12 @@ export class InstalledPackageImpl extends implementing(libraryModules.InstalledP
     }
 
     if (run._tag === "Detached") {
-      const script = shellScript(steps, install.cwd);
+      const fs = this.getDependency(FileSystem.FileSystem);
+      const outputDir = yield* pipe(
+        fs.makeTempDirectory({ prefix: "jive-install-" }),
+        Effect.mapError((e) => `Cannot create a directory for the install's output: ${e.message}`),
+      );
+      const script = shellScript({ steps, cwd: install.cwd, outputDir });
       // systemd-run starts the unit from the user manager, which knows nothing of this process's
       // environment, so what the install needs is passed explicitly.
       const command = run.systemdUnit
@@ -115,9 +122,13 @@ export class InstalledPackageImpl extends implementing(libraryModules.InstalledP
           ],
         }
         : { command: "/bin/sh", args: ["-c", script] };
-      const exitCode = yield* osPlatform.runDetached({ ...command, cwd: install.cwd, env: install.env });
-      if (exitCode !== 0) return yield* Effect.fail(`installing ${input.packageName}@${input.version} exited with code ${exitCode}`);
-      return;
+      const ran = yield* Effect.result(effunct(osPlatform.runDetached.bind(osPlatform))({ ...command, cwd: install.cwd, env: install.env }));
+      if (Result.isSuccess(ran) && ran.success === 0) return;
+      const output = yield* pipe(fs.readFileString(installOutputFile(outputDir)), Effect.orElseSucceed(() => ""));
+      yield* Effect.ignore(fs.remove(outputDir, { recursive: true }));
+      if (Result.isFailure(ran)) return yield* Effect.fail(ran.failure);
+      const failure = `installing ${input.packageName}@${input.version} exited with code ${ran.success}`;
+      return yield* Effect.fail(output.trim() === "" ? failure : `${failure}:\n${lastLines(output, INSTALL_OUTPUT_LINES)}`);
     }
 
     for (const step of steps) {
@@ -145,4 +156,8 @@ function yarnInspectData(stdout: string): Option.Option<string> {
     }
   }
   return Option.none();
+}
+
+function lastLines(text: string, count: number): string {
+  return text.trimEnd().split("\n").slice(-count).join("\n");
 }

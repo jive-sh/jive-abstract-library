@@ -21,9 +21,13 @@ import { installedPackageLayer } from "./upgrade";
  * restart (see `InstallRun.Detached`). On Windows, whose running executables cannot be replaced, this
  * process exits for the install to proceed, and the install script starts the daemon again.
  *
+ * Each check first reads the version installed where this process runs from. When something else installed a
+ * newer one (a person's `upgrade`, or another user's install, which restarts only that user's daemons), a
+ * registered daemon exits so its service manager starts the new version.
+ *
  * Fire and forget, like `exitWhenUninstalled`. A process not inside an install of the package (a build run
- * from a checkout) says so once and is never upgraded. A failed check or install is logged and retried at
- * the next check; the same failure twice in a row is logged once.
+ * from a checkout) says so once and is never upgraded. A failed check or install is logged, a failed install
+ * with the end of what it printed, and retried at the next check; the same failure twice in a row is logged once.
  */
 
 export interface AutoUpgradeOptions {
@@ -89,29 +93,32 @@ function* keepUpgraded(options: AutoUpgradeOptions): EffectGen<void, string, Req
     `Keeping ${packageName} ${running} up to date: checking every ${CHECK_INTERVAL} with ${install.packageManager} in ${install.cwd}`,
   );
   const progress: Progress = { lastReport: "", installedWithoutRestart: Option.none() };
-  const target = { packageName, install, running, platform: maybePlatform.value, run };
+  const target: Target = {
+    packageName, install, running, platform: maybePlatform.value, run, registered: Option.isSome(maybeRegistration),
+  };
   yield* Effect.forever(Effect.gen(function* () {
     yield* effunct(checkOnce)(target, progress);
     yield* Effect.sleep(CHECK_INTERVAL);
   }));
 }
 
-function* checkOnce(
-  target: {
-    readonly packageName: string;
-    readonly install: Install;
-    readonly running: string;
-    readonly platform: string;
-    readonly run: InstallRun;
-  },
-  progress: Progress,
-): EffectGen<void, never, Requirements> {
+interface Target {
+  readonly packageName: string;
+  readonly install: Install;
+  /** The version this process runs: the one installed when it started. */
+  readonly running: string;
+  readonly platform: string;
+  readonly run: InstallRun;
+  /** Whether this process was started from a daemon registration, whose service manager restarts it. */
+  readonly registered: boolean;
+}
+
+function* checkOnce(target: Target, progress: Progress): EffectGen<void, never, Requirements> {
   const { packageName, install, running, platform, run } = target;
   const installedPackage = yield* libraryModules.InstalledPackage;
-  const report = (message: string) => Effect.gen(function* () {
-    if (message !== progress.lastReport) yield* Effect.log(message);
-    progress.lastReport = message;
-  });
+  const report = (message: string) => reportOnce(progress, message);
+
+  if (yield* effunct(restartOntoNewerInstall)(target, progress)) return;
 
   const tags = yield* Effect.result(effunct(installedPackage.distTags.bind(installedPackage))({ packageName, install }));
   if (Result.isFailure(tags)) return yield* report(`Could not check for a newer ${packageName}: ${tags.failure}`);
@@ -141,9 +148,46 @@ function* checkOnce(
     yield* Effect.log(`Exiting so ${packageName} ${latest} can replace this executable`);
     return yield* Effect.sync(() => process.exit(0));
   }
-  // Reached only when installing did not restart this process, which re-registering the daemon does.
+  // Reached when installing did not restart this process, which re-registering its own daemon does.
+  if (yield* effunct(restartOntoNewerInstall)(target, progress)) return;
   progress.installedWithoutRestart = Option.some(latest);
-  yield* Effect.log(`Installed ${packageName} ${latest}, but this process was not restarted; it runs ${running} until it is`);
+  yield* Effect.log(
+    `Installed ${packageName} ${latest}, but ${install.packageDir} still holds ${running}, so this process was not restarted`,
+  );
+}
+
+/**
+ * Restarts this process when the version installed where it runs from is newer than the one it runs. That happens
+ * when another process installed it (a person's `upgrade`, or an install by another user, which re-registers only
+ * that user's daemons) or when this process's own install did not restart it. It exits non-zero, which every
+ * registration's service manager restarts (launchd's KeepAlive, systemd's Restart=on-failure, the scheduled task's
+ * loop). A process not started from a registration has nothing to restart it, so it only says so. Returns whether a
+ * newer version is installed.
+ */
+function* restartOntoNewerInstall(target: Target, progress: Progress): EffectGen<boolean, never, Requirements> {
+  const { packageName, install, running } = target;
+  const installedPackage = yield* libraryModules.InstalledPackage;
+  const installed = yield* Effect.result(effunct(installedPackage.version.bind(installedPackage))(install));
+  if (Result.isFailure(installed)) {
+    yield* reportOnce(progress, `Could not read which ${packageName} is installed: ${installed.failure}`);
+    return false;
+  }
+  const version = installed.success;
+  if (Bun.semver.order(version, running) <= 0) return false;
+  if (!target.registered) {
+    yield* reportOnce(progress, `${packageName} ${version} is installed but this process runs ${running}; restart it to run ${version}`);
+    return true;
+  }
+  yield* Effect.log(`${packageName} ${version} is installed but this process runs ${running}; exiting so its service manager starts ${version}`);
+  return yield* Effect.sync(() => process.exit(1));
+}
+
+/** Logs `message` unless it is the last thing logged, so a failure or wait that repeats every check is logged once. */
+function reportOnce(progress: Progress, message: string): Effect.Effect<void> {
+  return Effect.gen(function* () {
+    if (message !== progress.lastReport) yield* Effect.log(message);
+    progress.lastReport = message;
+  });
 }
 
 /** How the install escapes this process being stopped by it, decided by what started this process. */

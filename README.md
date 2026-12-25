@@ -108,6 +108,8 @@ Every test file runs when:
 
 Its log names the passed run, the changed files and the test files it runs, or why it runs every one.
 
+A package with no test files passes on its type check alone.
+
 ## The `library` block
 
 Every field is required: the schema is how an author finds out what can be configured.
@@ -164,6 +166,19 @@ reading, output printing and exit codes), `makeJivePackageJsonSchema` (the field
 abstract's own block), `discoverLibrarySchema` and `resolveCopyEntries` (the `library` block narrowed to a package's
 files, and the build's check of `copy`, each taking the paths the abstract's own build writes), and the release
 helpers (`releaseVersion`, `planNpmRelease`, `publishPackage`).
+
+An abstract whose hook does what this package's does, alone or among other steps, runs it with `runLibraryHook(hook)`,
+where `hook` is one of the six names above. An audit that also checks the abstract's own output:
+
+```ts
+export const audit = makeCicdCommand("audit", "jive-abstract-library's audit, then check the built site", function* () {
+  yield* runLibraryHook("audit");
+  yield* checkSite();
+});
+```
+
+It runs the installed `jive-library` in the package's folder with the calling hook's environment, input and output, and
+fails when that hook fails. `bun run jive:cicd:<hook>` puts `jive-library` on PATH.
 
 ## Developing
 

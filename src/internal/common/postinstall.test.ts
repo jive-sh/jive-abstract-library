@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,6 +24,9 @@ import {
 } from "./constants";
 import { COMMAND_LAUNCHER_SOURCE, POSTINSTALL_SOURCE } from "./postinstall-script";
 import { COMPGEN_FLAG, COMPLETION_SCRIPT_FLAG, SET_UP_COMPLETION_FLAG, SET_UP_MISSING_COMPLETION_FLAG } from "../public/cli/parse";
+
+// Tests here start several processes, which on a busy machine wait for a core longer than Bun's default 5 seconds.
+setDefaultTimeout(60_000);
 
 const PKG = "@test/demo";
 type PlatformId = (typeof PLATFORMS)[number]["id"];

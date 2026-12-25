@@ -114,6 +114,25 @@ test("runs every test when no run has passed on the branch", async () => {
   expect(output).toContain("Ran 2 tests across 2 files.");
 }, 60_000);
 
+test("passes a package that has no test files on its type check alone", async () => {
+  const { dir } = makePackage();
+  lastPassedCommit = null;
+  rmSync(join(dir, "src", "a.test.ts"));
+  rmSync(join(dir, "src", "b.test.ts"));
+  const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
+  expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+  expect(output).toContain("Running every test file");
+}, 60_000);
+
+test("fails when every test runs and one fails", async () => {
+  const { dir } = makePackage();
+  lastPassedCommit = null;
+  writeFileSync(join(dir, "src", "a.ts"), "export const a: number = -1;\n");
+  const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
+  expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+  expect(output).toContain("✗ bun test exited 1");
+}, 60_000);
+
 test("fails on a type error before running any test", async () => {
   const { dir, firstCommit } = makePackage();
   lastPassedCommit = firstCommit;

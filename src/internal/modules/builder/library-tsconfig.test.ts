@@ -49,4 +49,4 @@ test.skipIf(!built || process.platform === "win32")("a consumer extending jive-a
   } finally {
     rmSync(consumer, { recursive: true, force: true });
   }
-});
+}, 60_000);

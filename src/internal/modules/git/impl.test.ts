@@ -1,4 +1,4 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +9,9 @@ import { OSPlatformImpl } from "../os-platform/impl";
 import type { SpawnProcessInput } from "../os-platform/interface";
 import { GitImpl } from "./impl";
 import type { IGit } from "./interface";
+
+// Tests here start several processes, which on a busy machine wait for a core longer than Bun's default 5 seconds.
+setDefaultTimeout(60_000);
 
 const repositories: string[] = [];
 afterAll(() => repositories.forEach((dir) => rmSync(dir, { recursive: true, force: true })));

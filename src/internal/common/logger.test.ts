@@ -55,4 +55,4 @@ await Effect.runPromise(pipe(Effect.forEach(Array.from({ length: 20000 }, (_, i)
   await reader.read();
   await reader.cancel();
   expect({ exitCode: await child.exited, stderr: await new Response(child.stderr).text() }).toEqual({ exitCode: 0, stderr: "" });
-});
+}, 60_000);

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { Duration, Effect, Fiber, Layer, Logger, Option, Result, pipe } from "effect";
+import { Clock, Effect, Layer, Logger, Option, Result, pipe } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { TestClock } from "effect/testing";
 import { effunct } from "effective-modules";
@@ -102,14 +102,13 @@ function release(input: {
 }
 
 /**
- * Deploys to `latest` while moving the clock on 10 seconds at a time, up to `advanceSeconds`, and returns
- * the outcome and what was logged. With `writeJobSummary`, the deploy is given a job summary file in the
- * fixture's folder, and its contents are returned. Each step first lets real time pass, so the deploy's file and process
- * work reaches its next sleep before the clock moves.
+ * Deploys to `latest` and returns the outcome and what was logged. With `writeJobSummary`, the deploy is given a job
+ * summary file in the fixture's folder, and its contents are returned. The deploy's own sleep moves the test clock on by
+ * its length and ends at once: a clock moved from outside would have to guess when the deploy's file work, which takes
+ * real time, has reached that sleep, and one moved too early leaves the deploy asleep forever.
  */
 async function deploy(
   fixture: ReturnType<typeof release>,
-  advanceSeconds: number,
   writeJobSummary = false,
   provisionWithJive: Option.Option<{ serverUrl: string }> = Option.none(),
 ) {
@@ -119,22 +118,21 @@ async function deploy(
   const capture = Logger.make(({ message }) => { logs.push(Array.isArray(message) ? message.join(" ") : String(message)); });
   const result = await Effect.runPromise(pipe(
     Effect.gen(function* () {
-      const fiber = yield* Effect.forkChild(Effect.result(effunct(function* () {
-        yield* (yield* libraryModules.Deployer).deploy({
-          environment: "latest",
-          sourceCommitSha: "abcdef1234",
-          maybeJobSummaryPath: writeJobSummary ? Option.some(jobSummaryPath) : Option.none(),
-          provisionWithJive,
-        });
-      })()));
-      for (let advanced = 0; advanced < advanceSeconds; advanced += 10) {
-        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 5)));
-        yield* TestClock.adjust(Duration.seconds(10));
-      }
-      return yield* Fiber.join(fiber);
+      const testClock = yield* TestClock.make();
+      return yield* pipe(
+        Effect.result(effunct(function* () {
+          yield* (yield* libraryModules.Deployer).deploy({
+            environment: "latest",
+            sourceCommitSha: "abcdef1234",
+            maybeJobSummaryPath: writeJobSummary ? Option.some(jobSummaryPath) : Option.none(),
+            provisionWithJive,
+          });
+        })()),
+        Effect.provideService(Clock.Clock, { ...testClock, sleep: testClock.adjust }),
+      );
     }),
+    Effect.scoped,
     Effect.provide(fixture.layer),
-    Effect.provide(TestClock.layer()),
     Effect.provide(Logger.layer([capture])),
   ));
   return { result, logs, jobSummary: writeJobSummary ? readFileSync(jobSummaryPath, "utf8") : "" };
@@ -143,7 +141,7 @@ async function deploy(
 describe("publishing a release", () => {
   test("publishes the base package only after every platform package downloads, logging the wait", async () => {
     const fixture = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 2 } });
-    const { result, logs } = await deploy(fixture, 60, true);
+    const { result, logs } = await deploy(fixture, true);
     expect(Result.isSuccess(result)).toBe(true);
     expect(fixture.events).toEqual([
       "publish darwin-arm64",
@@ -161,7 +159,7 @@ describe("publishing a release", () => {
 
   test("leaves the base package unpublished when a platform package never downloads", async () => {
     const fixture = release({ downloadableAfter: { "darwin-arm64": 0 } });
-    const { result, jobSummary } = await deploy(fixture, 960, true);
+    const { result, jobSummary } = await deploy(fixture, true);
     expect(fixture.events).not.toContain("publish base");
     expect(Result.isFailure(result) && result.failure).toBe(
       "After 15 minutes the registry still does not serve every platform package, so the base package was not published:"
@@ -172,7 +170,7 @@ describe("publishing a release", () => {
 
   test("appends each platform package's download time to the job summary, slowest last", async () => {
     const fixture = release({ downloadableAfter: { "darwin-arm64": 1, "linux-x64": 0 } });
-    const { result, jobSummary } = await deploy(fixture, 30, true);
+    const { result, jobSummary } = await deploy(fixture, true);
     expect(Result.isSuccess(result)).toBe(true);
     expect(jobSummary).toBe([
       "Earlier step's summary",
@@ -190,7 +188,7 @@ describe("publishing a release", () => {
 
   test("logs download times that read back as the release's times", async () => {
     const fixture = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 2 } });
-    const { logs } = await deploy(fixture, 60);
+    const { logs } = await deploy(fixture);
     expect(parseReleaseDownloadTimes(logs)).toEqual([{
       packageName: PKG,
       version: "1.0.0",
@@ -201,7 +199,7 @@ describe("publishing a release", () => {
 
   test("checks the registry the package publishes to", async () => {
     const fixture = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 0 }, publishConfig: { registry: "https://registry.example/" } });
-    const { result, logs } = await deploy(fixture, 10);
+    const { result, logs } = await deploy(fixture);
     expect(Result.isSuccess(result)).toBe(true);
     expect(fixture.registries).toEqual([Option.some("https://registry.example/"), Option.some("https://registry.example/")]);
     expect(logs).toContain("Waiting for https://registry.example/ to serve all 2 platform packages before publishing the base package (checking every 10 seconds, for up to 15 minutes)");
@@ -212,12 +210,12 @@ describe("running a release again after an earlier run stopped partway", () => {
   test("publishes what the earlier run left out, skipping platform packages it published with the same contents", async () => {
     const registry = new Map<string, string>();
     const first = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 0 }, registry, failingPublish: "linux-x64" });
-    const { result: firstResult } = await deploy(first, 10);
+    const { result: firstResult } = await deploy(first);
     expect(Result.isFailure(firstResult)).toBe(true);
     expect([...registry.keys()]).toEqual([`${PKG}@1.0.0-latest-darwin-arm64`]);
 
     const rerun = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 0 }, registry });
-    const { result, logs } = await deploy(rerun, 10);
+    const { result, logs } = await deploy(rerun);
     expect(Result.isSuccess(result)).toBe(true);
     expect(rerun.events).toEqual([
       "publish linux-x64",
@@ -233,10 +231,10 @@ describe("running a release again after an earlier run stopped partway", () => {
   test("publishes only the base package when the earlier run published every platform package", async () => {
     const registry = new Map<string, string>();
     const first = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 0 }, registry, failingPublish: "base" });
-    await deploy(first, 10);
+    await deploy(first);
 
     const rerun = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 0 }, registry });
-    const { result } = await deploy(rerun, 10);
+    const { result } = await deploy(rerun);
     expect(Result.isSuccess(result)).toBe(true);
     expect(rerun.events.filter((event) => event.startsWith("publish"))).toEqual(["publish base"]);
   });
@@ -244,10 +242,10 @@ describe("running a release again after an earlier run stopped partway", () => {
   test("fails before provisioning or publishing anything when a published platform package holds another build", async () => {
     const registry = new Map<string, string>();
     const first = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 0 }, registry, failingPublish: "linux-x64" });
-    await deploy(first, 10);
+    await deploy(first);
 
     const rerun = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 0 }, registry, build: "b" });
-    const { result } = await deploy(rerun, 10, false, Option.some({ serverUrl: "https://jive.example" }));
+    const { result } = await deploy(rerun, false, Option.some({ serverUrl: "https://jive.example" }));
     expect(rerun.events).toEqual([]);
     expect(Result.isFailure(result) && result.failure).toBe(
       "npm's registry already lists 1 of this release's platform packages with contents other than this build's, so nothing was published:"
@@ -258,7 +256,7 @@ describe("running a release again after an earlier run stopped partway", () => {
 
   test("publishes nothing when the base package is already listed, since an earlier run finished the release", async () => {
     const fixture = release({ downloadableAfter: {}, published: [`${PKG}@1.0.0`] });
-    const { result, logs } = await deploy(fixture, 0);
+    const { result, logs } = await deploy(fixture);
     expect(Result.isSuccess(result)).toBe(true);
     expect(fixture.events).toEqual([]);
     expect(logs).toContain(`${PKG}@1.0.0 is already on npm's registry, so an earlier run released it and there is nothing to publish`);
@@ -270,7 +268,7 @@ describe("provisioning with Jive", () => {
 
   test("asks Jive once, after packing and before any package is published", async () => {
     const fixture = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 0 } });
-    const { result } = await deploy(fixture, 10, false, server);
+    const { result } = await deploy(fixture, false, server);
     expect(Result.isSuccess(result)).toBe(true);
     expect(fixture.events.slice(0, 3)).toEqual([
       `provision ${PKG}`,
@@ -282,14 +280,14 @@ describe("provisioning with Jive", () => {
 
   test("publishes nothing when Jive refuses", async () => {
     const fixture = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 0 }, provisionFailure: "Jive refused: not registered" });
-    const { result } = await deploy(fixture, 10, false, server);
+    const { result } = await deploy(fixture, false, server);
     expect(Result.isFailure(result) && result.failure).toBe("Jive refused: not registered");
     expect(fixture.events.filter((event) => event.startsWith("publish"))).toEqual([]);
   });
 
   test("does not ask Jive when the package has not opted in", async () => {
     const fixture = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 0 } });
-    const { result } = await deploy(fixture, 10);
+    const { result } = await deploy(fixture);
     expect(Result.isSuccess(result)).toBe(true);
     expect(fixture.events.filter((event) => event.startsWith("provision"))).toEqual([]);
   });

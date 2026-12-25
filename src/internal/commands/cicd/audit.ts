@@ -36,8 +36,10 @@ export function* typeCheckAndTestChanges(): EffectGen<void, string, AuditModules
     : `Running the ${selection.testFiles.length} of ${selection.total} test files that depend on a changed file:\n  ${selection.testFiles.join("\n  ")}`);
   const tests = yield* osPlatform.spawnProcess({
     command: "bun",
-    // `bun test` takes an argument starting with ./ as a path, and any other as a filter on paths.
-    args: ["test", ...(selection._tag === "Everything" ? [] : selection.testFiles.map((file) => `./${file}`))],
+    // Every test file of a package may be none, which `bun test` fails by default. The files a change selects exist, so
+    // running none of those stays a failure. `bun test` takes an argument starting with ./ as a path, and any other as a
+    // filter on paths.
+    args: ["test", ...(selection._tag === "Everything" ? ["--pass-with-no-tests"] : selection.testFiles.map((file) => `./${file}`))],
     env: checkEnv,
     stdout: "inherit",
     stderr: "inherit",

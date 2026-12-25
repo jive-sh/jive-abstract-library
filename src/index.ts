@@ -4,7 +4,8 @@
  * What lives here: the shape a package.json must have to be built by this abstract, the release helpers a
  * package's own deploy script may need, the dev server, daemon registration, upgrades, and the pieces every
  * other abstract builds its own CLI from: `makeCicdCommandFactory` (the six hooks' input reading, output printing
- * and exit handling), `makeJivePackageJsonSchema` (the fields every Jive package has, plus that abstract's own block),
+ * and exit handling), `runLibraryHook` (one of this package's own hooks, run as a step of that abstract's),
+ * `makeJivePackageJsonSchema` (the fields every Jive package has, plus that abstract's own block),
  * `discoverLibrarySchema` and `resolveCopyEntries` (the `library` block narrowed to a package's files, and the build's
  * check of `jive.library.copy`, each taking the paths the extending abstract's own build writes) and `loadPackageJson`. An abstract imports these rather than restating them. A package's own modules run host
  * processes through `OSPlatform`, and a CLI built with `Cli` logs through `Cli.terminalLogger`.
@@ -48,6 +49,8 @@ export { DeployPlan } from "./internal/public/deploy-plan";
 
 export { makeCicdCommandFactory, type CicdCommand, type CicdCommandFactory } from "./internal/common/command";
 export type { PipelineContext } from "./internal/common/pipeline-context";
+
+export { runLibraryHook, type LibraryHook } from "./internal/public/library-hook";
 
 export { discoverDaemonNames, packageRootDir } from "./internal/public/daemons";
 

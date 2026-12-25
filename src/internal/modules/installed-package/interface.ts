@@ -37,8 +37,8 @@ export interface PlatformPackage {
  * new file at its path, while a running process keeps the file it started from.
  */
 export interface FileIdentity {
-  readonly device: number;
-  readonly inode: number;
+  readonly device: bigint;
+  readonly inode: bigint;
 }
 
 /** Where `installVersion` runs the install, which decides what it can survive. */

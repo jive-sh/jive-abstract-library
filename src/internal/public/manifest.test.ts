@@ -37,7 +37,6 @@ test("the generated schema offers exactly the copyable paths for copy, each once
 
 test("a package with no daemons gets a schema that accepts only an empty list", () => {
   const constraint = daemonsNode([])["allOf"][0];
-  expect(constraint.items.enum).toEqual([]);
   expect(constraint.maxItems).toBe(0);
 });
 

@@ -99,7 +99,7 @@ describe.skipIf(process.platform === "win32")("installedProgram", () => {
   test("is the program's file once the command is linked to it, as postinstall.cjs leaves it", async () => {
     const input = files();
     linkSync(input.platformPackage.programPath, input.commandPath);
-    const { dev, ino } = statSync(input.platformPackage.programPath);
+    const { dev, ino } = statSync(input.platformPackage.programPath, { bigint: true });
     expect(await programOf(input)).toEqual(Option.some({ device: dev, inode: ino }));
   });
 

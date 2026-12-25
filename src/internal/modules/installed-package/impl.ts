@@ -181,7 +181,8 @@ export class InstalledPackageImpl extends implementing(libraryModules.InstalledP
   private *fileIdentity(file: string): EffectGen<Option.Option<FileIdentity>> {
     const info = yield* Effect.result(this.getDependency(FileSystem.FileSystem).stat(file));
     if (Result.isFailure(info)) return Option.none();
-    return Option.map(info.success.ino, (inode) => ({ device: info.success.dev, inode }));
+    // Effect 4.0 reports both IDs as numbers, and 4.1 and later as bigints.
+    return Option.map(info.success.ino, (inode) => ({ device: BigInt(info.success.dev), inode: BigInt(inode) }));
   }
 
   /**

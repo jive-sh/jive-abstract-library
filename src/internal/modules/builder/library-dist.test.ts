@@ -17,13 +17,15 @@ const built = existsSync(emitted);
 if (!built && "CI" in process.env) throw new Error(`${emitted} is missing: CI runs the build before this test`);
 
 const EMBEDDED = { POSTINSTALL_SOURCE: "internal/common/postinstall.cjs", COMMAND_LAUNCHER_SOURCE: "internal/common/command-launcher.cjs" };
+/** What the build itself runs, embedded the same way. */
+const EMIT_SOURCE = "internal/modules/builder/emit-source.cjs";
 const Embedded = Schema.Struct({ POSTINSTALL_SOURCE: Schema.String, COMMAND_LAUNCHER_SOURCE: Schema.String });
 
 const outdir = mkdtempSync(join(tmpdir(), "library-dist-"));
 afterAll(() => rmSync(outdir, { recursive: true, force: true }));
 
 test.skipIf(!built)("the emitted JS has the files postinstall-script.ts embeds, unchanged, and bundles them as their text", async () => {
-  for (const file of Object.values(EMBEDDED)) {
+  for (const file of [...Object.values(EMBEDDED), EMIT_SOURCE]) {
     expect({ file, text: readFileSync(join(emitted, file), "utf8") }).toEqual({ file, text: readFileSync(join(root, "src", file), "utf8") });
   }
 

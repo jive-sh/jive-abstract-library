@@ -9,6 +9,7 @@ import { libraryModules, type LibraryModules } from "../../modules";
 import { SPAWN_PROCESS_DEFAULTS } from "../../modules/os-platform/interface";
 import { TestSelection } from "../../modules/test-selection/interface";
 import { hasTestFile } from "../../modules/test-selection/test-files";
+import { listUnreadFiles } from "./unread-files";
 
 type AuditModules = LibraryModules.OSPlatform | LibraryModules.Git | LibraryModules.PipelineHistory | LibraryModules.TestSelection | FileSystem.FileSystem;
 
@@ -100,6 +101,9 @@ export const audit = makeCicdCommand(
   "type-check the package, run the test files that depend on a file changed since the branch's last passed pipeline run, lint it and check its formatting: every check runs, and the failures are listed at the end",
   function* () {
     const sourceChecks = yield* libraryModules.SourceChecks;
-    yield* pipe(runEvery([Effect.gen(typeCheck), Effect.gen(testChanges), Effect.gen(() => sourceChecks.checkSource())]), Effect.provide(BunFileSystem.layer));
+    yield* pipe(
+      runEvery([Effect.gen(typeCheck), Effect.gen(testChanges), Effect.gen(() => sourceChecks.checkSource()), Effect.gen(listUnreadFiles)]),
+      Effect.provide(BunFileSystem.layer),
+    );
   },
 );

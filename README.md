@@ -152,6 +152,15 @@ extends that file, this package included. It sets Bun's bundler-mode TypeScript 
   `node_modules`, never this package's. Every `.ts`, `.tsx`, `.mts` and `.cts` file under `src` is included, so the audit
   type-checks it and the build emits it, imported or not. Of two files that differ only in extension, such as `view.ts` and
   `view.tsx`, TypeScript reads the `.ts` one alone.
+- **A package includes its tests and scripts too, so that the audit type-checks them**, by naming their folders in an
+  `include` of its own, which replaces the shared one. The build emits `src` alone whatever `include` says, so none of them
+  ships. Source that imports a file from outside `src` fails the build, since the built package would lack it. A folder whose
+  files need other options, such as browser code that needs `DOM`, gets a `tsconfig.json` of its own instead:
+
+```json
+{ "extends": "jive-abstract-library/tsconfig.json", "include": ["src", "test", "scripts"] }
+```
+
 - **A package with `.tsx` files sets its own `jsx`**, since only it knows its JSX runtime, and adds `DOM` to `lib` if it runs
   in a browser. Without `jsx`, TypeScript refuses the first tag. A published library uses `react-jsx`, which emits `.js`;
   `preserve` emits `.jsx` files that only a bundler can read:
@@ -183,6 +192,34 @@ extends that file, this package included. It sets Bun's bundler-mode TypeScript 
 ```json
 { "extends": "jive-abstract-library/tsconfig.json", "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }
 ```
+
+### TypeScript the type check doesn't read
+
+The audit's type check reads the files the package's `tsconfig.json` includes and those they import. When git tracks others,
+the audit ends with a list of them, just before its failures. The list is not a failure yet. **A later version checks every
+TypeScript file git tracks, with the options of the nearest `tsconfig.json` above it, and fails on their errors**, so covering
+them now shows those errors early.
+
+```text
+The type check doesn't read 6 of the 40 TypeScript files git tracks, so a type error in one passes. A later version of jive-abstract-library will fail on it:
+  2 in no tsconfig. Add their folders to "include" in tsconfig.json, or take them out of its "exclude":
+    test/: hooks.test.ts, fakes/api.ts
+  2 only in another tsconfig, which this audit doesn't run. Add them to tsconfig.json as well, or, if they need other options, move that config to tsconfig.json in their folder:
+    tsconfig.dashboard.json: 2 in dashboard/
+  1 in a tsconfig.json of their own folder, which that version reads: nothing to set up:
+    design/tsconfig.json: 1 in design/
+  1 skipped, since TypeScript reads one of two files whose names differ only in extension. Rename one:
+    src/view.tsx, beside src/view.ts
+  3 more can't be checked, as the dependencies of test/fixture aren't installed
+```
+
+- **Only in another tsconfig** says nothing of whether the file is checked: a package's audit script may run
+  `tsc -p tsconfig.dashboard.json` itself, which this audit can't know. It is still listed, because the later version looks for
+  the name `tsconfig.json`.
+- **A package of its own whose dependencies aren't installed**, a fixture or a template, is no mistake, so its files are only
+  counted. No type check could say anything about them.
+- **Declaration files** (`.d.ts`) are left out: with `skipLibCheck`, TypeScript checks none of them, read or not.
+- A folder gets one line, with at most 20 names on it, and a config gets one line, since it names its files itself.
 
 ## The shared lint and format settings
 

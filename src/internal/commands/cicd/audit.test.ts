@@ -203,6 +203,69 @@ test.each([
   60_000,
 );
 
+const FIXTURE = '{ "name": "fixture", "dependencies": { "third-party": "1.0.0" } }';
+/** One file that the type check reads, and one or more for each reason it doesn't read others, each clean for the lint. */
+const PARTLY_READ = {
+  "tsconfig.json": COVERS_SRC,
+  "src/index.ts": 'export { helper } from "../lib/imported";\n',
+  "lib/imported.ts": "export const helper = 1;\n",
+  "src/view.ts": "export const view = 1;\n",
+  "src/view.tsx": "export const view = 1;\n",
+  "src/types.d.ts": "declare const VERSION: string;\n",
+  "lib/types.d.ts": "declare const OTHER: string;\n",
+  "test/hooks.ts": "export const hooks = 1;\n",
+  "test/fakes/api.ts": "export const api = 1;\n",
+  "tsconfig.tools.json": '{ "extends": "./tsconfig.json", "include": ["tools"] }',
+  "tools/run.ts": "export const run = 1;\n",
+  "design/tsconfig.json": '{ "extends": "../tsconfig.json", "include": ["."] }',
+  "design/page.ts": "export const page = 1;\n",
+  "fixture/package.json": FIXTURE,
+  "fixture/index.ts": 'export { third } from "third-party";\n',
+  "fixture/theme.ts": "export const theme = 1;\n",
+};
+
+test("lists the TypeScript that git tracks and the type check doesn't read, last, and passes", async () => {
+  const dir = makePackageOf(PARTLY_READ);
+  writeFileSync(join(dir, "test", "untracked.ts"), "export const untracked = 1;\n");
+  const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
+  expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+  expect(output.slice(output.indexOf("The type check doesn't read")).trim()).toBe(
+    [
+      "The type check doesn't read 5 of the 10 TypeScript files git tracks, so a type error in one passes. A later version of jive-abstract-library will fail on it:",
+      '  2 in no tsconfig. Add their folders to "include" in tsconfig.json, or take them out of its "exclude":',
+      "    test/: fakes/api.ts, hooks.ts",
+      "  1 only in another tsconfig, which this audit doesn't run. Add them to tsconfig.json as well, or, if they need other options, move that config to tsconfig.json in their folder:",
+      "    tsconfig.tools.json: 1 in tools/",
+      "  1 in a tsconfig.json of their own folder, which that version reads: nothing to set up:",
+      "    design/tsconfig.json: 1 in design/",
+      "  1 skipped, since TypeScript reads one of two files whose names differ only in extension. Rename one:",
+      "    src/view.tsx, beside src/view.ts",
+      "  2 more can't be checked, as the dependencies of fixture aren't installed",
+    ].join("\n"),
+  );
+}, 60_000);
+
+test("keeps the failures after that list, and drops from it what the package then covers", async () => {
+  const dir = makePackageOf({ ...PARTLY_READ, "test/hooks.ts": 'export const hooks: number = "one";\n' });
+  const missed = await audit({ dir, launch: FROM_SOURCE });
+  expect(missed.exitCode).toBe(0);
+  writeFileSync(join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions: { noEmit: true, types: [] }, include: ["src", "test", "tools"] }));
+  const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
+  expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+  expect(output).toContain("test/hooks.ts(1,14): error TS2322");
+  expect(output).toContain("The type check doesn't read 2 of the 10 TypeScript files git tracks");
+  expect(output.trim()).toEndWith("\n✗ tsc exited 2");
+}, 60_000);
+
+test("prints no such list when the type check reads everything, or reads nothing and fails", async () => {
+  const whole = await audit({ dir: makePackageOf({ "tsconfig.json": COVERS_SRC, "src/index.ts": "export const answer = 42;\n" }), launch: FROM_SOURCE });
+  expect(whole).toMatchObject({ exitCode: 0 });
+  expect(whole.output).not.toContain("doesn't read");
+  const nothing = await audit({ dir: makePackageOf({ "tsconfig.json": COVERS_SRC, "lib/index.ts": "export const answer = 42;\n" }), launch: FROM_SOURCE });
+  expect(nothing).toMatchObject({ exitCode: 1 });
+  expect(nothing.output).not.toContain("doesn't read");
+}, 60_000);
+
 test("type-checks JavaScript that the tsconfig.json asks for", async () => {
   const tsconfig = JSON.stringify({ compilerOptions: { noEmit: true, types: [], checkJs: true }, include: ["src"] });
   const { output, exitCode } = await audit({

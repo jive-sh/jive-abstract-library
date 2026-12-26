@@ -1,4 +1,4 @@
-import { Array as Arr, Effect, FileSystem, Option, Record, pipe } from "effect";
+import { Array as Arr, Effect, FileSystem, Option, Record, Schema, pipe } from "effect";
 import { effunct, implementing, type EffectGen } from "effective-modules";
 import { basename, dirname, relative, resolve } from "node:path";
 import { resolveCopyEntries, type CopyEntry } from "../../public/copy";
@@ -17,12 +17,16 @@ import {
 } from "../../common/constants";
 import { jsonFileText } from "../../common/json";
 import { COMMAND_LAUNCHER_SOURCE, POSTINSTALL_SOURCE } from "../../common/postinstall-script";
-import { typeScriptCompiler } from "../../common/typescript";
+import { typeScriptDir } from "../../common/typescript";
 import { COMPLETION_PROTOCOL, COMPLETION_PROTOCOL_FLAG } from "../../public/cli/parse";
 import { libraryModules } from "../index";
 import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";
 import { BASE_PACKAGE_DIR, PLATFORMS, type BuildInput, type BuildResult, type IBuilder, type Platform } from "./interface";
 import { LOCAL_ENVIRONMENT } from "../../public/manifest";
+import emitSourceText from "./emit-source.cjs" with { type: "text" };
+
+/** Embedded as text because the published CLI is a compiled binary with no source files on disk for `node` to run. */
+const EMIT_SOURCE = Schema.decodeUnknownSync(Schema.String)(emitSourceText);
 
 /**
  * Source package layout the builder reads:
@@ -251,21 +255,25 @@ export class BuilderImpl
   private *transpileLibrarySource(context: BuildContext, packageDir: string): EffectGen<void, string> {
     const tsconfigPath = resolve(context.rootDir, "tsconfig.json");
 
-    const tsc = yield* pipe(
-      Effect.gen(() => typeScriptCompiler(context.rootDir)),
+    const sourceDir = resolve(context.rootDir, SOURCE_DIR);
+    const typescript = yield* pipe(
+      Effect.gen(() => typeScriptDir(context.rootDir)),
       Effect.provideService(libraryModules.OSPlatform, this.dependencies.OSPlatform),
       Effect.provideService(FileSystem.FileSystem, this.getDependency(FileSystem.FileSystem)),
     );
 
     const result = yield* this.dependencies.OSPlatform.spawnProcess({
       ...SPAWN_PROCESS_DEFAULTS,
-      command: tsc.command,
+      command: "node",
       args: [
-        ...tsc.args,
+        "-e",
+        EMIT_SOURCE,
+        typescript,
+        sourceDir,
         "--project",
         tsconfigPath,
         "--rootDir",
-        resolve(context.rootDir, SOURCE_DIR),
+        sourceDir,
         "--outDir",
         resolve(packageDir, OUTDIR),
         "--pretty",
@@ -287,7 +295,7 @@ export class BuilderImpl
     }
     // tsc writes only what it compiles. A module's other files, such as the .cjs files postinstall-script.ts embeds as
     // text, must sit next to the emitted JS, unchanged, for the emitted JS to find them.
-    yield* this.copyNonTypeScriptSource(resolve(context.rootDir, SOURCE_DIR), resolve(packageDir, OUTDIR));
+    yield* this.copyNonTypeScriptSource(sourceDir, resolve(packageDir, OUTDIR));
   }
 
   private *copyNonTypeScriptSource(fromDir: string, toDir: string): EffectGen<void, string> {

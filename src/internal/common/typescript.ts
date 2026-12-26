@@ -3,7 +3,7 @@ import type { EffectGen } from "effective-modules";
 import { join, resolve } from "node:path";
 import * as ts from "typescript";
 import type { LibraryModules } from "../modules";
-import { PACKAGE_JSON_FILE } from "./constants";
+import { NODE_MODULES_DIR, PACKAGE_JSON_FILE } from "./constants";
 import { findPackage } from "./find-package";
 import { readManifestFile } from "./manifest-file";
 import { isInstalledIsolated, shippedPackageDir } from "./shipped-package";
@@ -16,31 +16,38 @@ export const TYPESCRIPT_FILE = /\.(?:[cm]?ts|tsx)$/;
 const TypeScriptManifest = Schema.Struct({ bin: Schema.Struct({ tsc: Schema.String }) });
 
 /**
- * The program that runs `tsc`, as a command and its first arguments: the TypeScript the package itself installs, which the
- * build emits with and the audit type-checks with, so both report what the package's own `tsc` reports. A package that
- * gets this library through another abstract may not depend on TypeScript, and then uses the one installed for this
- * library, whose peer dependency it is.
+ * The folder of the TypeScript the package itself installs, which the build emits with and the audit type-checks with, so
+ * both report what the package's own `tsc` reports. A package that gets this library through another abstract may not depend
+ * on TypeScript, and then uses the one installed for this library, whose peer dependency it is.
  */
+export function* typeScriptDir(rootDir: string): EffectGen<string, string, LibraryModules.OSPlatform | FileSystem.FileSystem> {
+  const maybePackageDir = yield* findPackage({ name: "typescript", folders: [rootDir, yield* shippedPackageDir()] });
+  return Option.isSome(maybePackageDir)
+    ? maybePackageDir.value
+    : yield* Effect.fail("TypeScript is not installed: add typescript to the package's devDependencies");
+}
+
+/** The program that runs that TypeScript's `tsc`, as a command and its first arguments. */
 export function* typeScriptCompiler(
   rootDir: string,
 ): EffectGen<{ readonly command: string; readonly args: ReadonlyArray<string> }, string, LibraryModules.OSPlatform | FileSystem.FileSystem> {
-  const maybePackageDir = yield* findPackage({ name: "typescript", folders: [rootDir, yield* shippedPackageDir()] });
-  if (Option.isNone(maybePackageDir)) {
-    return yield* Effect.fail("TypeScript is not installed: add typescript to the package's devDependencies");
-  }
-  const manifestPath = join(maybePackageDir.value, PACKAGE_JSON_FILE);
+  const packageDir = yield* typeScriptDir(rootDir);
+  const manifestPath = join(packageDir, PACKAGE_JSON_FILE);
   const { bin } = yield* pipe(
     Schema.decodeUnknownEffect(TypeScriptManifest)(yield* readManifestFile(manifestPath)),
     Effect.mapError((e) => `${manifestPath} names no tsc command: ${e.message}`),
   );
   // Through node, as the command's own first line asks, so it runs whether or not an install marked the file executable.
-  return { command: "node", args: [resolve(maybePackageDir.value, bin.tsc)] };
+  return { command: "node", args: [resolve(packageDir, bin.tsc)] };
 }
 
 /** What a package's tsconfig.json says, with what it extends; none when the package has none. Fails on one TypeScript can't read. */
 export function* readTsconfig(rootDir: string): EffectGen<Option.Option<ts.ParsedCommandLine>, string> {
   const path = resolve(rootDir, TSCONFIG_FILE);
-  if (!ts.sys.fileExists(path)) return Option.none();
+  return ts.sys.fileExists(path) ? Option.some(yield* parseTsconfig(path)) : Option.none();
+}
+
+function* parseTsconfig(path: string): EffectGen<ts.ParsedCommandLine, string> {
   const problems: Array<string> = [];
   const maybeParsed = Option.fromUndefinedOr(
     ts.getParsedCommandLineOfConfigFile(
@@ -54,7 +61,24 @@ export function* readTsconfig(rootDir: string): EffectGen<Option.Option<ts.Parse
       },
     ),
   );
-  return Option.isSome(maybeParsed) ? maybeParsed : yield* Effect.fail(`Cannot read ${path}: ${problems.join("\n")}`);
+  return Option.isSome(maybeParsed) ? maybeParsed.value : yield* Effect.fail(`Cannot read ${path}: ${problems.join("\n")}`);
+}
+
+/**
+ * The files a config leads `tsc` to, by absolute path: those it names and those they import, as `tsc --listFilesOnly` lists
+ * them, less what is installed. That leaves out most of what `tsc` loads, so this takes a fraction of its time.
+ */
+export function* filesReadBy(tsconfigPath: string): EffectGen<ReadonlySet<string>, string> {
+  const { fileNames, options } = yield* parseTsconfig(tsconfigPath);
+  return yield* Effect.sync(() => {
+    const own: ts.CompilerOptions = { ...options, noLib: true, types: [] };
+    const host = ts.createCompilerHost(own);
+    const program = ts.createProgram(fileNames, own, {
+      ...host,
+      fileExists: (path) => !path.includes(`/${NODE_MODULES_DIR}/`) && host.fileExists(path),
+    });
+    return new Set(program.getSourceFiles().map(({ fileName }) => resolve(fileName)));
+  });
 }
 
 /**

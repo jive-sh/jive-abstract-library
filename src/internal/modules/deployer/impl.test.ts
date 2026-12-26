@@ -41,7 +41,12 @@ interface Release {
 }
 const AT_ONCE = { "darwin-arm64": 0, "linux-x64": 0 };
 const built = (): Release => ({
-  downloadableAfter: AT_ONCE, manifestFields: {}, registry: new Map(), build: "a", maybeFailingPublish: Option.none(), provisioned: Result.succeed("provisioned"),
+  downloadableAfter: AT_ONCE,
+  manifestFields: {},
+  registry: new Map(),
+  build: "a",
+  maybeFailingPublish: Option.none(),
+  provisioned: Result.succeed("provisioned"),
 });
 /** A registry that already lists the specs, with contents from another build. */
 const registryListing = (...specs: ReadonlyArray<string>) => new Map(specs.map((spec) => [spec, "sha512-another-build"]));
@@ -67,7 +72,9 @@ function release(input: Release) {
   const listed = input.registry;
   const packed = new Map<string, { spec: string; integrity: string }>();
   const npm = NpmImpl.mockLayer({
-    *ensureAvailable() { return "11.0.0"; },
+    *ensureAvailable() {
+      return "11.0.0";
+    },
     *pack(packageDir: string) {
       const { name, version } = Schema.decodeUnknownSync(BuiltManifest)(readFileSync(join(packageDir, "package.json"), "utf8"));
       const tarball = { path: `${packageDir}.tgz`, integrity: `sha512-${input.build}-${basename(packageDir)}` };
@@ -81,9 +88,15 @@ function release(input: Release) {
       const { spec, integrity } = Option.getOrThrow(Option.fromUndefinedOr(packed.get(tarballPath)));
       listed.set(spec, integrity);
     },
-    *packageExists() { return true; },
-    *versionExists({ spec }: { spec: string }) { return listed.has(spec); },
-    *publishedIntegrity({ spec }: { spec: string }) { return Option.fromUndefinedOr(listed.get(spec)); },
+    *packageExists() {
+      return true;
+    },
+    *versionExists({ spec }: { spec: string }) {
+      return listed.has(spec);
+    },
+    *publishedIntegrity({ spec }: { spec: string }) {
+      return Option.fromUndefinedOr(listed.get(spec));
+    },
     *planRelease({ name, version, registry }: { name: string; version: string; registry: Option.Option<string> }) {
       registries.push(registry);
       events.push(`planRelease ${name}@${version}`);
@@ -102,7 +115,11 @@ function release(input: Release) {
         : Availability.NotYet({ reason: "the registry does not list it yet" });
     },
   });
-  const osPlatform = OSPlatformImpl.mockLayer({ *getCurrentDirectory() { return dir; } });
+  const osPlatform = OSPlatformImpl.mockLayer({
+    *getCurrentDirectory() {
+      return dir;
+    },
+  });
   const jiveServer = JiveCliProvisioningImpl.mockLayer({
     *provisionPackage({ packageName }: ProvisionPackageInput) {
       events.push(`provision ${packageName}`);
@@ -110,8 +127,17 @@ function release(input: Release) {
     },
   });
   return {
-    dir, events, registries, listed,
-    layer: pipe(DeployerImpl.Layer, Layer.provideMerge(npm), Layer.provideMerge(jiveServer), Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer)),
+    dir,
+    events,
+    registries,
+    listed,
+    layer: pipe(
+      DeployerImpl.Layer,
+      Layer.provideMerge(npm),
+      Layer.provideMerge(jiveServer),
+      Layer.provideMerge(osPlatform),
+      Layer.provideMerge(BunFileSystem.layer),
+    ),
   };
 }
 
@@ -129,26 +155,32 @@ async function deploy(
   const jobSummaryPath = join(fixture.dir, "job-summary.md");
   if (writeJobSummary) writeFileSync(jobSummaryPath, "Earlier step's summary\n");
   const logs: string[] = [];
-  const capture = Logger.make(({ message }) => { logs.push(Array.isArray(message) ? message.join(" ") : String(message)); });
-  const result = await Effect.runPromise(pipe(
-    Effect.gen(function* () {
-      const testClock = yield* TestClock.make();
-      return yield* pipe(
-        Effect.result(effunct(function* () {
-          yield* (yield* libraryModules.Deployer).deploy({
-            environment: "latest",
-            sourceCommitSha: "abcdef1234",
-            maybeJobSummaryPath: writeJobSummary ? Option.some(jobSummaryPath) : Option.none(),
-            provisionWithJive: maybeProvisionWithJive,
-          });
-        })()),
-        Effect.provideService(Clock.Clock, { ...testClock, sleep: testClock.adjust }),
-      );
-    }),
-    Effect.scoped,
-    Effect.provide(fixture.layer),
-    Effect.provide(Logger.layer([capture])),
-  ));
+  const capture = Logger.make(({ message }) => {
+    logs.push(Array.isArray(message) ? message.join(" ") : String(message));
+  });
+  const result = await Effect.runPromise(
+    pipe(
+      Effect.gen(function* () {
+        const testClock = yield* TestClock.make();
+        return yield* pipe(
+          Effect.result(
+            effunct(function* () {
+              yield* (yield* libraryModules.Deployer).deploy({
+                environment: "latest",
+                sourceCommitSha: "abcdef1234",
+                maybeJobSummaryPath: writeJobSummary ? Option.some(jobSummaryPath) : Option.none(),
+                provisionWithJive: maybeProvisionWithJive,
+              });
+            })(),
+          ),
+          Effect.provideService(Clock.Clock, { ...testClock, sleep: testClock.adjust }),
+        );
+      }),
+      Effect.scoped,
+      Effect.provide(fixture.layer),
+      Effect.provide(Logger.layer([capture])),
+    ),
+  );
   return { result, logs, readJobSummary: () => readFileSync(jobSummaryPath, "utf8") };
 }
 
@@ -166,7 +198,9 @@ describe("publishing a release", () => {
       `check ${PKG}@1.0.0-latest-linux-x64`,
       "publish base",
     ]);
-    expect(logs).toContain("Waiting for npm's registry to serve all 2 platform packages before publishing the base package (checking every 10 seconds, for up to 15 minutes)");
+    expect(logs).toContain(
+      "Waiting for npm's registry to serve all 2 platform packages before publishing the base package (checking every 10 seconds, for up to 15 minutes)",
+    );
     expect(logs).toContain(`  Still waiting after 0s for linux-x64 (${PKG}@1.0.0-latest-linux-x64): the registry does not list it yet`);
     expect(logs).toContain(`  - linux-x64 downloads after 20s: https://registry.example/${PKG}@1.0.0-latest-linux-x64.tgz`);
   });
@@ -176,8 +210,8 @@ describe("publishing a release", () => {
     const { result, readJobSummary } = await deploy(fixture, true);
     expect(fixture.events).not.toContain("publish base");
     expect(Result.isFailure(result) && result.failure).toBe(
-      "After 15 minutes the registry still does not serve every platform package, so the base package was not published:"
-      + ` linux-x64 (${PKG}@1.0.0-latest-linux-x64): the registry does not list it yet`,
+      "After 15 minutes the registry still does not serve every platform package, so the base package was not published:" +
+        ` linux-x64 (${PKG}@1.0.0-latest-linux-x64): the registry does not list it yet`,
     );
     expect(readJobSummary()).toContain("| darwin-arm64 | 0s |\n| linux-x64 | not downloadable after 15 minutes |\n");
   });
@@ -186,29 +220,36 @@ describe("publishing a release", () => {
     const fixture = release({ ...built(), downloadableAfter: { "darwin-arm64": 1, "linux-x64": 0 } });
     const { result, readJobSummary } = await deploy(fixture, true);
     expect(Result.isSuccess(result)).toBe(true);
-    expect(readJobSummary()).toBe([
-      "Earlier step's summary",
-      `### Platform package download times: ${PKG}@1.0.0`,
-      "",
-      "Seconds from publishing every platform package until each downloads from the registry (checked every 10 seconds, for up to 15 minutes).",
-      "",
-      "| Platform | Downloads after |",
-      "| --- | --- |",
-      "| linux-x64 | 0s |",
-      "| darwin-arm64 | 10s |",
-      "",
-    ].join("\n"));
+    expect(readJobSummary()).toBe(
+      [
+        "Earlier step's summary",
+        `### Platform package download times: ${PKG}@1.0.0`,
+        "",
+        "Seconds from publishing every platform package until each downloads from the registry (checked every 10 seconds, for up to 15 minutes).",
+        "",
+        "| Platform | Downloads after |",
+        "| --- | --- |",
+        "| linux-x64 | 0s |",
+        "| darwin-arm64 | 10s |",
+        "",
+      ].join("\n"),
+    );
   });
 
   test("logs download times that read back as the release's times", async () => {
     const fixture = release({ ...built(), downloadableAfter: { "darwin-arm64": 0, "linux-x64": 2 } });
     const { logs } = await deploy(fixture);
-    expect(parseReleaseDownloadTimes(logs)).toEqual([{
-      packageName: PKG,
-      version: "1.0.0",
-      distTag: "latest",
-      downloads: [{ platform: "darwin-arm64", seconds: 0 }, { platform: "linux-x64", seconds: 20 }],
-    }]);
+    expect(parseReleaseDownloadTimes(logs)).toEqual([
+      {
+        packageName: PKG,
+        version: "1.0.0",
+        distTag: "latest",
+        downloads: [
+          { platform: "darwin-arm64", seconds: 0 },
+          { platform: "linux-x64", seconds: 20 },
+        ],
+      },
+    ]);
   });
 
   test("checks the registry the package publishes to", async () => {
@@ -216,7 +257,9 @@ describe("publishing a release", () => {
     const { result, logs } = await deploy(fixture);
     expect(Result.isSuccess(result)).toBe(true);
     expect(fixture.registries).toEqual([Option.some("https://registry.example/"), Option.some("https://registry.example/")]);
-    expect(logs).toContain("Waiting for https://registry.example/ to serve all 2 platform packages before publishing the base package (checking every 10 seconds, for up to 15 minutes)");
+    expect(logs).toContain(
+      "Waiting for https://registry.example/ to serve all 2 platform packages before publishing the base package (checking every 10 seconds, for up to 15 minutes)",
+    );
   });
 });
 
@@ -231,12 +274,7 @@ describe("running a release again after an earlier run stopped partway", () => {
     const rerun = release({ ...built(), registry });
     const { result, logs } = await deploy(rerun);
     expect(Result.isSuccess(result)).toBe(true);
-    expect(rerun.events).toEqual([
-      "publish linux-x64",
-      `check ${PKG}@1.0.0-latest-darwin-arm64`,
-      `check ${PKG}@1.0.0-latest-linux-x64`,
-      "publish base",
-    ]);
+    expect(rerun.events).toEqual(["publish linux-x64", `check ${PKG}@1.0.0-latest-darwin-arm64`, `check ${PKG}@1.0.0-latest-linux-x64`, "publish base"]);
     expect(logs).toContain("  - darwin-arm64 is already on npm's registry with this build's contents, so it is not published again");
     expect(logs).toContain("Published 2 packages");
     expect([...registry.keys()].sort()).toEqual([`${PKG}@1.0.0`, `${PKG}@1.0.0-latest-darwin-arm64`, `${PKG}@1.0.0-latest-linux-x64`]);
@@ -262,9 +300,9 @@ describe("running a release again after an earlier run stopped partway", () => {
     const { result } = await deploy(rerun, false, Option.some({ serverUrl: "https://jive.example" }));
     expect(rerun.events).toEqual([]);
     expect(Result.isFailure(result) && result.failure).toBe(
-      "npm's registry already lists 1 of this release's platform packages with contents other than this build's, so nothing was published:"
-      + ` darwin-arm64 (${PKG}@1.0.0-latest-darwin-arm64): npm's registry has sha512-a-darwin-arm64, this build is sha512-b-darwin-arm64.`
-      + " npm never replaces a published version, so release this build under a new version in package.json.",
+      "npm's registry already lists 1 of this release's platform packages with contents other than this build's, so nothing was published:" +
+        ` darwin-arm64 (${PKG}@1.0.0-latest-darwin-arm64): npm's registry has sha512-a-darwin-arm64, this build is sha512-b-darwin-arm64.` +
+        " npm never replaces a published version, so release this build under a new version in package.json.",
     );
   });
 
@@ -284,11 +322,7 @@ describe("provisioning with Jive", () => {
     const fixture = release(built());
     const { result } = await deploy(fixture, false, maybeServer);
     expect(Result.isSuccess(result)).toBe(true);
-    expect(fixture.events.slice(0, 3)).toEqual([
-      `provision ${PKG}`,
-      "publish darwin-arm64",
-      "publish linux-x64",
-    ]);
+    expect(fixture.events.slice(0, 3)).toEqual([`provision ${PKG}`, "publish darwin-arm64", "publish linux-x64"]);
     expect(fixture.events.filter((event) => event.startsWith("provision"))).toHaveLength(1);
   });
 
@@ -308,13 +342,16 @@ describe("provisioning with Jive", () => {
 });
 
 describe("planning a release", () => {
-  const plan = (fixture: ReturnType<typeof release>, environment: string) => Effect.runPromise(pipe(
-    effunct(function* () {
-      return yield* (yield* libraryModules.Deployer).plan({ environment, sourceCommitSha: "abcdef1234" });
-    })(),
-    Effect.provide(fixture.layer),
-    Effect.provide(Logger.layer([])),
-  ));
+  const plan = (fixture: ReturnType<typeof release>, environment: string) =>
+    Effect.runPromise(
+      pipe(
+        effunct(function* () {
+          return yield* (yield* libraryModules.Deployer).plan({ environment, sourceCommitSha: "abcdef1234" });
+        })(),
+        Effect.provide(fixture.layer),
+        Effect.provide(Logger.layer([])),
+      ),
+    );
 
   test("asks npm about the base package at this environment's version, and returns its answer", async () => {
     const fixture = release({ ...built(), registry: registryListing(`${PKG}@1.0.0`) });
@@ -340,7 +377,8 @@ describe("planning a release", () => {
   test.each([
     { name: "no build", text: "{}", failure: "dist/base/package.json has no name or version — run the build first" },
     {
-      name: "a release's stamp rather than a build's", text: '{"name":"x","version":"1.0.0"}',
+      name: "a release's stamp rather than a build's",
+      text: '{"name":"x","version":"1.0.0"}',
       failure: 'dist/base/package.json version "1.0.0" is not a local build — run the build first',
     },
   ])("fails on a dist/ that holds $name", async ({ text, failure }) => {
@@ -357,30 +395,48 @@ describe("installing the build on this machine", () => {
     const logs: Array<string> = [];
     const machine = Layer.mergeAll(
       OSPlatformImpl.mockLayer({
-        *getCurrentDirectory() { return fixture.dir; },
-        *getCurrentPlatform() { return { os: "linux", cpu: "x64" }; },
+        *getCurrentDirectory() {
+          return fixture.dir;
+        },
+        *getCurrentPlatform() {
+          return { os: "linux", cpu: "x64" };
+        },
         *spawnProcess({ command, args }: SpawnProcessInput) {
           asked.push([command, ...args].join(" "));
           return { exitCode: installerExitCode, stdout: "", stderr: "" };
         },
       }),
       NpmImpl.mockLayer({
-        *ensureAvailable() { return "11.0.0"; },
+        *ensureAvailable() {
+          return "11.0.0";
+        },
         *pack(packageDir: string) {
           asked.push(`pack ${packageDir}`);
           writeFileSync(`${packageDir}.tgz`, "");
           return { path: `${packageDir}.tgz`, integrity: "sha512-a" };
         },
-        *installTarball({ alias, tarballPath }: { alias: string; tarballPath: string }) { asked.push(`install ${alias} from ${tarballPath}`); },
+        *installTarball({ alias, tarballPath }: { alias: string; tarballPath: string }) {
+          asked.push(`install ${alias} from ${tarballPath}`);
+        },
       }),
       JiveCliProvisioningImpl.mockLayer({}),
     );
-    const result = await Effect.runPromise(pipe(
-      effunct(function* () { yield* (yield* libraryModules.Deployer).installLocally(); })(),
-      Effect.result,
-      Effect.provide(pipe(DeployerImpl.Layer, Layer.provideMerge(machine), Layer.provideMerge(BunFileSystem.layer))),
-      Effect.provide(Logger.layer([Logger.make(({ message }) => { logs.push(String(message)); })])),
-    ));
+    const result = await Effect.runPromise(
+      pipe(
+        effunct(function* () {
+          yield* (yield* libraryModules.Deployer).installLocally();
+        })(),
+        Effect.result,
+        Effect.provide(pipe(DeployerImpl.Layer, Layer.provideMerge(machine), Layer.provideMerge(BunFileSystem.layer))),
+        Effect.provide(
+          Logger.layer([
+            Logger.make(({ message }) => {
+              logs.push(String(message));
+            }),
+          ]),
+        ),
+      ),
+    );
     return { result, asked, logs };
   }
 
@@ -404,10 +460,10 @@ describe("installing the build on this machine", () => {
       `install ${PKG}-linux-x64 from ${dist("linux-x64")}`,
       `node ${installer} --repair-only`,
     ]);
-    expect(readFileSync(join(dist("base"), "package.json"), "utf8"))
-      .toBe(`{\n  "name": "${PKG}",\n  "version": "1.0.0-local",\n  "optionalDependencies": {\n    "${PKG}-linux-x64": "file:${dist("linux-x64")}"\n  }\n}\n`);
-    expect(readFileSync(join(dist("linux-x64"), "package.json"), "utf8"))
-      .toBe(`{\n  "name": "${PKG}-linux-x64",\n  "version": "1.0.0-local-linux-x64"\n}\n`);
+    expect(readFileSync(join(dist("base"), "package.json"), "utf8")).toBe(
+      `{\n  "name": "${PKG}",\n  "version": "1.0.0-local",\n  "optionalDependencies": {\n    "${PKG}-linux-x64": "file:${dist("linux-x64")}"\n  }\n}\n`,
+    );
+    expect(readFileSync(join(dist("linux-x64"), "package.json"), "utf8")).toBe(`{\n  "name": "${PKG}-linux-x64",\n  "version": "1.0.0-local-linux-x64"\n}\n`);
     expect(logs).toEqual([
       `Installing ${PKG}`,
       "Commit unknown, built from version 1.0.0 in dist",

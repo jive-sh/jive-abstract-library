@@ -86,10 +86,7 @@ export interface IInstalledPackage {
    * the program is missing, or the command is still the launcher the package ships), and on Windows, whose commands
    * are copies of the program rather than links to it. Fails when a file that is there can't be looked at.
    */
-  installedProgram(input: {
-    readonly commandPath: string;
-    readonly platformPackage: PlatformPackage;
-  }): EffectGen<Option.Option<FileIdentity>, string>;
+  installedProgram(input: { readonly commandPath: string; readonly platformPackage: PlatformPackage }): EffectGen<Option.Option<FileIdentity>, string>;
   /**
    * The first directory installing the package writes that this process cannot: the one the package manager runs in, or
    * the one holding the package. None when it can write both. Installing without that access fails, so it is left to

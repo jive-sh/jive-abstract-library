@@ -104,11 +104,12 @@ const blockEnd = (commandName: string) => `# end ${commandName} completion\n`;
 export function startupBlock(shell: Shell, commandName: string): string {
   const command = shellQuote(commandName);
   const script = `${command} ${COMPLETION_SCRIPT_FLAG} ${shell}`;
-  const line = shell === "fish"
-    ? `command -q ${command}; and ${script} | source`
-    : shell === "powershell"
-      ? `if (Get-Command ${command} -CommandType Application -ErrorAction SilentlyContinue) { & ${script} | Out-String | Invoke-Expression }`
-      : `command -v ${command} >/dev/null 2>&1 && eval "$(${script})"`;
+  const line =
+    shell === "fish"
+      ? `command -q ${command}; and ${script} | source`
+      : shell === "powershell"
+        ? `if (Get-Command ${command} -CommandType Application -ErrorAction SilentlyContinue) { & ${script} | Out-String | Invoke-Expression }`
+        : `command -v ${command} >/dev/null 2>&1 && eval "$(${script})"`;
   return `${blockStart(commandName)}${line}\n${blockEnd(commandName)}`;
 }
 
@@ -133,9 +134,8 @@ export function withoutStartupBlock(content: string, commandName: string): strin
 function findStartupBlock(content: string, commandName: string): Option.Option<{ start: number; end: number }> {
   return pipe(
     Str.indexOf(blockStart(commandName))(content),
-    Option.flatMap((start) => Option.map(
-      Str.indexOf(blockEnd(commandName))(content.slice(start)),
-      (length) => ({ start, end: start + length + blockEnd(commandName).length }),
-    )),
+    Option.flatMap((start) =>
+      Option.map(Str.indexOf(blockEnd(commandName))(content.slice(start)), (length) => ({ start, end: start + length + blockEnd(commandName).length })),
+    ),
   );
 }

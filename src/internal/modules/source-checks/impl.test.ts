@@ -734,7 +734,9 @@ test("runs Bun's tools as this process's own Bun, without the pipeline's token a
     for (const name of ["GITHUB_TOKEN", "BUN_OPTIONS", "KEPT"]) delete process.env[name];
     Object.assign(process.env, before);
   }
-  expect(spawned.map(({ command, args }) => [command, ...args])).toEqual([["/bin/this-bun", `--config=${join(root, "bunfig.toml")}`, "lint", "--no-script", "--all"]]);
+  expect(spawned.map(({ command, args }) => [command, ...args])).toEqual([
+    ["/bin/this-bun", `--config=${join(root, "bunfig.toml")}`, "lint", "--no-script", "--all"],
+  ]);
   const given = Option.getOrThrow(Option.flatMap(Arr.head(spawned), ({ maybeEnv }) => maybeEnv));
   expect(given).toMatchObject({ BUN_BE_BUN: "1", KEPT: "kept" });
   expect(Object.keys(given)).not.toContain("GITHUB_TOKEN");

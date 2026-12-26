@@ -48,10 +48,10 @@ interface StampedBuild {
   readonly platformPackages: ReadonlyArray<PlatformPackage>;
 }
 
-export class DeployerImpl extends implementing(libraryModules.Deployer)
-  .uses(libraryModules.OSPlatform, libraryModules.Npm, libraryModules.JiveServer, FileSystem.FileSystem)
-  implements IDeployer {
-
+export class DeployerImpl
+  extends implementing(libraryModules.Deployer).uses(libraryModules.OSPlatform, libraryModules.Npm, libraryModules.JiveServer, FileSystem.FileSystem)
+  implements IDeployer
+{
   *plan({ environment, sourceCommitSha }: PlanInput): EffectGen<DeployPlan, string> {
     const outDir = resolve(yield* this.dependencies.OSPlatform.getCurrentDirectory(), OUTDIR);
     const { name, version } = yield* this.readBuiltBase(outDir);
@@ -120,8 +120,10 @@ export class DeployerImpl extends implementing(libraryModules.Deployer)
    * are skipped when they hold this build's bytes (see `platformPackagesToPublish`).
    */
   private *publishRelease(input: {
-    readonly build: StampedBuild; readonly baseTag: string;
-    readonly maybeJobSummaryPath: Option.Option<string>; readonly provisionWithJive: Option.Option<ProvisionWithJive>;
+    readonly build: StampedBuild;
+    readonly baseTag: string;
+    readonly maybeJobSummaryPath: Option.Option<string>;
+    readonly provisionWithJive: Option.Option<ProvisionWithJive>;
   }): EffectGen<void, string> {
     const { baseTag, maybeJobSummaryPath, provisionWithJive } = input;
     const { outDir, name, stampedBase, platformPackages } = input.build;
@@ -140,24 +142,26 @@ export class DeployerImpl extends implementing(libraryModules.Deployer)
       version: stampedBase,
       ...(platformPackages.length > 0
         ? {
-          optionalDependencies: Object.fromEntries(platformPackages.map((platformPackage) => [
-            `${name}-${platformPackage.platform}`,
-            `npm:${name}@${platformPackage.version}`,
-          ])),
-        }
+            optionalDependencies: Object.fromEntries(
+              platformPackages.map((platformPackage) => [`${name}-${platformPackage.platform}`, `npm:${name}@${platformPackage.version}`]),
+            ),
+          }
         : {}),
     });
 
     yield* Effect.log(`Packing ${platformPackages.length + 1} packages in parallel`);
     const packOne = effunct(this.packOne.bind(this));
-    const packed = yield* Effect.all({
-      baseTarball: packOne(outDir, BASE_PACKAGE_DIR, baseDir),
-      platformPackages: Effect.forEach(
-        platformPackages,
-        (p) => Effect.map(packOne(outDir, p.platform, p.packageDir), (tarball): PackedPlatformPackage => ({ ...p, tarball })),
-        { concurrency: "unbounded" },
-      ),
-    }, { concurrency: "unbounded" });
+    const packed = yield* Effect.all(
+      {
+        baseTarball: packOne(outDir, BASE_PACKAGE_DIR, baseDir),
+        platformPackages: Effect.forEach(
+          platformPackages,
+          (p) => Effect.map(packOne(outDir, p.platform, p.packageDir), (tarball): PackedPlatformPackage => ({ ...p, tarball })),
+          { concurrency: "unbounded" },
+        ),
+      },
+      { concurrency: "unbounded" },
+    );
 
     const unpublished = yield* this.platformPackagesToPublish({ name, registry: maybeRegistry, platformPackages: packed.platformPackages });
 
@@ -173,9 +177,11 @@ export class DeployerImpl extends implementing(libraryModules.Deployer)
       const [first, ...rest] = unpublished;
       let parallel: ReadonlyArray<PackedPlatformPackage> = unpublished;
       const exists = yield* this.dependencies.Npm.packageExists(name);
-      yield* Effect.log(exists
-        ? `${name} exists on the registry, so every platform publishes in parallel`
-        : `${name} does not exist on the registry yet, so ${first.platform} publishes alone first to create it`);
+      yield* Effect.log(
+        exists
+          ? `${name} exists on the registry, so every platform publishes in parallel`
+          : `${name} does not exist on the registry yet, so ${first.platform} publishes alone first to create it`,
+      );
       if (!exists) {
         yield* this.publishOne(first.platform, first.tarball.path, first.distTag);
         yield* this.waitUntilVisible(name);
@@ -206,17 +212,20 @@ export class DeployerImpl extends implementing(libraryModules.Deployer)
    * this build.
    */
   private *platformPackagesToPublish(input: {
-    readonly name: string; readonly registry: Option.Option<string>; readonly platformPackages: ReadonlyArray<PackedPlatformPackage>;
+    readonly name: string;
+    readonly registry: Option.Option<string>;
+    readonly platformPackages: ReadonlyArray<PackedPlatformPackage>;
   }): EffectGen<ReadonlyArray<PackedPlatformPackage>, string> {
     const { name, registry, platformPackages } = input;
     const npm = this.dependencies.Npm;
     const registryName = Option.getOrElse(registry, () => "npm's registry");
     const checked = yield* Effect.forEach(
       platformPackages,
-      (platformPackage) => Effect.map(
-        effunct(npm.publishedIntegrity.bind(npm))({ spec: `${name}@${platformPackage.version}`, registry }),
-        (maybePublishedIntegrity) => ({ platformPackage, maybePublishedIntegrity }),
-      ),
+      (platformPackage) =>
+        Effect.map(effunct(npm.publishedIntegrity.bind(npm))({ spec: `${name}@${platformPackage.version}`, registry }), (maybePublishedIntegrity) => ({
+          platformPackage,
+          maybePublishedIntegrity,
+        })),
       { concurrency: "unbounded" },
     );
 
@@ -229,14 +238,16 @@ export class DeployerImpl extends implementing(libraryModules.Deployer)
       } else if (maybePublishedIntegrity.value === builtIntegrity) {
         yield* Effect.log(`  - ${platformPackage.platform} is already on ${registryName} with this build's contents, so it is not published again`);
       } else {
-        differing.push(`${platformPackage.platform} (${name}@${platformPackage.version}): ${registryName} has ${maybePublishedIntegrity.value}, this build is ${builtIntegrity}`);
+        differing.push(
+          `${platformPackage.platform} (${name}@${platformPackage.version}): ${registryName} has ${maybePublishedIntegrity.value}, this build is ${builtIntegrity}`,
+        );
       }
     }
     if (differing.length > 0) {
       return yield* Effect.fail(
-        `${registryName} already lists ${differing.length} of this release's platform packages with contents other than this build's,`
-        + ` so nothing was published: ${differing.join("; ")}.`
-        + " npm never replaces a published version, so release this build under a new version in package.json.",
+        `${registryName} already lists ${differing.length} of this release's platform packages with contents other than this build's,` +
+          ` so nothing was published: ${differing.join("; ")}.` +
+          " npm never replaces a published version, so release this build under a new version in package.json.",
       );
     }
     return unpublished;
@@ -250,31 +261,43 @@ export class DeployerImpl extends implementing(libraryModules.Deployer)
    * download times it saw to the job summary.
    */
   private *waitUntilDownloadable(input: {
-    name: string; version: string; registry: Option.Option<string>; platformPackages: ReadonlyArray<PlatformPackage>;
+    name: string;
+    version: string;
+    registry: Option.Option<string>;
+    platformPackages: ReadonlyArray<PlatformPackage>;
     maybeJobSummaryPath: Option.Option<string>;
   }): EffectGen<void, string> {
     const { name, version, registry, platformPackages, maybeJobSummaryPath } = input;
     const npm = this.dependencies.Npm;
 
     yield* Effect.log(
-      `Waiting for ${Option.getOrElse(registry, () => "npm's registry")} to serve all ${platformPackages.length} platform packages`
-      + ` before publishing the base package (checking every ${PLATFORM_PACKAGES_CHECK_SECONDS} seconds,`
-      + ` for up to ${PLATFORM_PACKAGES_TIMEOUT_SECONDS / 60} minutes)`,
+      `Waiting for ${Option.getOrElse(registry, () => "npm's registry")} to serve all ${platformPackages.length} platform packages` +
+        ` before publishing the base package (checking every ${PLATFORM_PACKAGES_CHECK_SECONDS} seconds,` +
+        ` for up to ${PLATFORM_PACKAGES_TIMEOUT_SECONDS / 60} minutes)`,
     );
     const startedAt = yield* Clock.currentTimeMillis;
     const downloads: PlatformDownloadTime[] = [];
-    const writeSummary = (notDownloadable: ReadonlyArray<string>) => this.appendJobSummary(maybeJobSummaryPath, downloadTimesSummary({
-      packageName: name, version, downloads, notDownloadable,
-      checkSeconds: PLATFORM_PACKAGES_CHECK_SECONDS, timeoutSeconds: PLATFORM_PACKAGES_TIMEOUT_SECONDS,
-    }));
+    const writeSummary = (notDownloadable: ReadonlyArray<string>) =>
+      this.appendJobSummary(
+        maybeJobSummaryPath,
+        downloadTimesSummary({
+          packageName: name,
+          version,
+          downloads,
+          notDownloadable,
+          checkSeconds: PLATFORM_PACKAGES_CHECK_SECONDS,
+          timeoutSeconds: PLATFORM_PACKAGES_TIMEOUT_SECONDS,
+        }),
+      );
     let pending = platformPackages;
     while (true) {
       const checks = yield* Effect.forEach(
         pending,
-        (platformPackage) => Effect.map(
-          effunct(npm.availability.bind(npm))({ spec: `${name}@${platformPackage.version}`, registry }),
-          (availability) => ({ platformPackage, availability }),
-        ),
+        (platformPackage) =>
+          Effect.map(effunct(npm.availability.bind(npm))({ spec: `${name}@${platformPackage.version}`, registry }), (availability) => ({
+            platformPackage,
+            availability,
+          })),
         { concurrency: "unbounded" },
       );
       const waitedSeconds = Math.round((Number(yield* Clock.currentTimeMillis) - Number(startedAt)) / 1000);
@@ -292,12 +315,14 @@ export class DeployerImpl extends implementing(libraryModules.Deployer)
         return;
       }
 
-      const missing = stillPending.map(({ platformPackage, reason }) => `${platformPackage.platform} (${name}@${platformPackage.version}): ${reason}`).join("; ");
+      const missing = stillPending
+        .map(({ platformPackage, reason }) => `${platformPackage.platform} (${name}@${platformPackage.version}): ${reason}`)
+        .join("; ");
       if (waitedSeconds + PLATFORM_PACKAGES_CHECK_SECONDS > PLATFORM_PACKAGES_TIMEOUT_SECONDS) {
         yield* writeSummary(stillPending.map(({ platformPackage }) => platformPackage.platform));
         return yield* Effect.fail(
-          `After ${PLATFORM_PACKAGES_TIMEOUT_SECONDS / 60} minutes the registry still does not serve every platform package,`
-          + ` so the base package was not published: ${missing}`,
+          `After ${PLATFORM_PACKAGES_TIMEOUT_SECONDS / 60} minutes the registry still does not serve every platform package,` +
+            ` so the base package was not published: ${missing}`,
         );
       }
       yield* Effect.log(`  Still waiting after ${waitedSeconds}s for ${missing}`);
@@ -378,10 +403,9 @@ export class DeployerImpl extends implementing(libraryModules.Deployer)
       });
     }
 
-    const optionalDependencies = Object.fromEntries(local.map((platformPackage) => [
-      `${name}-${platformPackage.platform}`,
-      `file:${platformPackage.packageDir}`,
-    ]));
+    const optionalDependencies = Object.fromEntries(
+      local.map((platformPackage) => [`${name}-${platformPackage.platform}`, `file:${platformPackage.packageDir}`]),
+    );
 
     yield* Effect.log("Packing 1 package");
 
@@ -436,10 +460,13 @@ export class DeployerImpl extends implementing(libraryModules.Deployer)
   private *runInstallScript(alias: string): EffectGen<void, string> {
     const rootDir = yield* this.dependencies.OSPlatform.getCurrentDirectory();
     const scriptPath = resolve(rootDir, "node_modules", alias, POSTINSTALL_SCRIPT);
-    if (!(yield* pipe(
-      this.getDependency(FileSystem.FileSystem).exists(scriptPath),
-      Effect.mapError((e) => e.message),
-    ))) return;
+    if (
+      !(yield* pipe(
+        this.getDependency(FileSystem.FileSystem).exists(scriptPath),
+        Effect.mapError((e) => e.message),
+      ))
+    )
+      return;
 
     const result = yield* this.dependencies.OSPlatform.spawnProcess({
       ...SPAWN_PROCESS_DEFAULTS,
@@ -455,9 +482,7 @@ export class DeployerImpl extends implementing(libraryModules.Deployer)
   }
 
   /** The one platform package this machine can actually install, if the build produced it. */
-  private *localOnly(
-    platformPackages: ReadonlyArray<PlatformPackage>,
-  ): EffectGen<ReadonlyArray<PlatformPackage>, string> {
+  private *localOnly(platformPackages: ReadonlyArray<PlatformPackage>): EffectGen<ReadonlyArray<PlatformPackage>, string> {
     if (platformPackages.length === 0) return [];
     const { os, cpu } = yield* this.dependencies.OSPlatform.getCurrentPlatform();
     const maybeBuilt = pipe(

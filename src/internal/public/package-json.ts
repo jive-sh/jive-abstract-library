@@ -10,9 +10,7 @@ const formatSchemaError = SchemaIssue.makeFormatterDefault();
  * abstract reports a missing file, malformed JSON and a schema mismatch with the same messages. Keys the
  * schema does not model are ignored, since a package.json carries fields no abstract owns.
  */
-export function loadPackageJson<A, I>(
-  schema: Schema.Codec<A, I, never, never>,
-): Effect.Effect<A, string, FileSystem.FileSystem> {
+export function loadPackageJson<A, I>(schema: Schema.Codec<A, I, never, never>): Effect.Effect<A, string, FileSystem.FileSystem> {
   return Effect.gen(function* () {
     const text = yield* pipe(
       (yield* FileSystem.FileSystem).readFileString(PACKAGE_JSON_FILE),
@@ -21,8 +19,7 @@ export function loadPackageJson<A, I>(
     const parsed = yield* parseJson({ subject: PACKAGE_JSON_FILE, text });
     return yield* pipe(
       Schema.decodeUnknownEffect(schema, { onExcessProperty: "ignore" })(parsed),
-      Effect.catchTag("SchemaError", (e) =>
-        Effect.fail(`${PACKAGE_JSON_FILE} does not match the abstract's schema:\n${formatSchemaError(e.issue)}`)),
+      Effect.catchTag("SchemaError", (e) => Effect.fail(`${PACKAGE_JSON_FILE} does not match the abstract's schema:\n${formatSchemaError(e.issue)}`)),
     );
   });
 }

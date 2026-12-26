@@ -48,10 +48,12 @@ export function makeCicdCommandFactory<R, E>(layer: Layer.Layer<R, E, never>): C
       Effect.provide(layer),
       Effect.provide(Logger.layer([stderrLogger])),
       // The action's own message, or the layer failing to build.
-      Effect.catch((failure: unknown) => Effect.andThen(
-        Effect.sync(() => process.stderr.write(`✗ ${String(failure)}\n`)),
-        Effect.fail(new CliError({ message: String(failure), exitCode: 1 })),
-      )),
+      Effect.catch((failure: unknown) =>
+        Effect.andThen(
+          Effect.sync(() => process.stderr.write(`✗ ${String(failure)}\n`)),
+          Effect.fail(new CliError({ message: String(failure), exitCode: 1 })),
+        ),
+      ),
     );
     return command({
       description,

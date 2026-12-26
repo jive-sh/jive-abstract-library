@@ -18,9 +18,7 @@ export const organizationNpmOptIn = (): boolean => Option.contains(environmentVa
  * Makes sure the package exists and the job can publish it. The CLI requests the GitHub Actions
  * identity for this organization and calls its npm provisioning route directly.
  */
-export class JiveCliProvisioningImpl extends implementing(libraryModules.JiveServer)
-  .uses(libraryModules.OSPlatform)
-  implements IJiveServer {
+export class JiveCliProvisioningImpl extends implementing(libraryModules.JiveServer).uses(libraryModules.OSPlatform) implements IJiveServer {
   *provisionPackage(input: ProvisionPackageInput): EffectGen<void, string> {
     yield* Effect.log(`Provisioning ${input.packageName} through ${JIVE_CLI_PACKAGE} (${PACKAGE_REGISTRY_KIND})`);
     yield* this.jive(

@@ -11,12 +11,17 @@ export const stderrLogger = Logger.make(({ message }) => {
  * terminal: an info line is the message alone, every other level is prefixed with its name, errors go to stderr
  * and the rest to stdout, and each level has its own color when the stream is a terminal.
  */
-export const terminalLogger = Logger.layer([Logger.make(({ logLevel, message }) => {
-  const stream = logLevel === "Error" || logLevel === "Fatal" ? process.stderr : process.stdout;
-  const prefix = logLevel === "Info" ? "" : `${logLevel.toUpperCase().padStart(5)}: `;
-  const lines = formatMessage(message).split("\n").map((line) => `${prefix}${line}`).join("\n");
-  writeLine(stream, `${stream.isTTY ? styleForLevel(logLevel, lines) : lines}\n`);
-})]);
+export const terminalLogger = Logger.layer([
+  Logger.make(({ logLevel, message }) => {
+    const stream = logLevel === "Error" || logLevel === "Fatal" ? process.stderr : process.stdout;
+    const prefix = logLevel === "Info" ? "" : `${logLevel.toUpperCase().padStart(5)}: `;
+    const lines = formatMessage(message)
+      .split("\n")
+      .map((line) => `${prefix}${line}`)
+      .join("\n");
+    writeLine(stream, `${stream.isTTY ? styleForLevel(logLevel, lines) : lines}\n`);
+  }),
+]);
 
 const streamsIgnoringBrokenPipe = new WeakSet<NodeJS.WriteStream>();
 

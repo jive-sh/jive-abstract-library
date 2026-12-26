@@ -129,7 +129,10 @@ function readManifest(manifestPath) {
  */
 function readPackage(packageDir) {
   const { name, bin, optionalDependencies, jive } = {
-    bin: {}, optionalDependencies: {}, jive: {}, ...readManifest(join(packageDir, "package.json")),
+    bin: {},
+    optionalDependencies: {},
+    jive: {},
+    ...readManifest(join(packageDir, "package.json")),
   };
   const { daemons, completionCommands } = { daemons: [], completionCommands: [], ...jive };
   return { packageDir, name, commands: Object.keys(bin), platformPackages: Object.keys(optionalDependencies), daemons, completionCommands };
@@ -171,13 +174,17 @@ function installedPlatformPackage(pkg, platformPackage) {
 function currentPlatformPackage(pkg) {
   const installed = pkg.platformPackages.flatMap((name) => installedPlatformPackage(pkg, name));
   // More than one is installed only when the package manager was told to (npm's --cpu and --os flags).
-  const matching = installed.length === 1 ? installed : installed.filter((platformPackage) =>
-    platformPackage.os.includes(process.platform) && platformPackage.cpu.includes(process.arch));
+  const matching =
+    installed.length === 1
+      ? installed
+      : installed.filter((platformPackage) => platformPackage.os.includes(process.platform) && platformPackage.cpu.includes(process.arch));
   if (matching.length > 0) return matching[0];
 
-  return fail(installed.length === 0
-    ? `None of ${pkg.name}'s platform packages is installed (${pkg.platformPackages.join(", ")}). Reinstall ${pkg.name}.`
-    : `Several of ${pkg.name}'s platform packages are installed (${installed.map((p) => p.name).join(", ")}) and none matches ${process.platform}-${process.arch}. Reinstall ${pkg.name}.`);
+  return fail(
+    installed.length === 0
+      ? `None of ${pkg.name}'s platform packages is installed (${pkg.platformPackages.join(", ")}). Reinstall ${pkg.name}.`
+      : `Several of ${pkg.name}'s platform packages are installed (${installed.map((p) => p.name).join(", ")}) and none matches ${process.platform}-${process.arch}. Reinstall ${pkg.name}.`,
+  );
 }
 
 /** The real program a command runs: on macOS and Linux its own file in bin/, once linked; on Windows the .exe beside it. */
@@ -282,7 +289,9 @@ function linkCommands(pkg) {
  */
 function setUpMissingCompletion(pkg) {
   for (const command of pkg.completionCommands) {
-    const result = spawnSync(commandTarget({ packageDir: pkg.packageDir, command }), [SET_UP_MISSING_COMPLETION_FLAG], { stdio: ["ignore", "ignore", "inherit"] });
+    const result = spawnSync(commandTarget({ packageDir: pkg.packageDir, command }), [SET_UP_MISSING_COMPLETION_FLAG], {
+      stdio: ["ignore", "ignore", "inherit"],
+    });
     if (result.error instanceof Error) console.error(`Could not check Tab completion for ${command}: ${result.error.message}`);
   }
 }
@@ -350,10 +359,7 @@ function idSegment(value) {
 function packageSegments(packageName) {
   if (!packageName.startsWith("@")) return ["_", idSegment(packageName)];
   const separator = packageName.indexOf("/");
-  return [
-    idSegment(packageName.slice(1, separator)),
-    idSegment(packageName.slice(separator + 1)),
-  ];
+  return [idSegment(packageName.slice(1, separator)), idSegment(packageName.slice(separator + 1))];
 }
 
 /**
@@ -390,10 +396,7 @@ function run(argv, allowFailure) {
 }
 
 function xmlEscape(value) {
-  return String(value)
-    .split("&").join("&amp;")
-    .split("<").join("&lt;")
-    .split(">").join("&gt;");
+  return String(value).split("&").join("&amp;").split("<").join("&lt;").split(">").join("&gt;");
 }
 
 /**
@@ -443,8 +446,7 @@ function registerLaunchd(input) {
     return started;
   };
   // kickstart without -k starts the daemon if it is not running and leaves a running one alone.
-  const keepRunning = () => (run(["launchctl", "print", serviceTarget], true) && run(["launchctl", "kickstart", serviceTarget], true))
-    || start();
+  const keepRunning = () => (run(["launchctl", "print", serviceTarget], true) && run(["launchctl", "kickstart", serviceTarget], true)) || start();
   return { kind: "launchd", unit: label, unitFile: { path: plistPath, contents }, files: [plistPath], unregister, start, keepRunning };
 }
 
@@ -489,12 +491,10 @@ function registerSystemd(input) {
     run(["systemctl", "--user", "daemon-reload"], false);
     // Restart rather than `enable --now`, which leaves a running daemon on the executable it started from: after an
     // upgrade that is the old version, held open after its file was replaced.
-    return run(["systemctl", "--user", "enable", unit], false)
-      && run(["systemctl", "--user", "restart", unit], false);
+    return run(["systemctl", "--user", "enable", unit], false) && run(["systemctl", "--user", "restart", unit], false);
   };
   // start, unlike restart, leaves a running daemon alone.
-  const keepRunning = () => (run(["systemctl", "--user", "enable", unit], true) && run(["systemctl", "--user", "start", unit], true))
-    || start();
+  const keepRunning = () => (run(["systemctl", "--user", "enable", unit], true) && run(["systemctl", "--user", "start", unit], true)) || start();
   return { kind: "systemd", unit, unitFile: { path: unitPath, contents }, files: [unitPath], unregister, start, keepRunning };
 }
 
@@ -524,16 +524,11 @@ function registerScheduledTask(input) {
   ].join("\r\n");
 
   // An ONLOGON task waits for the next login, so it is also run now, as launchd and systemd start theirs.
-  const start = () => run([
-    "schtasks", "/Create", "/F",
-    "/SC", "ONLOGON",
-    "/TN", taskName,
-    "/TR", `"${shimPath}"`,
-    "/RL", "LIMITED",
-  ], false) && run(["schtasks", "/Run", "/TN", taskName], false);
+  const start = () =>
+    run(["schtasks", "/Create", "/F", "/SC", "ONLOGON", "/TN", taskName, "/TR", `"${shimPath}"`, "/RL", "LIMITED"], false) &&
+    run(["schtasks", "/Run", "/TN", taskName], false);
   // A task schtasks creates ignores /Run while an instance of it is running.
-  const keepRunning = () => (run(["schtasks", "/Query", "/TN", taskName], true) && run(["schtasks", "/Run", "/TN", taskName], true))
-    || start();
+  const keepRunning = () => (run(["schtasks", "/Query", "/TN", taskName], true) && run(["schtasks", "/Run", "/TN", taskName], true)) || start();
   return { kind: "scheduled-task", unit: taskName, unitFile: { path: shimPath, contents }, files: [shimPath], unregister, start, keepRunning };
 }
 
@@ -582,11 +577,13 @@ function contentDigest(path) {
  */
 function registrationIsCurrent(input) {
   const { previous, registration, executableDigest } = input;
-  return previous.state === "read"
-    && previous.record.kind === registration.kind
-    && previous.record.unit === registration.unit
-    && previous.record.executableDigest === executableDigest
-    && fileHolds(registration.unitFile.path, registration.unitFile.contents);
+  return (
+    previous.state === "read" &&
+    previous.record.kind === registration.kind &&
+    previous.record.unit === registration.unit &&
+    previous.record.executableDigest === executableDigest &&
+    fileHolds(registration.unitFile.path, registration.unitFile.contents)
+  );
 }
 
 function removeRegistration(record, reason) {
@@ -650,16 +647,21 @@ function registerDaemons(pkg, repairOnly) {
   // the launcher can resolve a platform package, not because anyone chose to install that copy. Or this is a build
   // agent, which installs a package to run one command and is then discarded: registering something to start at a login
   // that will never happen is pure noise, and in a container it fails outright.
-  const skip = repairOnly ? { skipped: true, why: `${REPAIR_ONLY_FLAG} was passed` }
-    : environmentOr("CI", "") !== "" ? { skipped: true, why: "CI is set" }
-    : { skipped: false };
+  const skip = repairOnly
+    ? { skipped: true, why: `${REPAIR_ONLY_FLAG} was passed` }
+    : environmentOr("CI", "") !== ""
+      ? { skipped: true, why: "CI is set" }
+      : { skipped: false };
   const names = skip.skipped ? [] : pkg.daemons;
 
   // Pruning first, and with no current ids when skipping: declining to run daemons here has to also take away any this
   // copy registered earlier, or one such install would leave them starting at every login forever. Before the early
   // return below, too: a version that drops its last daemon still has to take the previous version's registration away,
   // and the record carries everything undoing it needs.
-  pruneRemovedDaemons(pkg, names.map((name) => daemonId(pkg, name)));
+  pruneRemovedDaemons(
+    pkg,
+    names.map((name) => daemonId(pkg, name)),
+  );
   if (skip.skipped) {
     if (pkg.daemons.length > 0) console.log(`${skip.why}: not registering ${pkg.daemons.join(", ")}`);
     return;
@@ -698,10 +700,7 @@ function registerDaemons(pkg, repairOnly) {
     }
 
     if (previous.state === "unreadable") console.error(`Replacing ${path}, which could not be read: ${previous.reason}`);
-    console.log(
-      `${previous.state === "read" ? "Replacing existing" : "Creating"} daemon ${id}`
-      + ` (${name} from ${pkg.name}) in ${workingDirectory}`,
-    );
+    console.log(`${previous.state === "read" ? "Replacing existing" : "Creating"} daemon ${id}` + ` (${name} from ${pkg.name}) in ${workingDirectory}`);
 
     // The unit file goes down first, then the record, whole, before the unit is loaded, because loading it starts the
     // daemon, and the first thing the daemon does is read this file to find out how it was registered. Whole, so an
@@ -709,22 +708,31 @@ function registerDaemons(pkg, repairOnly) {
     // listing command asks the platform about.
     mkdirSync(dirname(registration.unitFile.path), { recursive: true });
     writeFileSync(registration.unitFile.path, registration.unitFile.contents);
-    writeFileSync(path, jsonFileText({
-      id,
-      name,
-      packageName: pkg.name,
-      packageDir: pkg.packageDir,
-      workingDirectory,
-      executable,
-      executableDigest,
-      registeredAt: new Date().toISOString(),
-      searchPath: [...new Set(environmentOr("PATH", "").split(delimiter).filter((directory) => directory !== ""))].join(delimiter),
-      kind: registration.kind,
-      unit: registration.unit,
-      logPath,
-      files: [...registration.files, path],
-      unregister: registration.unregister,
-    }));
+    writeFileSync(
+      path,
+      jsonFileText({
+        id,
+        name,
+        packageName: pkg.name,
+        packageDir: pkg.packageDir,
+        workingDirectory,
+        executable,
+        executableDigest,
+        registeredAt: new Date().toISOString(),
+        searchPath: [
+          ...new Set(
+            environmentOr("PATH", "")
+              .split(delimiter)
+              .filter((directory) => directory !== ""),
+          ),
+        ].join(delimiter),
+        kind: registration.kind,
+        unit: registration.unit,
+        logPath,
+        files: [...registration.files, path],
+        unregister: registration.unregister,
+      }),
+    );
 
     if (!registration.start()) {
       console.error(`  ${id} is registered but could not be started; it will start at your next login`);

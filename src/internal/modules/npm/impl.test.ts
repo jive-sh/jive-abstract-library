@@ -24,12 +24,22 @@ const isRoot = Option.exists(Option.fromUndefinedOr(process.getuid), (getuid) =>
 
 /** What a command is given for `flag`. */
 const valueOf = (args: ReadonlyArray<string>, flag: string): Option.Option<string> =>
-  Option.flatMap(Arr.findFirstIndex(args, (arg) => arg === flag), (at) => Arr.get(args, at + 1));
+  Option.flatMap(
+    Arr.findFirstIndex(args, (arg) => arg === flag),
+    (at) => Arr.get(args, at + 1),
+  );
 
 /** Keeps every line logged. */
 function capturedLogs() {
   const logs: Array<string> = [];
-  return { logs, layer: Logger.layer([Logger.make(({ logLevel, message }) => { logs.push(`${logLevel}: ${String(message)}`); })]) };
+  return {
+    logs,
+    layer: Logger.layer([
+      Logger.make(({ logLevel, message }) => {
+        logs.push(`${logLevel}: ${String(message)}`);
+      }),
+    ]),
+  };
 }
 
 /** A tarball host answering every request with `status`. */
@@ -51,11 +61,15 @@ async function withNpm<A>(answer: ProcessResult, use: (npm: INpm) => EffectGen<A
       return answer;
     },
   });
-  const result = await Effect.runPromise(pipe(
-    effunct(function* () { return yield* use(yield* libraryModules.Npm); })(),
-    Effect.provide(pipe(NpmImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer), Layer.provideMerge(FetchHttpClient.layer))),
-    Effect.result,
-  ));
+  const result = await Effect.runPromise(
+    pipe(
+      effunct(function* () {
+        return yield* use(yield* libraryModules.Npm);
+      })(),
+      Effect.provide(pipe(NpmImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer), Layer.provideMerge(FetchHttpClient.layer))),
+      Effect.result,
+    ),
+  );
   return { result, argv };
 }
 const found = (stdout: string): ProcessResult => ({ exitCode: 0, stdout, stderr: "" });
@@ -130,8 +144,7 @@ describe("planRelease", () => {
   });
 
   test("plans a deploy to the version's npm page when the registry does not list it", async () => {
-    expect(await planRelease(NOT_FOUND))
-      .toEqual(Result.succeed({ deploy: true, url: "https://www.npmjs.com/package/@test/demo/v/1.0.0" }));
+    expect(await planRelease(NOT_FOUND)).toEqual(Result.succeed({ deploy: true, url: "https://www.npmjs.com/package/@test/demo/v/1.0.0" }));
   });
 
   test("fails when the registry cannot say", async () => {
@@ -173,10 +186,15 @@ describe("ensureAvailable", () => {
 
 describe("publish", () => {
   const maybeOriginalToken = Option.fromUndefinedOr(process.env["NPM_TOKEN"]);
-  const setToken = (maybeToken: Option.Option<string>) => Option.match(maybeToken, {
-    onNone: () => { delete process.env["NPM_TOKEN"]; },
-    onSome: (token) => { process.env["NPM_TOKEN"] = token; },
-  });
+  const setToken = (maybeToken: Option.Option<string>) =>
+    Option.match(maybeToken, {
+      onNone: () => {
+        delete process.env["NPM_TOKEN"];
+      },
+      onSome: (token) => {
+        process.env["NPM_TOKEN"] = token;
+      },
+    });
   afterEach(() => setToken(maybeOriginalToken));
 
   /**
@@ -197,12 +215,16 @@ describe("publish", () => {
         return { exitCode, stdout: "", stderr: "" };
       },
     });
-    const result = await Effect.runPromise(pipe(
-      effunct(function* () { yield* (yield* libraryModules.Npm).publish({ tarballPath: "/demo.tgz", tag: "latest" }); })(),
-      Effect.provide(pipe(NpmImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer), Layer.provideMerge(FetchHttpClient.layer))),
-      Effect.provide(layer),
-      Effect.result,
-    ));
+    const result = await Effect.runPromise(
+      pipe(
+        effunct(function* () {
+          yield* (yield* libraryModules.Npm).publish({ tarballPath: "/demo.tgz", tag: "latest" });
+        })(),
+        Effect.provide(pipe(NpmImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer), Layer.provideMerge(FetchHttpClient.layer))),
+        Effect.provide(layer),
+        Effect.result,
+      ),
+    );
     return { result, logs, argv, configs };
   }
   const ARGUMENTS = ["npm@^11.5.1", "publish", "/demo.tgz", "--tag", "latest", "--access", "public"];
@@ -238,12 +260,17 @@ describe("publish", () => {
     setToken(Option.some("secret"));
     const originalTmp = Option.getOrThrow(Option.fromUndefinedOr(process.env["TMPDIR"]));
     process.env["TMPDIR"] = join(scratch, "not-there");
-    const { result, logs, argv } = await publish(0).finally(() => { process.env["TMPDIR"] = originalTmp; });
+    const { result, logs, argv } = await publish(0).finally(() => {
+      process.env["TMPDIR"] = originalTmp;
+    });
     expect(result).toEqual(Result.fail(expect.stringMatching(new RegExp(`^Cannot write ${join(scratch, "not-there")}/jive-npmrc-`))));
     expect({ logs, argv }).toEqual({ logs: [], argv: [] });
   });
 
-  test.each([{ name: "unset", maybeToken: Option.none<string>() }, { name: "empty", maybeToken: Option.some("") }])("names no config when NPM_TOKEN is $name", async ({ maybeToken }) => {
+  test.each([
+    { name: "unset", maybeToken: Option.none<string>() },
+    { name: "empty", maybeToken: Option.some("") },
+  ])("names no config when NPM_TOKEN is $name", async ({ maybeToken }) => {
     setToken(maybeToken);
     expect((await publish(0)).argv).toEqual(ARGUMENTS);
   });
@@ -263,11 +290,15 @@ describe("pack", () => {
         return found('[{"filename":"demo.tgz","integrity":"sha512-x"}]');
       },
     });
-    const packed = await Effect.runPromise(pipe(
-      effunct(function* () { return yield* (yield* libraryModules.Npm).pack("/demo", "/out"); })(),
-      Effect.provide(pipe(NpmImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer), Layer.provideMerge(FetchHttpClient.layer))),
-      Effect.provide(layer),
-    ));
+    const packed = await Effect.runPromise(
+      pipe(
+        effunct(function* () {
+          return yield* (yield* libraryModules.Npm).pack("/demo", "/out");
+        })(),
+        Effect.provide(pipe(NpmImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer), Layer.provideMerge(FetchHttpClient.layer))),
+        Effect.provide(layer),
+      ),
+    );
     const cache = Option.getOrThrow(Arr.head(caches));
     chmodSync(join(cache, "closed"), 0o755);
     rmSync(cache, { recursive: true });
@@ -288,12 +319,14 @@ describe("pack", () => {
     writeFileSync(join(packageDir, "package.json"), JSON.stringify({ name: "@test/demo", version: "1.0.0-latest-linux-x64" }));
     writeFileSync(join(packageDir, "binary"), "pretend this is a compiled executable");
 
-    const tarball = await Effect.runPromise(pipe(
-      effunct(function* () {
-        return yield* (yield* libraryModules.Npm).pack(packageDir, outDir);
-      })(),
-      Effect.provide(pipe(NpmImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer), Layer.provideMerge(FetchHttpClient.layer))),
-    ));
+    const tarball = await Effect.runPromise(
+      pipe(
+        effunct(function* () {
+          return yield* (yield* libraryModules.Npm).pack(packageDir, outDir);
+        })(),
+        Effect.provide(pipe(NpmImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer), Layer.provideMerge(FetchHttpClient.layer))),
+      ),
+    );
     expect(tarball.path).toBe(join(outDir, "test-demo-1.0.0-latest-linux-x64.tgz"));
     expect(tarball.integrity).toBe(`sha512-${createHash("sha512").update(readFileSync(tarball.path)).digest("base64")}`);
   }, 120_000);

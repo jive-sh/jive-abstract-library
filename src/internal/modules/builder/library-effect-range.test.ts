@@ -19,10 +19,14 @@ const base = join(root, "dist", "base");
 const built = existsSync(join(base, "package.json"));
 if (!built && "CI" in process.env) throw new Error(`${base} has no package.json: CI runs the build before this test`);
 
-const { peerDependencies, devDependencies } = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Struct({
-  peerDependencies: Schema.Struct({ effect: Schema.String, typescript: Schema.String }),
-  devDependencies: Schema.Struct({ "@types/bun": Schema.String }),
-})))(readFileSync(join(root, "package.json"), "utf8"));
+const { peerDependencies, devDependencies } = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      peerDependencies: Schema.Struct({ effect: Schema.String, typescript: Schema.String }),
+      devDependencies: Schema.Struct({ "@types/bun": Schema.String }),
+    }),
+  ),
+)(readFileSync(join(root, "package.json"), "utf8"));
 
 function run(input: { readonly cmd: ReadonlyArray<string>; readonly cwd: string }) {
   // tsc otherwise leaves a compile cache in the temporary folder.
@@ -40,44 +44,54 @@ function effectVersion(end: "oldest" | "newest"): string {
   return pipe(inRange.at(end === "oldest" ? 0 : -1), Option.fromUndefinedOr, Option.getOrThrow);
 }
 
-test.skipIf(!built || process.platform === "win32").each(["oldest", "newest"] as const)("the packed library type-checks and loads with the %s Effect its peer range allows", (end) => {
-  const effect = effectVersion(end);
-  // Outside this repo, so nothing resolves from its node_modules.
-  const consumer = mkdtempSync(join(tmpdir(), "library-effect-range-"));
-  try {
-    expect(run({ cmd: ["bun", "pm", "pack", "--destination", consumer], cwd: base })).toMatchObject({ exitCode: 0 });
-    const tarballs = readdirSync(consumer);
-    expect(tarballs).toHaveLength(1);
+test.skipIf(!built || process.platform === "win32").each(["oldest", "newest"] as const)(
+  "the packed library type-checks and loads with the %s Effect its peer range allows",
+  (end) => {
+    const effect = effectVersion(end);
+    // Outside this repo, so nothing resolves from its node_modules.
+    const consumer = mkdtempSync(join(tmpdir(), "library-effect-range-"));
+    try {
+      expect(run({ cmd: ["bun", "pm", "pack", "--destination", consumer], cwd: base })).toMatchObject({ exitCode: 0 });
+      const tarballs = readdirSync(consumer);
+      expect(tarballs).toHaveLength(1);
 
-    writeFileSync(join(consumer, "package.json"), JSON.stringify({
-      name: "library-effect-range",
-      private: true,
-      dependencies: {
-        "jive-abstract-library": `file:./${Option.getOrThrow(Arr.head(tarballs))}`,
-        // Effect releases its packages together, and a consumer on this version has all of them at it.
-        effect,
-        "@effect/platform-bun": effect,
-        "@effect/platform-node-shared": effect,
-        typescript: peerDependencies.typescript,
-        "@types/bun": devDependencies["@types/bun"],
-      },
-    }));
-    mkdirSync(join(consumer, "src"));
-    writeFileSync(join(consumer, "src", "index.ts"), `export * from "jive-abstract-library";\n`);
-    writeFileSync(join(consumer, "tsconfig.json"), JSON.stringify({
-      extends: "jive-abstract-library/tsconfig.json",
-      include: ["src/**/*.ts", "node_modules/jive-abstract-library/src/**/*.ts"],
-      exclude: [],
-    }));
-    // The optional dependencies are the compiled commands, which a type-check doesn't read.
-    expect(run({ cmd: ["bun", "install", "--omit=optional", "--ignore-scripts"], cwd: consumer })).toMatchObject({ exitCode: 0 });
+      writeFileSync(
+        join(consumer, "package.json"),
+        JSON.stringify({
+          name: "library-effect-range",
+          private: true,
+          dependencies: {
+            "jive-abstract-library": `file:./${Option.getOrThrow(Arr.head(tarballs))}`,
+            // Effect releases its packages together, and a consumer on this version has all of them at it.
+            effect,
+            "@effect/platform-bun": effect,
+            "@effect/platform-node-shared": effect,
+            typescript: peerDependencies.typescript,
+            "@types/bun": devDependencies["@types/bun"],
+          },
+        }),
+      );
+      mkdirSync(join(consumer, "src"));
+      writeFileSync(join(consumer, "src", "index.ts"), `export * from "jive-abstract-library";\n`);
+      writeFileSync(
+        join(consumer, "tsconfig.json"),
+        JSON.stringify({
+          extends: "jive-abstract-library/tsconfig.json",
+          include: ["src/**/*.ts", "node_modules/jive-abstract-library/src/**/*.ts"],
+          exclude: [],
+        }),
+      );
+      // The optional dependencies are the compiled commands, which a type-check doesn't read.
+      expect(run({ cmd: ["bun", "install", "--omit=optional", "--ignore-scripts"], cwd: consumer })).toMatchObject({ exitCode: 0 });
 
-    const typeCheck = run({ cmd: [join("node_modules", ".bin", "tsc"), "--noEmit", "-p", "tsconfig.json", "--pretty", "false"], cwd: consumer });
-    expect({ effect, exitCode: typeCheck.exitCode, errors: typeCheck.stdout }).toEqual({ effect, exitCode: 0, errors: "" });
-    // skipLibCheck hides a dependency built for another Effect, which fails only when it loads.
-    const load = run({ cmd: ["bun", join("src", "index.ts")], cwd: consumer });
-    expect({ effect, exitCode: load.exitCode, errors: load.stderr }).toEqual({ effect, exitCode: 0, errors: "" });
-  } finally {
-    rmSync(consumer, { recursive: true, force: true });
-  }
-}, 180_000);
+      const typeCheck = run({ cmd: [join("node_modules", ".bin", "tsc"), "--noEmit", "-p", "tsconfig.json", "--pretty", "false"], cwd: consumer });
+      expect({ effect, exitCode: typeCheck.exitCode, errors: typeCheck.stdout }).toEqual({ effect, exitCode: 0, errors: "" });
+      // skipLibCheck hides a dependency built for another Effect, which fails only when it loads.
+      const load = run({ cmd: ["bun", join("src", "index.ts")], cwd: consumer });
+      expect({ effect, exitCode: load.exitCode, errors: load.stderr }).toEqual({ effect, exitCode: 0, errors: "" });
+    } finally {
+      rmSync(consumer, { recursive: true, force: true });
+    }
+  },
+  180_000,
+);

@@ -19,9 +19,10 @@ const WorkflowRuns = Schema.Struct({
  * (https://docs.github.com/en/actions/reference/workflows-and-actions/variables) and the run's `GITHUB_TOKEN` when the
  * step is given one; without it, the API answers for a public repository only.
  */
-export class GitHubActionsPipelineHistoryImpl extends implementing(libraryModules.PipelineHistory)
-  .uses(libraryModules.OSPlatform, HttpClient.HttpClient)
-  implements IPipelineHistory {
+export class GitHubActionsPipelineHistoryImpl
+  extends implementing(libraryModules.PipelineHistory).uses(libraryModules.OSPlatform, HttpClient.HttpClient)
+  implements IPipelineHistory
+{
   *findLastPassedRun(): EffectGen<LastPassedRun> {
     const env = (name: string) => this.dependencies.OSPlatform.readEnv(name);
     if (!Option.contains(yield* env("GITHUB_ACTIONS"), "true")) {
@@ -58,10 +59,7 @@ export class GitHubActionsPipelineHistoryImpl extends implementing(libraryModule
       onNone: () => unsigned,
       onSome: (token) => HttpClientRequest.bearerToken(unsigned, token),
     });
-    const response = yield* Effect.result(pipe(
-      this.getDependency(HttpClient.HttpClient).execute(request),
-      Effect.timeout(REQUEST_TIMEOUT),
-    ));
+    const response = yield* Effect.result(pipe(this.getDependency(HttpClient.HttpClient).execute(request), Effect.timeout(REQUEST_TIMEOUT)));
     if (Result.isFailure(response)) {
       return LastPassedRun.NotFound({ reason: `GET ${url} failed: ${response.failure.message}` });
     }

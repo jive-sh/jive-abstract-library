@@ -43,10 +43,7 @@ const EFFECT_SOURCE = /[\\/]effect[\\/](?:dist|src)[\\/]/;
 export const isEffects = (symbol: TypeSymbol): boolean => symbol.declarations.some(({ path }) => EFFECT_SOURCE.test(path));
 
 /** An answer for each type, in their order. One file reads the same few types over and over, so each is asked about once. */
-export const answerPerType = <A>(
-  types: ReadonlyArray<Type>,
-  answer: (type: Type) => Effect.Effect<A, string>,
-): Effect.Effect<ReadonlyArray<A>, string> =>
+export const answerPerType = <A>(types: ReadonlyArray<Type>, answer: (type: Type) => Effect.Effect<A, string>): Effect.Effect<ReadonlyArray<A>, string> =>
   Effect.gen(function* () {
     const byId = HashMap.fromIterable(types.map((type) => [type.id, type] as const));
     const answers = yield* Effect.forEach(byId, ([id, type]) => Effect.map(answer(type), (found) => [id, found] as const), { concurrency: "unbounded" });

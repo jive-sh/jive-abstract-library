@@ -34,9 +34,10 @@ let maybeLastPassedCommit = Option.none<string>();
 const api = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
-  fetch: () => Response.json({
-    workflow_runs: Option.toArray(maybeLastPassedCommit).map((head_sha) => ({ head_sha, html_url: "https://github.com/o/r/actions/runs/1" })),
-  }),
+  fetch: () =>
+    Response.json({
+      workflow_runs: Option.toArray(maybeLastPassedCommit).map((head_sha) => ({ head_sha, html_url: "https://github.com/o/r/actions/runs/1" })),
+    }),
 });
 const packageDirs: string[] = [];
 afterAll(() => {
@@ -60,14 +61,23 @@ function makePackage(): { readonly dir: string; readonly firstCommit: string } {
   mkdirSync(join(dir, "src"));
   symlinkSync(NODE_MODULES, join(dir, "node_modules"));
   writeFileSync(join(dir, ".gitignore"), "node_modules\n");
-  writeFileSync(join(dir, "tsconfig.json"), JSON.stringify({
-    compilerOptions: { module: "preserve", moduleResolution: "bundler", noEmit: true, strict: true, skipLibCheck: true, types: ["bun"] },
-    include: ["src"],
-  }));
+  writeFileSync(
+    join(dir, "tsconfig.json"),
+    JSON.stringify({
+      compilerOptions: { module: "preserve", moduleResolution: "bundler", noEmit: true, strict: true, skipLibCheck: true, types: ["bun"] },
+      include: ["src"],
+    }),
+  );
   writeFileSync(join(dir, "src", "a.ts"), "export const a: number = 1;\n");
   writeFileSync(join(dir, "src", "b.ts"), "export const b: number = 2;\n");
-  writeFileSync(join(dir, "src", "a.test.ts"), `import { expect, test } from "bun:test";\nimport { a } from "./a";\n\ntest("a is positive", () => {\n  expect(a).toBeGreaterThan(0);\n});\n`);
-  writeFileSync(join(dir, "src", "b.test.ts"), `import { expect, test } from "bun:test";\nimport { b } from "./b";\n\ntest("b is positive", () => {\n  expect(b).toBeGreaterThan(0);\n});\n`);
+  writeFileSync(
+    join(dir, "src", "a.test.ts"),
+    `import { expect, test } from "bun:test";\nimport { a } from "./a";\n\ntest("a is positive", () => {\n  expect(a).toBeGreaterThan(0);\n});\n`,
+  );
+  writeFileSync(
+    join(dir, "src", "b.test.ts"),
+    `import { expect, test } from "bun:test";\nimport { b } from "./b";\n\ntest("b is positive", () => {\n  expect(b).toBeGreaterThan(0);\n});\n`,
+  );
   git({ cwd: dir, args: ["init", "--quiet"] });
   git({ cwd: dir, args: ["add", "."] });
   git({ cwd: dir, args: ["commit", "--quiet", "-m", "first"] });
@@ -164,7 +174,7 @@ test("fails when every test runs and one fails", async () => {
 test("fails on a type error before running any test", async () => {
   const { dir, firstCommit } = makePackage();
   maybeLastPassedCommit = Option.some(firstCommit);
-  writeFileSync(join(dir, "src", "b.ts"), "export const b: number = \"two\";\n");
+  writeFileSync(join(dir, "src", "b.ts"), 'export const b: number = "two";\n');
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
   expect(output).toContain("✗ tsc exited");
@@ -191,22 +201,26 @@ test("lints and checks the formatting when no test depends on a change", async (
   expect(output).toContain("Running bun fmt");
 }, 60_000);
 
-test.skipIf(Option.isNone(maybeCompiled))("the binary the build compiled, which a consumer runs, runs only the tests a change affects", async () => {
-  const { dir, firstCommit } = makePackage();
-  maybeLastPassedCommit = Option.some(firstCommit);
-  // Where an install links the command: in the package's bin, beside the settings the audit lints with. In this repo's
-  // .scratch, so it can be linked rather than copied.
-  const scratch = resolve(PACKAGE_ROOT, ".scratch");
-  mkdirSync(scratch, { recursive: true });
-  const installed = mkdtempSync(join(scratch, "audit-test-"));
-  packageDirs.push(installed);
-  const command = join(installed, BIN_DIR, CLI_CMD_NAME);
-  mkdirSync(join(installed, BIN_DIR));
-  linkSync(Option.getOrThrow(maybeCompiled), command);
-  copyFileSync(resolve(PACKAGE_ROOT, OUTDIR, BASE_PACKAGE_DIR, BUNFIG_FILE), join(installed, BUNFIG_FILE));
-  // The multi-call binary runs the command it is invoked as.
-  const { output, exitCode } = await audit({ dir, launch: { cmd: [command, "cicd", "audit"], argv0: CLI_CMD_NAME } });
-  expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
-  expect(output).toContain("Running the 1 of 2 test files that depend on a changed file:\n  src/a.test.ts");
-  expect(output).toContain("Ran 1 test across 1 file.");
-}, 60_000);
+test.skipIf(Option.isNone(maybeCompiled))(
+  "the binary the build compiled, which a consumer runs, runs only the tests a change affects",
+  async () => {
+    const { dir, firstCommit } = makePackage();
+    maybeLastPassedCommit = Option.some(firstCommit);
+    // Where an install links the command: in the package's bin, beside the settings the audit lints with. In this repo's
+    // .scratch, so it can be linked rather than copied.
+    const scratch = resolve(PACKAGE_ROOT, ".scratch");
+    mkdirSync(scratch, { recursive: true });
+    const installed = mkdtempSync(join(scratch, "audit-test-"));
+    packageDirs.push(installed);
+    const command = join(installed, BIN_DIR, CLI_CMD_NAME);
+    mkdirSync(join(installed, BIN_DIR));
+    linkSync(Option.getOrThrow(maybeCompiled), command);
+    copyFileSync(resolve(PACKAGE_ROOT, OUTDIR, BASE_PACKAGE_DIR, BUNFIG_FILE), join(installed, BUNFIG_FILE));
+    // The multi-call binary runs the command it is invoked as.
+    const { output, exitCode } = await audit({ dir, launch: { cmd: [command, "cicd", "audit"], argv0: CLI_CMD_NAME } });
+    expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+    expect(output).toContain("Running the 1 of 2 test files that depend on a changed file:\n  src/a.test.ts");
+    expect(output).toContain("Ran 1 test across 1 file.");
+  },
+  60_000,
+);

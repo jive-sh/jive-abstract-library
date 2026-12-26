@@ -21,7 +21,9 @@ const api = Bun.serve({
     return Response.json(answer.body, { status: answer.status });
   },
 });
-afterAll(() => { api.stop(true); });
+afterAll(() => {
+  api.stop(true);
+});
 
 /** The variables a GitHub Actions step running for a push to the `feature/x` branch has. */
 const PUSH_RUN = {
@@ -44,21 +46,25 @@ async function findLastPassedRunThrough(httpClient: Layer.Layer<HttpClient.HttpC
       return Option.filter(Record.get(env, name), (value) => value !== "");
     },
   });
-  return Effect.runPromise(pipe(
-    effunct(function* () {
-      return yield* (yield* libraryModules.PipelineHistory).findLastPassedRun();
-    })(),
-    Effect.provide(pipe(GitHubActionsPipelineHistoryImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(httpClient))),
-  ));
+  return Effect.runPromise(
+    pipe(
+      effunct(function* () {
+        return yield* (yield* libraryModules.PipelineHistory).findLastPassedRun();
+      })(),
+      Effect.provide(pipe(GitHubActionsPipelineHistoryImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(httpClient))),
+    ),
+  );
 }
 
 test("is the newest passed push run of this run's workflow on its branch", async () => {
   answer = { status: 200, body: { total_count: 1, workflow_runs: [{ id: 1, head_sha: COMMIT, html_url: RUN_URL, event: "push" }] } };
   expect(await findLastPassedRun(PUSH_RUN)).toEqual(LastPassedRun.Found({ commitSha: COMMIT, url: RUN_URL }));
-  expect(requests.map(({ url }) => ({ path: url.pathname, query: Object.fromEntries(url.searchParams) }))).toEqual([{
-    path: "/repos/jive-sh/example/actions/workflows/pipeline.yml/runs",
-    query: { branch: "feature/x", event: "push", status: "success", per_page: "1" },
-  }]);
+  expect(requests.map(({ url }) => ({ path: url.pathname, query: Object.fromEntries(url.searchParams) }))).toEqual([
+    {
+      path: "/repos/jive-sh/example/actions/workflows/pipeline.yml/runs",
+      query: { branch: "feature/x", event: "push", status: "success", per_page: "1" },
+    },
+  ]);
 });
 
 test("asks with the run's token when the step has one, and without any otherwise", async () => {
@@ -71,8 +77,7 @@ test("asks with the run's token when the step has one, and without any otherwise
 
 test("looks one up for a manual run of a branch too", async () => {
   answer = { status: 200, body: { workflow_runs: [{ head_sha: COMMIT, html_url: RUN_URL }] } };
-  expect(await findLastPassedRun({ ...PUSH_RUN, GITHUB_EVENT_NAME: "workflow_dispatch" }))
-    .toEqual(LastPassedRun.Found({ commitSha: COMMIT, url: RUN_URL }));
+  expect(await findLastPassedRun({ ...PUSH_RUN, GITHUB_EVENT_NAME: "workflow_dispatch" })).toEqual(LastPassedRun.Found({ commitSha: COMMIT, url: RUN_URL }));
 });
 
 describe("is not found, with why, and asks nothing", () => {
@@ -114,12 +119,20 @@ describe("is not found, with why, when GitHub", () => {
   });
 
   test("refuses with a body that breaks off, which is not the same as refusing without a reason", async () => {
-    const brokenOff = new ReadableStream({ start: (controller) => { controller.error(new Error("the connection broke off")); } });
-    const refusing = Layer.succeed(HttpClient.HttpClient, HttpClient.make((request) =>
-      Effect.succeed(HttpClientResponse.fromWeb(request, new Response(brokenOff, { status: 403 })))));
-    expect(await findLastPassedRunThrough(refusing, PUSH_RUN)).toEqual(LastPassedRun.NotFound({
-      reason: expect.stringMatching(/^GET \S+ answered 403 with a body that can't be read: ./),
-    }));
+    const brokenOff = new ReadableStream({
+      start: (controller) => {
+        controller.error(new Error("the connection broke off"));
+      },
+    });
+    const refusing = Layer.succeed(
+      HttpClient.HttpClient,
+      HttpClient.make((request) => Effect.succeed(HttpClientResponse.fromWeb(request, new Response(brokenOff, { status: 403 })))),
+    );
+    expect(await findLastPassedRunThrough(refusing, PUSH_RUN)).toEqual(
+      LastPassedRun.NotFound({
+        reason: expect.stringMatching(/^GET \S+ answered 403 with a body that can't be read: ./),
+      }),
+    );
   });
 
   test("answers with an unexpected body", async () => {

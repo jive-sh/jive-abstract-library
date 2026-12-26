@@ -10,5 +10,4 @@ export const currentEnvironment = (): Record<string, string> => Record.getSomes(
 export const checkEnvironment = (): Record<string, string> => Record.remove(currentEnvironment(), "GITHUB_TOKEN");
 
 /** One variable of this process's environment as it is now; an empty one counts as unset. */
-export const environmentVariable = (name: string): Option.Option<string> =>
-  Option.filter(Option.fromUndefinedOr(process.env[name]), (value) => value !== "");
+export const environmentVariable = (name: string): Option.Option<string> => Option.filter(Option.fromUndefinedOr(process.env[name]), (value) => value !== "");

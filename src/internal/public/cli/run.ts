@@ -43,51 +43,56 @@ const completionLayer = pipe(
  *
  * Fails with what the command's `run` failed with, or with `CliError` once the problem has been printed.
  */
-export function run<E, R>(
-  cli: Cli<E, R>,
-  options: { readonly version: string },
-): Effect.Effect<void, E | CliError, R | Stdio.Stdio> {
+export function run<E, R>(cli: Cli<E, R>, options: { readonly version: string }): Effect.Effect<void, E | CliError, R | Stdio.Stdio> {
   return Effect.gen(function* () {
     const stdio = yield* Stdio.Stdio;
-    const write = (sink: Sink.Sink<void, string | Uint8Array, never, unknown>, text: string) =>
-      Effect.orDie(Stream.run(Stream.make(text), sink));
+    const write = (sink: Sink.Sink<void, string | Uint8Array, never, unknown>, text: string) => Effect.orDie(Stream.run(Stream.make(text), sink));
     const stdout = (text: string) => write(stdio.stdout(), text);
     const stderr = (text: string) => write(stdio.stderr(), text);
-    const failWith = (message: string, exitCode: number) =>
-      Effect.andThen(stderr(`${message}\n`), Effect.fail(new CliError({ message, exitCode })));
+    const failWith = (message: string, exitCode: number) => Effect.andThen(stderr(`${message}\n`), Effect.fail(new CliError({ message, exitCode })));
 
     const invocation = parseInvocation(cli, yield* stdio.args);
     if (PERSON_FACING_INVOCATIONS.includes(invocation._tag)) yield* setUpMissingCompletionOnFirstRun();
     return yield* pipe(
       invocation,
       Match.valueTags({
-        Execute: ({ command, flags, args }) => Effect.gen(function* () { yield* command.run({ flags, args }); }),
+        Execute: ({ command, flags, args }) =>
+          Effect.gen(function* () {
+            yield* command.run({ flags, args });
+          }),
         Help: ({ node, path }) => Effect.flatMap(renderHelp(cli, node, path), stdout),
         Version: () => stdout(`${options.version}\n`),
-        Complete: ({ words }) => Effect.gen(function* () {
-          const { candidates, failure } = yield* complete(cli, words);
-          yield* stdout(formatCompletion(candidates));
-          // On its own line, so it is not mistaken for part of what was typed.
-          if (Option.isSome(failure)) yield* stderr(`\n${cli.name}: could not list choices: ${failure.value}\n`);
-        }),
-        SetUpCompletion: () => Effect.gen(function* () {
-          const setup = yield* completionChange((shellCompletion) => shellCompletion.setUp(cli.name));
-          yield* stdout(`Tab completion for ${cli.name} is set up for ${setup.shell} in ${setup.files.join(" and ")}; it starts in new shells.\n${warningLines(setup)}`);
-        }),
-        RemoveCompletion: () => Effect.gen(function* () {
-          const setup = yield* completionChange((shellCompletion) => shellCompletion.remove(cli.name));
-          yield* stdout(`Tab completion for ${cli.name} is removed for ${setup.shell} from ${setup.files.join(" and ")}; it stops in new shells.\n`);
-        }),
+        Complete: ({ words }) =>
+          Effect.gen(function* () {
+            const { candidates, failure } = yield* complete(cli, words);
+            yield* stdout(formatCompletion(candidates));
+            // On its own line, so it is not mistaken for part of what was typed.
+            if (Option.isSome(failure)) yield* stderr(`\n${cli.name}: could not list choices: ${failure.value}\n`);
+          }),
+        SetUpCompletion: () =>
+          Effect.gen(function* () {
+            const setup = yield* completionChange((shellCompletion) => shellCompletion.setUp(cli.name));
+            yield* stdout(
+              `Tab completion for ${cli.name} is set up for ${setup.shell} in ${setup.files.join(" and ")}; it starts in new shells.\n${warningLines(setup)}`,
+            );
+          }),
+        RemoveCompletion: () =>
+          Effect.gen(function* () {
+            const setup = yield* completionChange((shellCompletion) => shellCompletion.remove(cli.name));
+            yield* stdout(`Tab completion for ${cli.name} is removed for ${setup.shell} from ${setup.files.join(" and ")}; it stops in new shells.\n`);
+          }),
         // On stderr: the launcher runs this before the command the user typed, whose stdout may be read by a program.
-        SetUpMissingCompletion: () => Effect.gen(function* () {
-          yield* reportSetUp(yield* completionChange((shellCompletion) => shellCompletion.setUpMissing(cli.name)));
-        }),
+        SetUpMissingCompletion: () =>
+          Effect.gen(function* () {
+            yield* reportSetUp(yield* completionChange((shellCompletion) => shellCompletion.setUpMissing(cli.name)));
+          }),
         CompletionScript: ({ shell }) => stdout(completionScript(shell, cli.name)),
         CompletionProtocol: () => stdout(`${COMPLETION_PROTOCOL}\n`),
-        UsageError: ({ message, node, path }) => Effect.gen(function* () {
-          yield* stderr(`${message}\n\n${yield* renderHelp(cli, node, path)}`);
-          return yield* new CliError({ message, exitCode: USAGE_EXIT_CODE });
-        }),
+        UsageError: ({ message, node, path }) =>
+          Effect.gen(function* () {
+            yield* stderr(`${message}\n\n${yield* renderHelp(cli, node, path)}`);
+            return yield* new CliError({ message, exitCode: USAGE_EXIT_CODE });
+          }),
         InvalidDefinition: ({ message }) => Effect.die(new Error(`${cli.name} is defined wrongly: ${message}`)),
       }),
     );
@@ -95,7 +100,9 @@ export function run<E, R>(
     function reportSetUp(outcome: MissingCompletion) {
       if (outcome._tag !== "SetUp") return Effect.void;
       const { setup } = outcome;
-      return stderr(`Set up Tab completion for ${cli.name} in ${setup.files.join(" and ")}; it starts in new shells (turn it off with: ${cli.name} ${REMOVE_COMPLETION_FLAG}).\n${warningLines(setup)}`);
+      return stderr(
+        `Set up Tab completion for ${cli.name} in ${setup.files.join(" and ")}; it starts in new shells (turn it off with: ${cli.name} ${REMOVE_COMPLETION_FLAG}).\n${warningLines(setup)}`,
+      );
     }
 
     /**
@@ -112,7 +119,7 @@ export function run<E, R>(
           return Option.some(yield* (yield* libraryModules.ShellCompletion).setUpMissingOncePerVersion(cli.name, options.version));
         })(),
         Effect.provide(completionLayer),
-        Effect.flatMap((maybeOutcome) => Option.isSome(maybeOutcome) ? reportSetUp(maybeOutcome.value) : Effect.void),
+        Effect.flatMap((maybeOutcome) => (Option.isSome(maybeOutcome) ? reportSetUp(maybeOutcome.value) : Effect.void)),
         Effect.catch((message: string) => stderr(`Tab completion for ${cli.name}: ${message}\n`)),
       );
     }

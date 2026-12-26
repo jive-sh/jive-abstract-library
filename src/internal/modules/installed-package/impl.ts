@@ -22,10 +22,10 @@ const FAILED_INSTALL_PREFIX = "failed-install-";
 /** How many failed detached installs keep a record, newest first; older ones are deleted. */
 const FAILED_INSTALLS_KEPT = 5;
 
-export class InstalledPackageImpl extends implementing(libraryModules.InstalledPackage)
-  .uses(libraryModules.OSPlatform, FileSystem.FileSystem)
-  implements IInstalledPackage {
-
+export class InstalledPackageImpl
+  extends implementing(libraryModules.InstalledPackage).uses(libraryModules.OSPlatform, FileSystem.FileSystem)
+  implements IInstalledPackage
+{
   *detect(input: { readonly packageName: string; readonly commandPath: string; readonly searchPath: string }): EffectGen<Option.Option<Install>, string> {
     return yield* detectInstall({ ...input, environment: yield* Effect.sync(currentEnvironment) });
   }
@@ -53,17 +53,13 @@ export class InstalledPackageImpl extends implementing(libraryModules.InstalledP
     return yield* Effect.sync(() => {
       // Throws for a package that isn't there. Bun says the same of one it may not read, so the two can't be told apart.
       const resolve = Option.liftThrowable(createRequire(path.join(input.install.packageDir, "package.json")).resolve);
-      const installed = Arr.getSomes(PLATFORMS.map((platform) =>
-        Option.map(resolve(`${input.packageName}-${platform.id}/package.json`), (manifestPath) => ({ platform, manifestPath }))));
-      const maybeChosen = installed.length === 1
-        ? Arr.head(installed)
-        : Arr.findFirst(installed, ({ platform }) => platform.os === os && platform.cpu === cpu);
+      const installed = Arr.getSomes(
+        PLATFORMS.map((platform) => Option.map(resolve(`${input.packageName}-${platform.id}/package.json`), (manifestPath) => ({ platform, manifestPath }))),
+      );
+      const maybeChosen = installed.length === 1 ? Arr.head(installed) : Arr.findFirst(installed, ({ platform }) => platform.os === os && platform.cpu === cpu);
       return Option.map(maybeChosen, ({ platform, manifestPath }) => ({
         id: platform.id,
-        programPath: path.join(
-          path.dirname(manifestPath),
-          platform.os === "win32" ? `${MULTI_CALL_BINARY}${WINDOWS_EXECUTABLE_SUFFIX}` : MULTI_CALL_BINARY,
-        ),
+        programPath: path.join(path.dirname(manifestPath), platform.os === "win32" ? `${MULTI_CALL_BINARY}${WINDOWS_EXECUTABLE_SUFFIX}` : MULTI_CALL_BINARY),
       }));
     });
   }
@@ -88,7 +84,11 @@ export class InstalledPackageImpl extends implementing(libraryModules.InstalledP
     const query = install.packageManager === "yarn" || install.packageManager === "bun" ? "info" : "view";
     const args = [query, packageName, "dist-tags", "--json"];
     const result = yield* this.dependencies.OSPlatform.spawnProcess({
-      ...SPAWN_PROCESS_DEFAULTS, command: install.packageManager, args, maybeCwd: Option.some(install.cwd), maybeEnv: Option.some(install.env),
+      ...SPAWN_PROCESS_DEFAULTS,
+      command: install.packageManager,
+      args,
+      maybeCwd: Option.some(install.cwd),
+      maybeEnv: Option.some(install.env),
     });
     const failure = `${[install.packageManager, ...args].join(" ")} failed in ${install.cwd}`;
     if (result.exitCode !== 0) {
@@ -117,9 +117,18 @@ export class InstalledPackageImpl extends implementing(libraryModules.InstalledP
     if (run._tag === "AfterExit") {
       yield* osPlatform.startDetached({
         command: "powershell.exe",
-        args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", powerShellProgram({
-          steps, cwd: install.cwd, pid: process.pid, afterFailure: run.afterFailure,
-        })],
+        args: [
+          "-NoProfile",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-Command",
+          powerShellProgram({
+            steps,
+            cwd: install.cwd,
+            pid: process.pid,
+            afterFailure: run.afterFailure,
+          }),
+        ],
         cwd: install.cwd,
         env: install.env,
       });
@@ -144,20 +153,31 @@ export class InstalledPackageImpl extends implementing(libraryModules.InstalledP
       // environment, so what the install needs is passed explicitly.
       const command = run.systemdUnit
         ? {
-          command: "systemd-run",
-          args: [
-            "--user", "--wait", "--collect",
-            ...["PATH", "BUN_INSTALL", "PNPM_HOME"]
-              .flatMap((name) => Option.toArray(Option.map(Record.get(install.env, name), (value) => `--setenv=${name}=${value}`))),
-            "/bin/sh", "-c", script,
-          ],
-        }
+            command: "systemd-run",
+            args: [
+              "--user",
+              "--wait",
+              "--collect",
+              ...["PATH", "BUN_INSTALL", "PNPM_HOME"].flatMap((name) =>
+                Option.toArray(Option.map(Record.get(install.env, name), (value) => `--setenv=${name}=${value}`)),
+              ),
+              "/bin/sh",
+              "-c",
+              script,
+            ],
+          }
         : { command: "/bin/sh", args: ["-c", script] };
       const exitCode = yield* osPlatform.runDetached({ ...command, cwd: install.cwd, env: install.env });
       if (exitCode !== 0) {
-        return yield* Effect.fail(yield* this.recordFailedInstall({
-          spec: `${input.packageName}@${input.version}`, cwd: install.cwd, exitCode, output, outputDirectory: run.outputDirectory,
-        }));
+        return yield* Effect.fail(
+          yield* this.recordFailedInstall({
+            spec: `${input.packageName}@${input.version}`,
+            cwd: install.cwd,
+            exitCode,
+            output,
+            outputDirectory: run.outputDirectory,
+          }),
+        );
       }
       return;
     }
@@ -175,7 +195,13 @@ export class InstalledPackageImpl extends implementing(libraryModules.InstalledP
       yield* Effect.log(`Running: ${step.argv.join(" ")}`);
       const [command, ...args] = step.argv;
       const result = yield* osPlatform.spawnProcess({
-        ...SPAWN_PROCESS_DEFAULTS, command, args, maybeCwd: Option.some(install.cwd), maybeEnv: Option.some(install.env), stdout: "inherit", stderr: "inherit",
+        ...SPAWN_PROCESS_DEFAULTS,
+        command,
+        args,
+        maybeCwd: Option.some(install.cwd),
+        maybeEnv: Option.some(install.env),
+        stdout: "inherit",
+        stderr: "inherit",
       });
       if (result.exitCode !== 0) return yield* Effect.fail(`${step.argv.join(" ")} exited with code ${result.exitCode}`);
     }
@@ -209,10 +235,14 @@ export class InstalledPackageImpl extends implementing(libraryModules.InstalledP
     const recordPath = path.join(input.outputDirectory, `${FAILED_INSTALL_PREFIX}${finishedAt.replace(/[:.]/g, "-")}.log`);
     const printed = Result.match({
       onFailure: (e: PlatformError.PlatformError) => `(it could not be read: ${e.message})`,
-      onSuccess: (maybeText: Option.Option<string>) => Option.match(Option.filter(maybeText, (text) => text.trim() !== ""), {
-        onNone: () => "(nothing)",
-        onSome: (text) => text.trimEnd(),
-      }),
+      onSuccess: (maybeText: Option.Option<string>) =>
+        Option.match(
+          Option.filter(maybeText, (text) => text.trim() !== ""),
+          {
+            onNone: () => "(nothing)",
+            onSome: (text) => text.trimEnd(),
+          },
+        ),
     });
     const neverWritten = (output: typeof stdout) => Result.isSuccess(output) && Option.isNone(output.success);
     const record = [
@@ -226,18 +256,32 @@ export class InstalledPackageImpl extends implementing(libraryModules.InstalledP
 
     const maybeLastErrorLine = pipe(
       Option.flatten(Result.getSuccess(stderr)),
-      Option.flatMap((text) => Arr.last(text.split("\n").map((line) => line.trim()).filter((line) => line !== ""))),
+      Option.flatMap((text) =>
+        Arr.last(
+          text
+            .split("\n")
+            .map((line) => line.trim())
+            .filter((line) => line !== ""),
+        ),
+      ),
     );
-    const failure = `installing ${input.spec} exited with code ${input.exitCode}`
-      + Option.match(maybeLastErrorLine, { onNone: () => "", onSome: (line) => `: ${line}` });
-    const kept = yield* Effect.result(pipe(
-      fs.writeFileString(recordPath, record),
-      Effect.andThen(fs.readDirectory(input.outputDirectory)),
-      Effect.flatMap((names) => Effect.forEach(
-        names.filter((name) => name.startsWith(FAILED_INSTALL_PREFIX)).sort().slice(0, -FAILED_INSTALLS_KEPT),
-        (name) => fs.remove(path.join(input.outputDirectory, name), { force: true }),
-      )),
-    ));
+    const failure =
+      `installing ${input.spec} exited with code ${input.exitCode}` + Option.match(maybeLastErrorLine, { onNone: () => "", onSome: (line) => `: ${line}` });
+    const kept = yield* Effect.result(
+      pipe(
+        fs.writeFileString(recordPath, record),
+        Effect.andThen(fs.readDirectory(input.outputDirectory)),
+        Effect.flatMap((names) =>
+          Effect.forEach(
+            names
+              .filter((name) => name.startsWith(FAILED_INSTALL_PREFIX))
+              .sort()
+              .slice(0, -FAILED_INSTALLS_KEPT),
+            (name) => fs.remove(path.join(input.outputDirectory, name), { force: true }),
+          ),
+        ),
+      ),
+    );
     return Result.isSuccess(kept)
       ? `${failure}; its output is in ${recordPath}`
       : `${failure}; its output could not be kept in ${recordPath}: ${kept.failure.message}`;

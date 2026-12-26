@@ -84,9 +84,7 @@ const formatSchemaError = SchemaIssue.makeFormatterDefault();
 export function* readPipelineContext(command: string): EffectGen<PipelineContext, string> {
   const maybeText = yield* Effect.sync(() => environmentVariable(PIPELINE_CONTEXT_ENV_VAR_NAME));
   if (Option.isNone(maybeText)) {
-    return yield* Effect.fail(
-      `${PIPELINE_CONTEXT_ENV_VAR_NAME} is not set — this command is invoked by Jive's pipeline.\n${usage(command)}`,
-    );
+    return yield* Effect.fail(`${PIPELINE_CONTEXT_ENV_VAR_NAME} is not set — this command is invoked by Jive's pipeline.\n${usage(command)}`);
   }
 
   const parsed = yield* pipe(
@@ -103,9 +101,9 @@ export function* readDeployEnvironment(command: string): EffectGen<string, strin
   const maybeEnvironment = yield* Effect.sync(() => environmentVariable(DEPLOY_ENVIRONMENT_ENV_VAR_NAME));
   if (Option.isNone(maybeEnvironment)) {
     return yield* Effect.fail(
-      `${DEPLOY_ENVIRONMENT_ENV_VAR_NAME} is not set — it names the deploy target, e.g. "latest".\n`
-      + `Jive's reusable pipeline sets it for deploy hooks. To run this one by hand:\n\n`
-      + `  ${DEPLOY_ENVIRONMENT_ENV_VAR_NAME}=latest ${CLI_CMD_NAME} cicd ${command}`,
+      `${DEPLOY_ENVIRONMENT_ENV_VAR_NAME} is not set — it names the deploy target, e.g. "latest".\n` +
+        `Jive's reusable pipeline sets it for deploy hooks. To run this one by hand:\n\n` +
+        `  ${DEPLOY_ENVIRONMENT_ENV_VAR_NAME}=latest ${CLI_CMD_NAME} cicd ${command}`,
     );
   }
   return maybeEnvironment.value;

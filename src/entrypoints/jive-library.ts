@@ -11,8 +11,9 @@ const jiveLibrary = make(CLI_CMD_NAME, { cicd, dev });
 BunRuntime.runMain(pipe(run(jiveLibrary, { version }), Effect.provide(BunServices.layer)), {
   // Exit as soon as the command is done, whatever it leaves open (an HTTP client's idle connections): a
   // pipeline step waits for the process, not for the command.
-  teardown: (exit, onExit) => Runtime.defaultTeardown(exit, (code) => {
-    onExit(code);
-    process.exit(code);
-  }),
+  teardown: (exit, onExit) =>
+    Runtime.defaultTeardown(exit, (code) => {
+      onExit(code);
+      process.exit(code);
+    }),
 });

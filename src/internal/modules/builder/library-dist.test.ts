@@ -31,7 +31,7 @@ test.skipIf(!built)("the emitted JS has the files postinstall-script.ts embeds, 
   const bundled = await Bun.build({ entrypoints: [join(emitted, "internal", "common", "postinstall-script.js")], target: "bun", outdir });
   expect({ success: bundled.success, logs: bundled.logs }).toEqual({ success: true, logs: [] });
   const { path } = Option.getOrThrow(Arr.head(bundled.outputs));
-  expect(Schema.decodeUnknownSync(Embedded)({ ...await import(path) })).toEqual({
+  expect(Schema.decodeUnknownSync(Embedded)({ ...(await import(path)) })).toEqual({
     POSTINSTALL_SOURCE: readFileSync(join(root, "src", EMBEDDED.POSTINSTALL_SOURCE), "utf8"),
     COMMAND_LAUNCHER_SOURCE: readFileSync(join(root, "src", EMBEDDED.COMMAND_LAUNCHER_SOURCE), "utf8"),
   });

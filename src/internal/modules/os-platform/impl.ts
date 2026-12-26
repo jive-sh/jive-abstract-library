@@ -39,10 +39,14 @@ export class OSPlatformImpl extends implementing(libraryModules.OSPlatform) impl
     return yield* Effect.callback<number, string>((resume) => {
       const child = spawnDetached(input);
       child.once("error", (e) => resume(Effect.fail(`Failed to run ${input.command}: ${e.message}`)));
-      child.once("exit", (code, signal) => resume(Option.match(Option.fromNullOr(code), {
-        onNone: () => Effect.fail(`${input.command} was stopped by ${Option.getOrElse(Option.fromNullOr(signal), () => "an unnamed signal")}`),
-        onSome: (exitCode) => Effect.succeed(exitCode),
-      })));
+      child.once("exit", (code, signal) =>
+        resume(
+          Option.match(Option.fromNullOr(code), {
+            onNone: () => Effect.fail(`${input.command} was stopped by ${Option.getOrElse(Option.fromNullOr(signal), () => "an unnamed signal")}`),
+            onSome: (exitCode) => Effect.succeed(exitCode),
+          }),
+        ),
+      );
     });
   }
 
@@ -68,23 +72,26 @@ export class OSPlatformImpl extends implementing(libraryModules.OSPlatform) impl
   *compileExecutable(input: CompileExecutableInput): EffectGen<void, string> {
     const result = yield* Effect.tryPromise({
       try: async () => {
-        const proc = Bun.spawn([
-          "bun", "build",
-          "--compile",
-          // A compiled command resolves a package it imports from disk at run time (jive importing an abstract's
-          // create code) only when it may read package.json files then, which Bun leaves off by default.
-          "--compile-autoload-package-json",
-          "--target", input.target,
-          "--outfile", input.outfile,
-          "--root", input.root,
-          "--sourcemap=inline",
-          input.entrypoint,
-        ], { stdout: "pipe", stderr: "pipe" });
-        const [exitCode, stdout, stderr] = await Promise.all([
-          proc.exited,
-          new Response(proc.stdout).text(),
-          new Response(proc.stderr).text(),
-        ]);
+        const proc = Bun.spawn(
+          [
+            "bun",
+            "build",
+            "--compile",
+            // A compiled command resolves a package it imports from disk at run time (jive importing an abstract's
+            // create code) only when it may read package.json files then, which Bun leaves off by default.
+            "--compile-autoload-package-json",
+            "--target",
+            input.target,
+            "--outfile",
+            input.outfile,
+            "--root",
+            input.root,
+            "--sourcemap=inline",
+            input.entrypoint,
+          ],
+          { stdout: "pipe", stderr: "pipe" },
+        );
+        const [exitCode, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
         return { exitCode, output: [stdout, stderr].join("\n").trim() };
       },
       catch: (e) => `Failed to compile ${input.target}: ${errorMessage(e)}`,

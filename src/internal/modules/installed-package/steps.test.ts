@@ -8,8 +8,11 @@ import { installSteps, shellScript } from "./steps";
 
 const PKG = "@jive-sh/skill-sync";
 const BUN_GLOBAL: Install = {
-  packageManager: "bun", scope: "global", cwd: "/home/me/.bun/install/global",
-  packageDir: `/home/me/.bun/install/global/node_modules/${PKG}`, env: {},
+  packageManager: "bun",
+  scope: "global",
+  cwd: "/home/me/.bun/install/global",
+  packageDir: `/home/me/.bun/install/global/node_modules/${PKG}`,
+  env: {},
 };
 
 const scratch = mkdtempSync(join(tmpdir(), "steps-test-"));
@@ -39,8 +42,9 @@ describe("installSteps", () => {
   });
 
   test("npm runs install scripts itself, so it is one step", () => {
-    expect(installSteps({ packageName: PKG, install: { ...BUN_GLOBAL, packageManager: "npm", scope: "local" }, version: "1.0.0" })
-      .map((step) => step.argv)).toEqual([["npm", "install", `${PKG}@1.0.0`]]);
+    expect(
+      installSteps({ packageName: PKG, install: { ...BUN_GLOBAL, packageManager: "npm", scope: "local" }, version: "1.0.0" }).map((step) => step.argv),
+    ).toEqual([["npm", "install", `${PKG}@1.0.0`]]);
   });
 });
 
@@ -54,29 +58,33 @@ describe.skipIf(process.platform === "win32")("shellScript", () => {
 
   test("runs every step in order in the directory, quoting arguments", () => {
     const dir = makeDirectory();
-    const result = run(shellScript({
-      steps: [
-        { argv: ["sh", "-c", "echo \"it's $1\" > out", "-", "one two"], onlyIfExists: Option.none() },
-        { argv: ["sh", "-c", "echo second >> out"], onlyIfExists: Option.none() },
-      ],
-      cwd: dir,
-      output: outputIn(dir),
-    }));
+    const result = run(
+      shellScript({
+        steps: [
+          { argv: ["sh", "-c", 'echo "it\'s $1" > out', "-", "one two"], onlyIfExists: Option.none() },
+          { argv: ["sh", "-c", "echo second >> out"], onlyIfExists: Option.none() },
+        ],
+        cwd: dir,
+        output: outputIn(dir),
+      }),
+    );
     expect(result.status).toBe(0);
     expect(readFileSync(join(dir, "out"), "utf8")).toBe("it's one two\nsecond\n");
   });
 
   test("a step whose file is missing is skipped, and one whose file an earlier step created runs", () => {
     const dir = makeDirectory();
-    const result = run(shellScript({
-      steps: [
-        { argv: ["touch", "made"], onlyIfExists: Option.none() },
-        { argv: ["touch", "ran-made"], onlyIfExists: Option.some(join(dir, "made")) },
-        { argv: ["touch", "ran-missing"], onlyIfExists: Option.some(join(dir, "missing")) },
-      ],
-      cwd: dir,
-      output: outputIn(dir),
-    }));
+    const result = run(
+      shellScript({
+        steps: [
+          { argv: ["touch", "made"], onlyIfExists: Option.none() },
+          { argv: ["touch", "ran-made"], onlyIfExists: Option.some(join(dir, "made")) },
+          { argv: ["touch", "ran-missing"], onlyIfExists: Option.some(join(dir, "missing")) },
+        ],
+        cwd: dir,
+        output: outputIn(dir),
+      }),
+    );
     expect(result.status).toBe(0);
     expect([existsSync(join(dir, "ran-made")), existsSync(join(dir, "ran-missing"))]).toEqual([true, false]);
   });
@@ -84,14 +92,16 @@ describe.skipIf(process.platform === "win32")("shellScript", () => {
   test("stops at the first failure with its exit code", () => {
     const dir = makeDirectory();
     writeFileSync(join(dir, "marker"), "");
-    const result = run(shellScript({
-      steps: [
-        { argv: ["sh", "-c", "exit 7"], onlyIfExists: Option.none() },
-        { argv: ["rm", "marker"], onlyIfExists: Option.none() },
-      ],
-      cwd: dir,
-      output: outputIn(dir),
-    }));
+    const result = run(
+      shellScript({
+        steps: [
+          { argv: ["sh", "-c", "exit 7"], onlyIfExists: Option.none() },
+          { argv: ["rm", "marker"], onlyIfExists: Option.none() },
+        ],
+        cwd: dir,
+        output: outputIn(dir),
+      }),
+    );
     expect(result.status).toBe(7);
     expect(existsSync(join(dir, "marker"))).toBe(true);
   });
@@ -99,11 +109,13 @@ describe.skipIf(process.platform === "win32")("shellScript", () => {
   test("writes what it and its steps print to the output files, replacing what they held, and nothing to its own", () => {
     const dir = makeDirectory();
     writeFileSync(join(dir, "stdout"), "an earlier run's output\n");
-    const result = run(shellScript({
-      steps: [{ argv: ["sh", "-c", "echo to-stdout; echo to-stderr >&2; exit 3"], onlyIfExists: Option.none() }],
-      cwd: dir,
-      output: outputIn(dir),
-    }));
+    const result = run(
+      shellScript({
+        steps: [{ argv: ["sh", "-c", "echo to-stdout; echo to-stderr >&2; exit 3"], onlyIfExists: Option.none() }],
+        cwd: dir,
+        output: outputIn(dir),
+      }),
+    );
     expect({ status: result.status, stdout: result.stdout, stderr: result.stderr }).toEqual({ status: 3, stdout: "", stderr: "" });
     expect(readFileSync(join(dir, "stdout"), "utf8")).toBe("Running: sh -c echo to-stdout; echo to-stderr >&2; exit 3\nto-stdout\n");
     expect(readFileSync(join(dir, "stderr"), "utf8")).toBe("to-stderr\n");
@@ -111,11 +123,13 @@ describe.skipIf(process.platform === "win32")("shellScript", () => {
 
   test("a directory it cannot enter is a failure it writes down", () => {
     const dir = makeDirectory();
-    const result = run(shellScript({
-      steps: [{ argv: ["touch", "never"], onlyIfExists: Option.none() }],
-      cwd: join(dir, "missing"),
-      output: outputIn(dir),
-    }));
+    const result = run(
+      shellScript({
+        steps: [{ argv: ["touch", "never"], onlyIfExists: Option.none() }],
+        cwd: join(dir, "missing"),
+        output: outputIn(dir),
+      }),
+    );
     expect(result.status).toBe(1);
     expect(readFileSync(join(dir, "stderr"), "utf8")).toContain(join(dir, "missing"));
   });

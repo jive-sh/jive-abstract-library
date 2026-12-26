@@ -13,8 +13,10 @@ test("a pull request carries its id and destination; other events carry neither"
   });
   expect(pr.event).toEqual({ type: "PULL_REQUEST", id: "42", destinationBranch: "main" });
 
-  expect(() => Schema.decodeUnknownSync(PipelineContextSchema)({
-    ...PIPELINE_CONTEXT_EXAMPLE,
-    event: { type: "PULL_REQUEST", id: "42" },
-  })).toThrow();
+  expect(() =>
+    Schema.decodeUnknownSync(PipelineContextSchema)({
+      ...PIPELINE_CONTEXT_EXAMPLE,
+      event: { type: "PULL_REQUEST", id: "42" },
+    }),
+  ).toThrow();
 });

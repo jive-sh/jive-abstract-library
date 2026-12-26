@@ -70,7 +70,11 @@ export function ensureNpm(): Effect.Effect<string, string> {
  * deploy when `registry` (the package's `publishConfig.registry`; none means npm's configured registry) already
  * lists that version, else a deploy to the version's npm page. The same check this abstract's own plan makes.
  */
-export function planNpmRelease(input: { readonly name: string; readonly version: string; readonly registry: Option.Option<string> }): Effect.Effect<DeployPlan, string> {
+export function planNpmRelease(input: {
+  readonly name: string;
+  readonly version: string;
+  readonly registry: Option.Option<string>;
+}): Effect.Effect<DeployPlan, string> {
   return pipe(
     effunct(function* () {
       return yield* (yield* libraryModules.Npm).planRelease(input);
@@ -90,7 +94,10 @@ export function publishPackage(target: ReleaseTarget): Effect.Effect<void, strin
       const manifestPath = resolve(target.packageDir, "package.json");
 
       const manifest = yield* updateManifestFile(manifestPath, { version: target.version });
-      const { name } = yield* pipe(Schema.decodeUnknownEffect(NamedManifest)(manifest), Effect.mapError(() => `${manifestPath} has no name`));
+      const { name } = yield* pipe(
+        Schema.decodeUnknownEffect(NamedManifest)(manifest),
+        Effect.mapError(() => `${manifestPath} has no name`),
+      );
 
       if (Option.isSome(target.provisionWithJive) || organizationNpmOptIn()) {
         yield* (yield* libraryModules.JiveServer).provisionPackage({ packageName: name });

@@ -24,17 +24,30 @@ test("a build writes package.schema.json and points package.json's $schema at it
   const previous = process.cwd();
   process.chdir(SCRATCH);
   try {
-    await Effect.runPromise(pipe(
-      effunct(buildAndInstall)(),
-      Effect.provide(pipe(
-        Layer.mergeAll(
-          BuilderImpl.mockLayer({ *build() { steps.push("build"); return { platforms: [] }; } }),
-          DeployerImpl.mockLayer({ *installLocally() { steps.push("install"); } }),
-          JsonSchemaImpl.Layer,
+    await Effect.runPromise(
+      pipe(
+        effunct(buildAndInstall)(),
+        Effect.provide(
+          pipe(
+            Layer.mergeAll(
+              BuilderImpl.mockLayer({
+                *build() {
+                  steps.push("build");
+                  return { platforms: [] };
+                },
+              }),
+              DeployerImpl.mockLayer({
+                *installLocally() {
+                  steps.push("install");
+                },
+              }),
+              JsonSchemaImpl.Layer,
+            ),
+            Layer.provideMerge(BunFileSystem.layer),
+          ),
         ),
-        Layer.provideMerge(BunFileSystem.layer),
-      )),
-    ));
+      ),
+    );
     expect(steps).toEqual(["build", "install"]);
     expect(existsSync(join(SCRATCH, PACKAGE_SCHEMA_FILE))).toBe(true);
     expect(readSchemaLink(PACKAGE_SCHEMA_FILE)).toBe("http://json-schema.org/draft-07/schema#");

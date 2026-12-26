@@ -26,12 +26,17 @@ function fakeManager(name: PackageManagerName, stdout: string, code = 0): Instal
   return { packageManager: name, scope: "global", cwd: dir, packageDir: dir, env: { PATH: `${dir}:/bin:/usr/bin` } };
 }
 
-const distTags = (install: Install) => Effect.runPromise(Effect.result(Effect.provide(
-  effunct(function* () {
-    return yield* (yield* libraryModules.InstalledPackage).distTags({ packageName: PKG, install });
-  })(),
-  installedPackageLayer,
-)));
+const distTags = (install: Install) =>
+  Effect.runPromise(
+    Effect.result(
+      Effect.provide(
+        effunct(function* () {
+          return yield* (yield* libraryModules.InstalledPackage).distTags({ packageName: PKG, install });
+        })(),
+        installedPackageLayer,
+      ),
+    ),
+  );
 
 describe.skipIf(process.platform === "win32")("distTags", () => {
   test("reads npm's, pnpm's and bun's JSON", async () => {
@@ -63,12 +68,15 @@ describe.skipIf(process.platform === "win32")("distTags", () => {
 });
 
 describe("platform", () => {
-  const platformOf = (install: Install) => Effect.runPromise(Effect.provide(
-    effunct(function* () {
-      return yield* (yield* libraryModules.InstalledPackage).platform({ packageName: PKG, install });
-    })(),
-    installedPackageLayer,
-  ));
+  const platformOf = (install: Install) =>
+    Effect.runPromise(
+      Effect.provide(
+        effunct(function* () {
+          return yield* (yield* libraryModules.InstalledPackage).platform({ packageName: PKG, install });
+        })(),
+        installedPackageLayer,
+      ),
+    );
 
   test("is the platform package installed beside the package, with the program its commands run", async () => {
     const root = mkdtempSync(join(scratch, "platform-"));
@@ -77,10 +85,12 @@ describe("platform", () => {
       writeFileSync(join(root, "node_modules", dir, "package.json"), JSON.stringify({ name: PKG }));
     }
     const install: Install = { packageManager: "bun", scope: "global", cwd: root, packageDir: join(root, "node_modules", PKG), env: {} };
-    expect(await platformOf(install)).toEqual(Option.some({
-      id: "linux-arm64",
-      programPath: join(root, "node_modules", `${PKG}-linux-arm64`, "multi-call-binary"),
-    }));
+    expect(await platformOf(install)).toEqual(
+      Option.some({
+        id: "linux-arm64",
+        programPath: join(root, "node_modules", `${PKG}-linux-arm64`, "multi-call-binary"),
+      }),
+    );
   });
 
   test("is none when no platform package is installed", async () => {
@@ -91,15 +101,19 @@ describe("platform", () => {
   });
 });
 
-const resultOnInstalledPackage = <A>(use: (installedPackage: IInstalledPackage) => EffectGen<A, string>) => Effect.runPromise(pipe(
-  effunct(function* () {
-    return yield* use(yield* libraryModules.InstalledPackage);
-  })(),
-  Effect.result,
-  Effect.provide(installedPackageLayer),
-  Effect.provide(Logger.layer([])),
-));
-const onInstalledPackage = async <A>(use: (installedPackage: IInstalledPackage) => EffectGen<A, string>) => Result.getOrThrow(await resultOnInstalledPackage(use));
+const resultOnInstalledPackage = <A>(use: (installedPackage: IInstalledPackage) => EffectGen<A, string>) =>
+  Effect.runPromise(
+    pipe(
+      effunct(function* () {
+        return yield* use(yield* libraryModules.InstalledPackage);
+      })(),
+      Effect.result,
+      Effect.provide(installedPackageLayer),
+      Effect.provide(Logger.layer([])),
+    ),
+  );
+const onInstalledPackage = async <A>(use: (installedPackage: IInstalledPackage) => EffectGen<A, string>) =>
+  Result.getOrThrow(await resultOnInstalledPackage(use));
 
 describe.skipIf(process.platform === "win32")("installedProgram", () => {
   /** A command and the platform package's program, as separate files until a test links them. */
@@ -141,9 +155,14 @@ describe.skipIf(process.platform === "win32" || isRoot)("a file that is there bu
     const closed = mkdtempSync(join(scratch, "closed-"));
     const commandPath = join(closed, "command");
     writeFileSync(commandPath, "");
-    const looked = await whileClosed(closed, () => resultOnInstalledPackage((installedPackage) =>
-      installedPackage.installedProgram({ commandPath, platformPackage: { id: "linux-x64", programPath: commandPath } })));
-    expect(looked).toEqual(expect.objectContaining({ _tag: "Failure", failure: expect.stringMatching(new RegExp(`^Cannot look at ${commandPath}: PermissionDenied`)) }));
+    const looked = await whileClosed(closed, () =>
+      resultOnInstalledPackage((installedPackage) =>
+        installedPackage.installedProgram({ commandPath, platformPackage: { id: "linux-x64", programPath: commandPath } }),
+      ),
+    );
+    expect(looked).toEqual(
+      expect.objectContaining({ _tag: "Failure", failure: expect.stringMatching(new RegExp(`^Cannot look at ${commandPath}: PermissionDenied`)) }),
+    );
   });
 
   test("fails an install whose install script can't be looked for, rather than skipping the script", async () => {
@@ -151,16 +170,18 @@ describe.skipIf(process.platform === "win32" || isRoot)("a file that is there bu
     const modules = join(install.cwd, "node_modules");
     mkdirSync(modules);
     const result = await whileClosed(modules, () => installVersion(install));
-    expect(result).toEqual(expect.objectContaining({
-      _tag: "Failure",
-      failure: expect.stringMatching(new RegExp(`^Cannot tell whether to run bun ${join(modules, PKG, "postinstall.cjs")}: PermissionDenied`)),
-    }));
+    expect(result).toEqual(
+      expect.objectContaining({
+        _tag: "Failure",
+        failure: expect.stringMatching(new RegExp(`^Cannot tell whether to run bun ${join(modules, PKG, "postinstall.cjs")}: PermissionDenied`)),
+      }),
+    );
   });
 });
 
 /** Installs 1.0.0: in a child of this process, as `upgrade` does, unless told otherwise. */
-const installVersion = (install: Install, run: InstallRun = InstallRun.Attached()) => resultOnInstalledPackage((installedPackage) =>
-  installedPackage.installVersion({ packageName: PKG, install, version: "1.0.0", run }));
+const installVersion = (install: Install, run: InstallRun = InstallRun.Attached()) =>
+  resultOnInstalledPackage((installedPackage) => installedPackage.installVersion({ packageName: PKG, install, version: "1.0.0", run }));
 
 describe.skipIf(process.platform === "win32")("a failed install in a process of its own", () => {
   /** Installs with a manager that runs `script`; returns the failure and the record it names. */

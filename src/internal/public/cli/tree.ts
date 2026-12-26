@@ -41,7 +41,10 @@ export class StringFlag<R> {
   readonly _tag = "StringFlag";
   declare readonly _Value: Option.Option<string>;
   declare readonly _R: R;
-  constructor(readonly description: string, readonly maybeChoices: Option.Option<ListChoices<R>>) {}
+  constructor(
+    readonly description: string,
+    readonly maybeChoices: Option.Option<ListChoices<R>>,
+  ) {}
 }
 
 export type Flag<R = unknown> = BooleanFlag | StringFlag<R>;
@@ -116,19 +119,26 @@ export type Node<E = unknown, R = unknown> = Command<FlagSet<R>, E, R> | Choice<
 
 // Read through the phantom fields rather than with `infer`, which infers `unknown` from a field typed `never`. A `Group<E, R>`
 // holds groups like itself, which can add nothing to the commands and choices beside them, so the walk leaves them out.
-export type NodeErrors<N> = N extends Command<FlagSet, unknown, unknown> | Choice<unknown, unknown> ? N["_E"]
-  : N extends Group ? NodeErrors<Exclude<N[keyof N], N>>
-  : never;
+export type NodeErrors<N> = N extends Command<FlagSet, unknown, unknown> | Choice<unknown, unknown>
+  ? N["_E"]
+  : N extends Group
+    ? NodeErrors<Exclude<N[keyof N], N>>
+    : never;
 
-export type NodeServices<N> = N extends Command<FlagSet, unknown, unknown> | Choice<unknown, unknown> ? N["_R"]
-  : N extends Group ? NodeServices<Exclude<N[keyof N], N>>
-  : never;
+export type NodeServices<N> = N extends Command<FlagSet, unknown, unknown> | Choice<unknown, unknown>
+  ? N["_R"]
+  : N extends Group
+    ? NodeServices<Exclude<N[keyof N], N>>
+    : never;
 
 /** A whole CLI: the name it is invoked by and its top-level commands. */
 export class Cli<E, R> {
   declare readonly _E: E;
   declare readonly _R: R;
-  constructor(readonly name: string, readonly commands: Group<E, R>) {}
+  constructor(
+    readonly name: string,
+    readonly commands: Group<E, R>,
+  ) {}
 }
 
 export function make<const Commands extends Group>(
@@ -152,8 +162,10 @@ interface LeadsTo<Next extends Node> {
 }
 
 /** `next` is given twice: once to infer what it leads to, and once as the node of errors and services that is. */
-type ChooseOptions<Eff extends AnyEffect, Next extends Node> =
-  Described & ListsChoices<Eff> & LeadsTo<Node<NodeErrors<Next>, NodeServices<Next>>> & LeadsTo<Next>;
+type ChooseOptions<Eff extends AnyEffect, Next extends Node> = Described &
+  ListsChoices<Eff> &
+  LeadsTo<Node<NodeErrors<Next>, NodeServices<Next>>> &
+  LeadsTo<Next>;
 
 export function choose<Eff extends AnyEffect, Next extends Node>(
   options: ChooseOptions<Eff, Next>,
@@ -183,13 +195,7 @@ interface CommandOptions<Flags extends FlagSet, Eff extends AnyEffect> extends D
 export function command<const Flags extends FlagSet, Eff extends AnyEffect = never>(
   options: CommandOptions<Flags, Eff>,
 ): Command<NoInfer<Flags>, ErrorOf<NoInfer<Eff>>, ServicesOf<NoInfer<Eff>> | FlagServices<NoInfer<Flags>>> {
-  return new Command(
-    options.description,
-    options.flags,
-    { run: (input: CommandInput<Flags>) => Effect.gen(() => options.run(input)) },
-    false,
-    Option.none(),
-  );
+  return new Command(options.description, options.flags, { run: (input: CommandInput<Flags>) => Effect.gen(() => options.run(input)) }, false, Option.none());
 }
 
 interface PassThroughOptions<Eff extends AnyEffect, CompleteEff extends AnyEffect> extends Described {
@@ -235,7 +241,9 @@ export function isChoice<E, R>(node: Node<E, R>): node is Choice<E, R> {
 
 /** A group's subcommands by name, in the order help and Tab list them. */
 export const subcommandsOf = <E, R>(group: Group<E, R>): ReadonlyArray<{ readonly name: string; readonly node: Node<E, R> }> =>
-  Object.entries(group).map(([name, node]) => ({ name, node })).sort((a, b) => a.name < b.name ? -1 : 1);
+  Object.entries(group)
+    .map(([name, node]) => ({ name, node }))
+    .sort((a, b) => (a.name < b.name ? -1 : 1));
 
 /** What running a CLI can fail with, from its commands' `run`. */
 export type Errors<C> = C extends Cli<unknown, unknown> ? C["_E"] : never;

@@ -13,9 +13,7 @@ export function listChoices<R>(choices: ListChoices<R>): Effect.Effect<Result.Re
     choices,
     Effect.provideService(References.MinimumLogLevel, "None"),
     Effect.exit,
-    Effect.map((exit) => Exit.isSuccess(exit)
-      ? Result.succeed(exit.value)
-      : Result.fail(describeFailure(exit.cause))),
+    Effect.map((exit) => (Exit.isSuccess(exit) ? Result.succeed(exit.value) : Result.fail(describeFailure(exit.cause)))),
   );
 }
 

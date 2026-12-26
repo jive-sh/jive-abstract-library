@@ -9,16 +9,9 @@ import { libraryModules } from "../index";
 import { SPAWN_PROCESS_DEFAULTS, type IOSPlatform } from "../os-platform/interface";
 import type { DaemonRegistration, DaemonStatus, IDaemon } from "./interface";
 
-export class DaemonImpl extends implementing(libraryModules.Daemon)
-  .uses(libraryModules.OSPlatform, FileSystem.FileSystem)
-  implements IDaemon {
-
+export class DaemonImpl extends implementing(libraryModules.Daemon).uses(libraryModules.OSPlatform, FileSystem.FileSystem) implements IDaemon {
   *discoverNames(rootDir: string): EffectGen<ReadonlyArray<string>, string> {
-    return yield* Effect.provideService(
-      discoverDaemonNames(rootDir),
-      FileSystem.FileSystem,
-      this.getDependency(FileSystem.FileSystem),
-    );
+    return yield* Effect.provideService(discoverDaemonNames(rootDir), FileSystem.FileSystem, this.getDependency(FileSystem.FileSystem));
   }
 
   /**
@@ -48,8 +41,8 @@ export class DaemonImpl extends implementing(libraryModules.Daemon)
       const decoded = Schema.decodeUnknownResult(RecordedRegistration)(text);
       if (Result.isFailure(decoded)) {
         yield* Effect.logWarning(
-          `Skipping ${path}: it is not a complete daemon registration (${formatIssue(decoded.failure.issue)}). `
-          + "Reinstalling the package that registered it rewrites it.",
+          `Skipping ${path}: it is not a complete daemon registration (${formatIssue(decoded.failure.issue)}). ` +
+            "Reinstalling the package that registered it rewrites it.",
         );
         continue;
       }
@@ -67,8 +60,8 @@ export class DaemonImpl extends implementing(libraryModules.Daemon)
       const maybeRecorded = Schema.decodeUnknownOption(RecordedPackage)(text);
       if (Option.isNone(maybeRecorded)) {
         yield* Effect.logWarning(
-          `Removed ${path}: it was not a daemon registration Jive could read, so the package that wrote it is unknown.`
-          + " Reinstall that package to register its daemon again.",
+          `Removed ${path}: it was not a daemon registration Jive could read, so the package that wrote it is unknown.` +
+            " Reinstall that package to register its daemon again.",
         );
         continue;
       }
@@ -79,8 +72,7 @@ export class DaemonImpl extends implementing(libraryModules.Daemon)
         continue;
       }
       yield* Effect.logWarning(
-        `Removed ${path}: it was not a complete daemon registration. Reinstall ${packageName} (installed at ${packageDir})`
-        + " to register its daemon again.",
+        `Removed ${path}: it was not a complete daemon registration. Reinstall ${packageName} (installed at ${packageDir})` + " to register its daemon again.",
       );
     }
   }
@@ -114,7 +106,9 @@ export class DaemonImpl extends implementing(libraryModules.Daemon)
     }
     const { exitCode, stderr } = result.success;
     if (exitCode !== 0 && !probe.failsForUnknownUnit) {
-      yield* Effect.logWarning(`Cannot tell whether ${registration.id} is running: ${probe.command(registration).command} exited ${exitCode}: ${stderr.trim()}`);
+      yield* Effect.logWarning(
+        `Cannot tell whether ${registration.id} is running: ${probe.command(registration).command} exited ${exitCode}: ${stderr.trim()}`,
+      );
       return { registration, state: "unknown", pid: Option.none(), executableExists };
     }
     if (exitCode !== 0) {
@@ -152,26 +146,31 @@ export class DaemonImpl extends implementing(libraryModules.Daemon)
   }
 
   private fsOp<A>(effect: Effect.Effect<A, { readonly message: string }>): Effect.Effect<A, string> {
-    return pipe(effect, Effect.mapError((e) => e.message));
+    return pipe(
+      effect,
+      Effect.mapError((e) => e.message),
+    );
   }
 }
 
 /** A `~/.jive/daemons/<id>.json` record as the installer writes it, every field required. */
-const RecordedRegistration = Schema.fromJsonString(Schema.Struct({
-  id: Schema.String,
-  name: Schema.String,
-  packageName: Schema.String,
-  packageDir: Schema.String,
-  workingDirectory: Schema.String,
-  kind: Schema.Literals(["launchd", "systemd", "scheduled-task"]),
-  unit: Schema.String,
-  logPath: Schema.String,
-  executable: Schema.String,
-  registeredAt: Schema.String,
-  searchPath: Schema.String,
-  files: Schema.Array(Schema.String),
-  unregister: Schema.Array(Schema.String),
-}));
+const RecordedRegistration = Schema.fromJsonString(
+  Schema.Struct({
+    id: Schema.String,
+    name: Schema.String,
+    packageName: Schema.String,
+    packageDir: Schema.String,
+    workingDirectory: Schema.String,
+    kind: Schema.Literals(["launchd", "systemd", "scheduled-task"]),
+    unit: Schema.String,
+    logPath: Schema.String,
+    executable: Schema.String,
+    registeredAt: Schema.String,
+    searchPath: Schema.String,
+    files: Schema.Array(Schema.String),
+    unregister: Schema.Array(Schema.String),
+  }),
+);
 
 /** What a broken record needs to name the package that must be reinstalled. */
 const RecordedPackage = Schema.fromJsonString(Schema.Struct({ packageName: Schema.String, packageDir: Schema.String }));
@@ -188,12 +187,15 @@ const systemdStateOf = namedGroups(/ActiveState=(?<state>\S+)/, Schema.Struct({ 
  * One probe per `kind` rather than per host platform, because the record says which registrar ran: a
  * registry copied between machines still describes what it describes.
  */
-const STATUS_PROBES: Record<DaemonRegistration["kind"], {
-  readonly command: (registration: DaemonRegistration) => { command: string; args: string[] };
-  /** Whether it exits non-zero for a unit it doesn't know. systemctl shows one as inactive, and exits so only when it can't ask. */
-  readonly failsForUnknownUnit: boolean;
-  readonly read: (stdout: string) => { state: DaemonStatus["state"]; pid: Option.Option<number> };
-}> = {
+const STATUS_PROBES: Record<
+  DaemonRegistration["kind"],
+  {
+    readonly command: (registration: DaemonRegistration) => { command: string; args: string[] };
+    /** Whether it exits non-zero for a unit it doesn't know. systemctl shows one as inactive, and exits so only when it can't ask. */
+    readonly failsForUnknownUnit: boolean;
+    readonly read: (stdout: string) => { state: DaemonStatus["state"]; pid: Option.Option<number> };
+  }
+> = {
   launchd: {
     command: (registration) => ({ command: "launchctl", args: ["list", registration.unit] }),
     failsForUnknownUnit: true,
@@ -210,9 +212,13 @@ const STATUS_PROBES: Record<DaemonRegistration["kind"], {
     }),
     failsForUnknownUnit: false,
     read: (stdout) => ({
-      state: Option.match(systemdStateOf(stdout), { onNone: () => "unknown", onSome: ({ state }) => state === "active" ? "running" : "stopped" }),
+      state: Option.match(systemdStateOf(stdout), { onNone: () => "unknown", onSome: ({ state }) => (state === "active" ? "running" : "stopped") }),
       // systemd says 0 for a unit with no process.
-      pid: pipe(systemdPidOf(stdout), Option.map(({ pid }) => pid), Option.filter((pid) => pid > 0)),
+      pid: pipe(
+        systemdPidOf(stdout),
+        Option.map(({ pid }) => pid),
+        Option.filter((pid) => pid > 0),
+      ),
     }),
   },
   "scheduled-task": {
@@ -233,5 +239,5 @@ const STATUS_PROBES: Record<DaemonRegistration["kind"], {
 function* runQuietly(osPlatform: IOSPlatform, argv: Arr.NonEmptyReadonlyArray<string>): EffectGen<Result.Result<number, string>> {
   const [command, ...args] = argv;
   const ran = yield* Effect.result(effunct(osPlatform.spawnProcess.bind(osPlatform))({ ...SPAWN_PROCESS_DEFAULTS, command, args }));
-  return Result.flatMap(ran, ({ exitCode }) => exitCode === 0 ? Result.succeed(exitCode) : Result.fail(`it exited with code ${exitCode}`));
+  return Result.flatMap(ran, ({ exitCode }) => (exitCode === 0 ? Result.succeed(exitCode) : Result.fail(`it exited with code ${exitCode}`)));
 }

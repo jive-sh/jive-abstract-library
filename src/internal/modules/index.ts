@@ -31,19 +31,22 @@ export enum LibraryModules {
   SourceChecks = "SourceChecks",
 }
 
-export const libraryModules = interfaces<LibraryModules, {
-  OSPlatform: IOSPlatform;
-  Git: IGit;
-  Package: IPackage;
-  JsonSchema: IJsonSchema;
-  Builder: IBuilder;
-  Npm: INpm;
-  Deployer: IDeployer;
-  Daemon: IDaemon;
-  InstalledPackage: IInstalledPackage;
-  JiveServer: IJiveServer;
-  ShellCompletion: IShellCompletion;
-  PipelineHistory: IPipelineHistory;
-  TestSelection: ITestSelection;
-  SourceChecks: ISourceChecks;
-}>(LibraryModules);
+export const libraryModules = interfaces<
+  LibraryModules,
+  {
+    OSPlatform: IOSPlatform;
+    Git: IGit;
+    Package: IPackage;
+    JsonSchema: IJsonSchema;
+    Builder: IBuilder;
+    Npm: INpm;
+    Deployer: IDeployer;
+    Daemon: IDaemon;
+    InstalledPackage: IInstalledPackage;
+    JiveServer: IJiveServer;
+    ShellCompletion: IShellCompletion;
+    PipelineHistory: IPipelineHistory;
+    TestSelection: ITestSelection;
+    SourceChecks: ISourceChecks;
+  }
+>(LibraryModules);

@@ -70,18 +70,32 @@ async function onRegistry<A>(input: {
   const calls: Array<string> = [];
   const logs: Array<{ readonly level: string; readonly message: string }> = [];
   const osPlatform = OSPlatformImpl.mockLayer({
-    *getHomeDirectory() { return home; },
-    *getExecutablePath() { return input.executablePath; },
+    *getHomeDirectory() {
+      return home;
+    },
+    *getExecutablePath() {
+      return input.executablePath;
+    },
     *spawnProcess(spawn: SpawnProcessInput) {
       calls.push(commandLine(spawn));
       return yield* Effect.fromResult(input.answer);
     },
   });
-  const result = await Effect.runPromise(pipe(
-    effunct(function* () { return yield* input.use(yield* libraryModules.Daemon); })(),
-    Effect.provide(pipe(DaemonImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer))),
-    Effect.provide(Logger.layer([Logger.make(({ logLevel, message }) => { logs.push({ level: logLevel, message: String(message) }); })])),
-  ));
+  const result = await Effect.runPromise(
+    pipe(
+      effunct(function* () {
+        return yield* input.use(yield* libraryModules.Daemon);
+      })(),
+      Effect.provide(pipe(DaemonImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer))),
+      Effect.provide(
+        Logger.layer([
+          Logger.make(({ logLevel, message }) => {
+            logs.push({ level: logLevel, message: String(message) });
+          }),
+        ]),
+      ),
+    ),
+  );
   return { result, calls, logs, home, registry };
 }
 
@@ -91,17 +105,18 @@ const commandLine = ({ command, args }: SpawnProcessInput) => [command, ...args]
  * Lists a registry the way `daemonStatuses` does, after repairing it the way `jive daemons` does (`repairDaemonRecords`)
  * when `repair`. Returns each status, every process started, every log line with its level, and the registry folder.
  */
-const statuses = (input: { readonly records: (home: string) => Record<string, string>; readonly repair: boolean }) => onRegistry({
-  records: input.records,
-  answer: RUNNING,
-  executablePath: "/nowhere/self",
-  *use(daemon) {
-    if (input.repair) yield* daemon.repairBrokenRecords();
-    const found: Array<DaemonStatus> = [];
-    for (const registration of yield* daemon.list()) found.push(yield* daemon.status(registration));
-    return found;
-  },
-});
+const statuses = (input: { readonly records: (home: string) => Record<string, string>; readonly repair: boolean }) =>
+  onRegistry({
+    records: input.records,
+    answer: RUNNING,
+    executablePath: "/nowhere/self",
+    *use(daemon) {
+      if (input.repair) yield* daemon.repairBrokenRecords();
+      const found: Array<DaemonStatus> = [];
+      for (const registration of yield* daemon.list()) found.push(yield* daemon.status(registration));
+      return found;
+    },
+  });
 
 /** An installed package's directory under `home`. */
 function packageDirIn(home: string): string {
@@ -131,19 +146,25 @@ describe("listing daemons", () => {
   });
 
   test("skips a record that is not JSON and still reports the rest", async () => {
-    const { result, logs, registry } = await statuses({ repair: false, records: () => ({ "a.json": "{\"id\": ", "b.json": JSON.stringify(COMPLETE) }) });
+    const { result, logs, registry } = await statuses({ repair: false, records: () => ({ "a.json": '{"id": ', "b.json": JSON.stringify(COMPLETE) }) });
 
     expect(result.map(({ registration }) => registration.id)).toEqual([COMPLETE.id]);
-    expect(logs).toEqual([{
-      level: "Warn",
-      message: expect.stringMatching(new RegExp(`^Skipping ${join(registry, "a.json")}: it is not a complete daemon registration \\(`)),
-    }]);
+    expect(logs).toEqual([
+      {
+        level: "Warn",
+        message: expect.stringMatching(new RegExp(`^Skipping ${join(registry, "a.json")}: it is not a complete daemon registration \\(`)),
+      },
+    ]);
   });
 
   test("finds the registration this process runs under by its executable, and none for a process no record names", async () => {
-    const current = (executablePath: string) => onRegistry({
-      records: () => ({ "a.json": JSON.stringify(COMPLETE) }), answer: RUNNING, executablePath, use: (daemon) => daemon.currentRegistration(),
-    });
+    const current = (executablePath: string) =>
+      onRegistry({
+        records: () => ({ "a.json": JSON.stringify(COMPLETE) }),
+        answer: RUNNING,
+        executablePath,
+        use: (daemon) => daemon.currentRegistration(),
+      });
     expect((await current(COMPLETE.executable)).result).toEqual(Option.some(COMPLETE));
     expect((await current("/usr/bin/bun")).result).toEqual(Option.none());
   });
@@ -154,10 +175,15 @@ describe("listing daemons", () => {
     writeFileSync(executable, "");
     symlinkSync(executable, join(folder, "link"));
     symlinkSync(join(folder, "loop"), join(folder, "loop"));
-    const current = (executablePath: string) => onRegistry({
-      records: () => ({ "a.json": JSON.stringify({ ...COMPLETE, executable }) }), answer: RUNNING, executablePath,
-      *use(daemon) { return yield* Effect.result(effunct(daemon.currentRegistration.bind(daemon))()); },
-    });
+    const current = (executablePath: string) =>
+      onRegistry({
+        records: () => ({ "a.json": JSON.stringify({ ...COMPLETE, executable }) }),
+        answer: RUNNING,
+        executablePath,
+        *use(daemon) {
+          return yield* Effect.result(effunct(daemon.currentRegistration.bind(daemon))());
+        },
+      });
     expect((await current(join(folder, "link"))).result).toEqual(Result.succeed(Option.some({ ...COMPLETE, executable })));
     expect((await current(join(folder, "loop"))).result).toEqual(Result.fail(expect.stringContaining(join(folder, "loop"))));
   });
@@ -166,7 +192,10 @@ describe("listing daemons", () => {
 describe("asking a service manager about a daemon", () => {
   const ask = async (kind: DaemonRegistration["kind"], answer: Answer) => {
     const { result, logs } = await onRegistry({
-      records: () => ({}), answer, executablePath: "/nowhere/self", use: (daemon) => daemon.status({ ...COMPLETE, kind }),
+      records: () => ({}),
+      answer,
+      executablePath: "/nowhere/self",
+      use: (daemon) => daemon.status({ ...COMPLETE, kind }),
     });
     return { state: result.state, pid: result.pid, logs };
   };
@@ -205,17 +234,18 @@ describe("asking a service manager about a daemon", () => {
 });
 
 describe("removing a registration", () => {
-  const deregister = (answer: Answer, unregister: ReadonlyArray<string>) => onRegistry({
-    records: () => ({}),
-    answer,
-    executablePath: "/nowhere/self",
-    *use(daemon) {
-      const file = join(mkdtempSync(join(scratch, "unit-")), "demo.service");
-      writeFileSync(file, "");
-      yield* daemon.deregister({ ...COMPLETE, files: [file], unregister });
-      return existsSync(file);
-    },
-  });
+  const deregister = (answer: Answer, unregister: ReadonlyArray<string>) =>
+    onRegistry({
+      records: () => ({}),
+      answer,
+      executablePath: "/nowhere/self",
+      *use(daemon) {
+        const file = join(mkdtempSync(join(scratch, "unit-")), "demo.service");
+        writeFileSync(file, "");
+        yield* daemon.deregister({ ...COMPLETE, files: [file], unregister });
+        return existsSync(file);
+      },
+    });
   const removed = { level: "Info", message: `Removed daemon ${COMPLETE.id}` };
 
   test("deletes its files, then runs its own command", async () => {
@@ -258,10 +288,12 @@ describe("repairing broken daemon records", () => {
     expect(calls).toEqual([`systemctl --user show --property=ActiveState --property=MainPID ${COMPLETE.unit}`]);
     expect(readdirSync(registry)).toEqual(["c.json"]);
     const packageDir = join(home, "node_modules", "other");
-    expect(logs).toEqual(["a.json", "b.json"].map((file) => ({
-      level: "Warn",
-      message: `Removed ${join(registry, file)}: it was not a complete daemon registration. Reinstall other (installed at ${packageDir}) to register its daemon again.`,
-    })));
+    expect(logs).toEqual(
+      ["a.json", "b.json"].map((file) => ({
+        level: "Warn",
+        message: `Removed ${join(registry, file)}: it was not a complete daemon registration. Reinstall other (installed at ${packageDir}) to register its daemon again.`,
+      })),
+    );
   });
 
   test("deletes a broken record whose package directory is gone, with no warning", async () => {
@@ -273,20 +305,24 @@ describe("repairing broken daemon records", () => {
     expect(result).toEqual([]);
     expect(calls).toEqual([]);
     expect(existsSync(join(registry, "a.json"))).toBe(false);
-    expect(logs).toEqual([{
-      level: "Info",
-      message: `Removed ${join(registry, "a.json")}: the package it registered, other at ${join(home, "node_modules", "removed")}, is gone`,
-    }]);
+    expect(logs).toEqual([
+      {
+        level: "Info",
+        message: `Removed ${join(registry, "a.json")}: the package it registered, other at ${join(home, "node_modules", "removed")}, is gone`,
+      },
+    ]);
   });
 
   test("deletes a record that names no package, and warns that the package that wrote it is unknown", async () => {
-    const { result, logs, registry } = await statuses({ repair: true, records: () => ({ "a.json": "{\"id\": " }) });
+    const { result, logs, registry } = await statuses({ repair: true, records: () => ({ "a.json": '{"id": ' }) });
 
     expect(result).toEqual([]);
     expect(existsSync(join(registry, "a.json"))).toBe(false);
-    expect(logs).toEqual([{
-      level: "Warn",
-      message: `Removed ${join(registry, "a.json")}: it was not a daemon registration Jive could read, so the package that wrote it is unknown. Reinstall that package to register its daemon again.`,
-    }]);
+    expect(logs).toEqual([
+      {
+        level: "Warn",
+        message: `Removed ${join(registry, "a.json")}: it was not a daemon registration Jive could read, so the package that wrote it is unknown. Reinstall that package to register its daemon again.`,
+      },
+    ]);
   });
 });

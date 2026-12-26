@@ -73,22 +73,28 @@ interface BuildContext {
   readonly localOnly: boolean;
 }
 
-export class BuilderImpl extends implementing(libraryModules.Builder)
-  .uses(libraryModules.OSPlatform, libraryModules.Git, libraryModules.Package, libraryModules.Daemon, FileSystem.FileSystem)
-  implements IBuilder {
-
+export class BuilderImpl
+  extends implementing(libraryModules.Builder).uses(
+    libraryModules.OSPlatform,
+    libraryModules.Git,
+    libraryModules.Package,
+    libraryModules.Daemon,
+    FileSystem.FileSystem,
+  )
+  implements IBuilder
+{
   *build(input: BuildInput): EffectGen<BuildResult, string> {
     const context = yield* this.resolveContext(input);
     const fs = this.getDependency(FileSystem.FileSystem);
 
     yield* Effect.log(
-      `Building ${context.packageJson.name} ${context.packageJson.version} into ${OUTDIR}:`
-      + ` ${context.hasSourceEntrypoint ? "library entrypoint" : "no library entrypoint"},`
-      + ` ${context.commandSources.length} command(s)`
-      + `${context.commandSources.length > 0 ? ` (${context.commandSources.map((c) => c.command).join(", ")})` : ""},`
-      + ` ${context.daemons.length} daemon(s)`
-      + `${context.daemons.length > 0 ? ` (${context.daemons.join(", ")})` : ""},`
-      + ` ${context.platforms.length} platform(s)`,
+      `Building ${context.packageJson.name} ${context.packageJson.version} into ${OUTDIR}:` +
+        ` ${context.hasSourceEntrypoint ? "library entrypoint" : "no library entrypoint"},` +
+        ` ${context.commandSources.length} command(s)` +
+        `${context.commandSources.length > 0 ? ` (${context.commandSources.map((c) => c.command).join(", ")})` : ""},` +
+        ` ${context.daemons.length} daemon(s)` +
+        `${context.daemons.length > 0 ? ` (${context.daemons.join(", ")})` : ""},` +
+        ` ${context.platforms.length} platform(s)`,
     );
 
     yield* this.fsOp(fs.remove(context.outDir, { recursive: true, force: true }));
@@ -139,11 +145,7 @@ export class BuilderImpl extends implementing(libraryModules.Builder)
         this.getDependency(FileSystem.FileSystem),
       ),
       hasSourceEntrypoint: yield* this.exists(resolve(rootDir, SOURCE_ENTRYPOINT)),
-      platforms: commandSources.length === 0
-        ? []
-        : input.localOnly
-          ? [yield* this.getLocalPlatform()]
-          : PLATFORMS,
+      platforms: commandSources.length === 0 ? [] : input.localOnly ? [yield* this.getLocalPlatform()] : PLATFORMS,
       localOnly: input.localOnly,
     };
   }
@@ -187,18 +189,18 @@ export class BuilderImpl extends implementing(libraryModules.Builder)
       });
       if (result.exitCode === 0 && result.stdout.trim() === COMPLETION_PROTOCOL) found.push(command);
     }
-    yield* Effect.log(found.length === 0
-      ? `Tab completion: no command speaks completion protocol ${COMPLETION_PROTOCOL} (Cli from jive-abstract-library 0.7.0 or later)`
-      : `Tab completion: ${found.join(", ")} set it up after an install`);
+    yield* Effect.log(
+      found.length === 0
+        ? `Tab completion: no command speaks completion protocol ${COMPLETION_PROTOCOL} (Cli from jive-abstract-library 0.7.0 or later)`
+        : `Tab completion: ${found.join(", ")} set it up after an install`,
+    );
     return found;
   }
 
   private *getLocalPlatform(): EffectGen<Platform, string> {
     const { os, cpu } = yield* this.dependencies.OSPlatform.getCurrentPlatform();
     const maybePlatform = Arr.findFirst(PLATFORMS, (candidate) => candidate.os === os && candidate.cpu === cpu);
-    return Option.isSome(maybePlatform)
-      ? maybePlatform.value
-      : yield* Effect.fail(`No supported build target for local platform ${os}-${cpu}`);
+    return Option.isSome(maybePlatform) ? maybePlatform.value : yield* Effect.fail(`No supported build target for local platform ${os}-${cpu}`);
   }
 
   private *buildBasePackage(context: BuildContext): EffectGen<void, string> {
@@ -258,13 +260,20 @@ export class BuilderImpl extends implementing(libraryModules.Builder)
       ...SPAWN_PROCESS_DEFAULTS,
       command: tscPath,
       args: [
-        "--project", tsconfigPath,
-        "--rootDir", resolve(context.rootDir, SOURCE_DIR),
-        "--outDir", resolve(packageDir, OUTDIR),
-        "--pretty", "true",
-        "--noEmit", "false",
-        "--declaration", "false",
-        "--declarationMap", "false",
+        "--project",
+        tsconfigPath,
+        "--rootDir",
+        resolve(context.rootDir, SOURCE_DIR),
+        "--outDir",
+        resolve(packageDir, OUTDIR),
+        "--pretty",
+        "true",
+        "--noEmit",
+        "false",
+        "--declaration",
+        "false",
+        "--declarationMap",
+        "false",
         "--sourceMap",
         "--rewriteRelativeImportExtensions",
       ],
@@ -303,27 +312,24 @@ export class BuilderImpl extends implementing(libraryModules.Builder)
    * a user. The dev server makes the editor ask for the same thing while the file is being added; this is
    * the check that holds in CI, where no dev server is running.
    */
-  private *resolveDaemons(
-    rootDir: string,
-    packageJson: PackageJson,
-  ): EffectGen<ReadonlyArray<string>, string> {
+  private *resolveDaemons(rootDir: string, packageJson: PackageJson): EffectGen<ReadonlyArray<string>, string> {
     const discovered = yield* this.dependencies.Daemon.discoverNames(rootDir);
     const declared = packageJson.jive.library.daemons;
 
     const unlisted = discovered.filter((name) => !declared.includes(name));
     if (unlisted.length > 0) {
       return yield* Effect.fail(
-        `jive.library.daemons does not list ${unlisted.map((name) => `"${name}"`).join(", ")},`
-        + ` but ${unlisted.map((name) => `${DAEMON_SOURCE_DIR}/${name}.ts`).join(" and ")} exists.`
-        + ` Every daemon has to be listed: installing the package registers it to start at login.`,
+        `jive.library.daemons does not list ${unlisted.map((name) => `"${name}"`).join(", ")},` +
+          ` but ${unlisted.map((name) => `${DAEMON_SOURCE_DIR}/${name}.ts`).join(" and ")} exists.` +
+          ` Every daemon has to be listed: installing the package registers it to start at login.`,
       );
     }
 
     const stale = declared.filter((name) => !discovered.includes(name));
     if (stale.length > 0) {
       return yield* Effect.fail(
-        `jive.library.daemons lists ${stale.map((name) => `"${name}"`).join(", ")},`
-        + ` but there is no ${stale.map((name) => `${DAEMON_SOURCE_DIR}/${name}.ts`).join(" or ")}.`,
+        `jive.library.daemons lists ${stale.map((name) => `"${name}"`).join(", ")},` +
+          ` but there is no ${stale.map((name) => `${DAEMON_SOURCE_DIR}/${name}.ts`).join(" or ")}.`,
       );
     }
 
@@ -380,8 +386,7 @@ export class BuilderImpl extends implementing(libraryModules.Builder)
     }
     const exports = {
       ...(hasSourceEntrypoint ? { ".": { types: `./${SOURCE_ENTRYPOINT}`, import: `./dist/${EMITTED_ENTRYPOINT}` } } : {}),
-      ...Object.fromEntries(context.copyEntries.map(({ path, kind }) =>
-        kind === "folder" ? [`./${path}/*`, `./${path}/*`] : [`./${path}`, `./${path}`])),
+      ...Object.fromEntries(context.copyEntries.map(({ path, kind }) => (kind === "folder" ? [`./${path}/*`, `./${path}/*`] : [`./${path}`, `./${path}`]))),
     };
     if (Object.keys(exports).length > 0) generated["exports"] = exports;
 
@@ -426,16 +431,20 @@ export class BuilderImpl extends implementing(libraryModules.Builder)
 
   /** Filesystem errors carry a structured PlatformError; every caller here wants it as a message. */
   private fsOp<A>(effect: Effect.Effect<A, { readonly message: string }>): Effect.Effect<A, string> {
-    return pipe(effect, Effect.mapError((e) => e.message));
+    return pipe(
+      effect,
+      Effect.mapError((e) => e.message),
+    );
   }
 }
 
 /** What every published manifest says of the package, each only when the package's own manifest or checkout says it. */
-const describedFields = ({ packageJson, repositoryUrl }: BuildContext): Record<string, unknown> => Record.getSomes<string, unknown>({
-  description: packageJson.description,
-  repository: Option.map(repositoryUrl, (url) => ({ type: "git", url })),
-  publishConfig: packageJson.publishConfig,
-});
+const describedFields = ({ packageJson, repositoryUrl }: BuildContext): Record<string, unknown> =>
+  Record.getSomes<string, unknown>({
+    description: packageJson.description,
+    repository: Option.map(repositoryUrl, (url) => ({ type: "git", url })),
+    publishConfig: packageJson.publishConfig,
+  });
 
 function multiCallEntrypointPath(context: BuildContext): string {
   return resolve(context.workDir, "multi-call.ts");
@@ -459,9 +468,14 @@ export function platformBinaryFile(platform: Platform): string {
 
 function generateMultiCallEntrypoint(context: BuildContext): string {
   const dispatcherDir = dirname(multiCallEntrypointPath(context));
-  const cases = context.commandSources.map(({ command, sourcePath }) =>
-    `  case ${JSON.stringify(command)}: await import(${JSON.stringify(toImportPath(relative(dispatcherDir, sourcePath)))}); break;`);
-  const commands = context.commandSources.map(({ command }) => command).sort().join(", ");
+  const cases = context.commandSources.map(
+    ({ command, sourcePath }) =>
+      `  case ${JSON.stringify(command)}: await import(${JSON.stringify(toImportPath(relative(dispatcherDir, sourcePath)))}); break;`,
+  );
+  const commands = context.commandSources
+    .map(({ command }) => command)
+    .sort()
+    .join(", ");
 
   return `import { basename } from "node:path";
 
@@ -481,4 +495,3 @@ function toImportPath(path: string): string {
   const normalized = path.split("\\").join("/");
   return normalized.startsWith(".") || normalized.startsWith("/") ? normalized : `./${normalized}`;
 }
-

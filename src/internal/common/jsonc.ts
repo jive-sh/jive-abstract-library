@@ -1,13 +1,6 @@
 import { Effect } from "effect";
 import type { EffectGen } from "effective-modules";
-import {
-  applyEdits,
-  modify,
-  parse as parseJsonc,
-  printParseErrorCode,
-  type FormattingOptions,
-  type ParseError,
-} from "jsonc-parser";
+import { applyEdits, modify, parse as parseJsonc, printParseErrorCode, type FormattingOptions, type ParseError } from "jsonc-parser";
 
 /**
  * Editing a package's own JSON by patch rather than by reparse-and-rewrite: these files are hand-maintained,
@@ -31,10 +24,13 @@ export interface JsoncEdit {
 export function* editJsonc(filePath: string, originalText: string, edits: ReadonlyArray<JsoncEdit>): EffectGen<string, string> {
   let text = originalText;
   for (const edit of edits) {
-    text = applyEdits(text, modify(text, [...edit.path], edit.value, {
-      formattingOptions: JSONC_FORMATTING_OPTIONS,
-      getInsertionIndex: edit.insertAt,
-    }));
+    text = applyEdits(
+      text,
+      modify(text, [...edit.path], edit.value, {
+        formattingOptions: JSONC_FORMATTING_OPTIONS,
+        getInsertionIndex: edit.insertAt,
+      }),
+    );
   }
   yield* assertValidJsonc(filePath, text);
   return text;
@@ -45,8 +41,6 @@ export function* assertValidJsonc(filePath: string, text: string): EffectGen<voi
   parseJsonc(text, errors, { allowTrailingComma: true });
   if (errors.length === 0) return;
 
-  const details = errors
-    .map((error) => `${printParseErrorCode(error.error)} at offset ${error.offset}`)
-    .join(", ");
+  const details = errors.map((error) => `${printParseErrorCode(error.error)} at offset ${error.offset}`).join(", ");
   return yield* Effect.fail(`${filePath} is invalid JSONC: ${details}`);
 }

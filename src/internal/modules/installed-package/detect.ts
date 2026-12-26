@@ -56,14 +56,28 @@ const upTo = (file: string, segment: string): Option.Option<string> =>
 function globalManager(real: string): Option.Option<PackageManagerName> {
   const p = real.toLowerCase();
   if (p.includes("/.bun/bin/") || p.includes("/.bun/install/global/node_modules/")) return Option.some("bun");
-  if (p.includes("/.pnpm-global/") || p.includes("/pnpm/global/") || p.includes("/library/pnpm/")
-    || p.includes("/appdata/local/pnpm/")) return Option.some("pnpm");
-  if (p.includes("/.yarn/bin/") || p.includes("/appdata/local/yarn/bin/") || p.includes("/.config/yarn/global/node_modules/")
-    || (p.includes("/appdata/local/yarn/") && p.includes("/global/node_modules/"))) return Option.some("yarn");
-  if (p.includes("/.nvm/versions/node/") || p.includes("/.nodenv/versions/") || p.includes("/.asdf/installs/nodejs/")
-    || p.includes("/appdata/roaming/npm/") || p.includes("/program files/nodejs/node_modules/")
-    || p.startsWith("/usr/local/bin/") || p.startsWith("/opt/homebrew/bin/") || p.startsWith("/usr/local/lib/node_modules/")
-    || p.startsWith("/opt/homebrew/lib/node_modules/") || p.startsWith("/usr/lib/node_modules/")) return Option.some("npm");
+  if (p.includes("/.pnpm-global/") || p.includes("/pnpm/global/") || p.includes("/library/pnpm/") || p.includes("/appdata/local/pnpm/"))
+    return Option.some("pnpm");
+  if (
+    p.includes("/.yarn/bin/") ||
+    p.includes("/appdata/local/yarn/bin/") ||
+    p.includes("/.config/yarn/global/node_modules/") ||
+    (p.includes("/appdata/local/yarn/") && p.includes("/global/node_modules/"))
+  )
+    return Option.some("yarn");
+  if (
+    p.includes("/.nvm/versions/node/") ||
+    p.includes("/.nodenv/versions/") ||
+    p.includes("/.asdf/installs/nodejs/") ||
+    p.includes("/appdata/roaming/npm/") ||
+    p.includes("/program files/nodejs/node_modules/") ||
+    p.startsWith("/usr/local/bin/") ||
+    p.startsWith("/opt/homebrew/bin/") ||
+    p.startsWith("/usr/local/lib/node_modules/") ||
+    p.startsWith("/opt/homebrew/lib/node_modules/") ||
+    p.startsWith("/usr/lib/node_modules/")
+  )
+    return Option.some("npm");
   return Option.none();
 }
 
@@ -95,8 +109,7 @@ function withPath(environment: Readonly<Record<string, string>>, searchPath: str
 }
 
 function hasProjectMarkers(dir: string): boolean {
-  return ["package.json", "bun.lock", "bun.lockb", "pnpm-lock.yaml", "yarn.lock", "package-lock.json"]
-    .some((file) => existsSync(path.join(dir, file)));
+  return ["package.json", "bun.lock", "bun.lockb", "pnpm-lock.yaml", "yarn.lock", "package-lock.json"].some((file) => existsSync(path.join(dir, file)));
 }
 
 /** The project's declared manager (`packageManager`, `devEngines`), else its lockfile, searching upwards. */
@@ -127,25 +140,29 @@ const decodeDevEngine = Schema.decodeUnknownOption(Schema.Struct({ name: Schema.
 const decodeManagerName = Schema.decodeUnknownOption(PackageManagerName);
 
 /** The manager a package.json declares; none when it declares none of the four, and a failure when it can't be read. */
-const declaredManager = (manifest: string): Effect.Effect<Option.Option<PackageManagerName>, string> => pipe(
-  Effect.try({ try: () => readFileSync(manifest, "utf8"), catch: errorMessage }),
-  Effect.flatMap((text) => parseJson({ subject: manifest, text })),
-  Effect.map((json) => {
-    const devEngines = Option.match(decodeDevEngines(json), { onNone: () => [], onSome: (found) => Arr.ensure(found.devEngines.packageManager) });
-    const names = Arr.getSomes([
-      Option.map(decodePackageManager(json), ({ packageManager }) => packageManager),
-      ...devEngines.map((engine) => Option.map(decodeDevEngine(engine), ({ name }) => name)),
-    ]);
-    return Arr.head(Arr.getSomes(names.map((name) => decodeManagerName(Arr.headNonEmpty(Str.split(name, "@"))))));
-  }),
-);
+const declaredManager = (manifest: string): Effect.Effect<Option.Option<PackageManagerName>, string> =>
+  pipe(
+    Effect.try({ try: () => readFileSync(manifest, "utf8"), catch: errorMessage }),
+    Effect.flatMap((text) => parseJson({ subject: manifest, text })),
+    Effect.map((json) => {
+      const devEngines = Option.match(decodeDevEngines(json), { onNone: () => [], onSome: (found) => Arr.ensure(found.devEngines.packageManager) });
+      const names = Arr.getSomes([
+        Option.map(decodePackageManager(json), ({ packageManager }) => packageManager),
+        ...devEngines.map((engine) => Option.map(decodeDevEngine(engine), ({ name }) => name)),
+      ]);
+      return Arr.head(Arr.getSomes(names.map((name) => decodeManagerName(Arr.headNonEmpty(Str.split(name, "@"))))));
+    }),
+  );
 
 /** The path a command really is at; the path as given when nothing is there. */
-const resolveLinks = (file: string): Effect.Effect<string, string> => pipe(
-  Effect.try({ try: () => realpathSync(file), catch: (thrown) => thrown }),
-  Effect.catch((thrown) => Predicate.hasProperty(thrown, "code") && thrown.code === "ENOENT"
-    ? Effect.succeed(file)
-    : Effect.fail(`Cannot tell where ${file} is installed: ${errorMessage(thrown)}`)),
-);
+const resolveLinks = (file: string): Effect.Effect<string, string> =>
+  pipe(
+    Effect.try({ try: () => realpathSync(file), catch: (thrown) => thrown }),
+    Effect.catch((thrown) =>
+      Predicate.hasProperty(thrown, "code") && thrown.code === "ENOENT"
+        ? Effect.succeed(file)
+        : Effect.fail(`Cannot tell where ${file} is installed: ${errorMessage(thrown)}`),
+    ),
+  );
 
 const normalize = (file: string): string => file.replace(/\\/g, "/");

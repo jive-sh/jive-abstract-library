@@ -65,12 +65,19 @@ async function shellOutput(argv: ReadonlyArray<string>, environment: Record<stri
 
 describe.skipIf(missing("bash"))("bash", () => {
   /** Sets COMP_WORDS/COMP_CWORD as bash does on Tab, runs the completion function, prints COMPREPLY. */
-  const tab = (environment: Record<string, string>, words: ReadonlyArray<string>) => shellOutput([
-    "bash", "--norc", "--noprofile", "-c",
-    `for f in "$HOME/.bash_profile" "$HOME/.bashrc"; do [ -f "$f" ] && . "$f"; done
+  const tab = (environment: Record<string, string>, words: ReadonlyArray<string>) =>
+    shellOutput(
+      [
+        "bash",
+        "--norc",
+        "--noprofile",
+        "-c",
+        `for f in "$HOME/.bash_profile" "$HOME/.bashrc"; do [ -f "$f" ] && . "$f"; done
      COMP_WORDS=(${["fixturecli", ...words].map((w) => `'${w}'`).join(" ")}); COMP_CWORD=${words.length}
      _fixturecli_complete; printf '%s\\n' "\${COMPREPLY[@]}"`,
-  ], environment);
+      ],
+      environment,
+    );
 
   test("offers subcommands, listed choices and a flag's listed values", async () => {
     const environment = await setUpFor("bash");
@@ -82,19 +89,29 @@ describe.skipIf(missing("bash"))("bash", () => {
 
   test("the startup line does nothing, silently, once the command is uninstalled", async () => {
     const environment = { ...(await setUpFor("bash")), PATH: "/usr/bin:/bin" };
-    expect(await shellOutput(["bash", "--norc", "--noprofile", "-c", `for f in "$HOME/.bash_profile" "$HOME/.bashrc"; do [ -f "$f" ] && . "$f"; done; echo started`], environment))
-      .toEqual(["started"]);
+    expect(
+      await shellOutput(
+        ["bash", "--norc", "--noprofile", "-c", `for f in "$HOME/.bash_profile" "$HOME/.bashrc"; do [ -f "$f" ] && . "$f"; done; echo started`],
+        environment,
+      ),
+    ).toEqual(["started"]);
   });
 });
 
 describe.skipIf(missing("zsh"))("zsh", () => {
   /** Loads .zshrc, replaces `_describe` with one that prints what it was given, and runs the function. */
-  const tab = (environment: Record<string, string>, words: ReadonlyArray<string>) => shellOutput([
-    "zsh", "-f", "-c",
-    `source "$ZDOTDIR/.zshrc"; _describe() { print -rl -- "\${(@P)2}" }
+  const tab = (environment: Record<string, string>, words: ReadonlyArray<string>) =>
+    shellOutput(
+      [
+        "zsh",
+        "-f",
+        "-c",
+        `source "$ZDOTDIR/.zshrc"; _describe() { print -rl -- "\${(@P)2}" }
      words=(${["fixturecli", ...words].map((w) => `'${w}'`).join(" ")}); CURRENT=${words.length + 1}
      _fixturecli_complete`,
-  ], environment);
+      ],
+      environment,
+    );
 
   /**
    * What an interactive zsh has registered for the command at its first prompt, after every startup file: a
@@ -108,9 +125,17 @@ describe.skipIf(missing("zsh"))("zsh", () => {
     writeFileSync(startupFile, compinitBefore ? compinit : "");
     expect((await fixture(["--setup-completion"], environment)).exitCode).toBe(0);
     if (compinitAfter) writeFileSync(startupFile, readFileSync(startupFile, "utf-8") + compinit);
-    const proc = Bun.spawn(["zsh", "-i"], { env: environment, stdin: new Blob(['print -r -- "registered:${_comps[fixturecli]}"; exit\n']), stdout: "pipe", stderr: "ignore" });
+    const proc = Bun.spawn(["zsh", "-i"], {
+      env: environment,
+      stdin: new Blob(['print -r -- "registered:${_comps[fixturecli]}"; exit\n']),
+      stdout: "pipe",
+      stderr: "ignore",
+    });
     const [, stdout] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
-    return stdout.trim().split("\n").filter((line) => line.startsWith("registered:"));
+    return stdout
+      .trim()
+      .split("\n")
+      .filter((line) => line.startsWith("registered:"));
   };
 
   test("stays registered when the .zshrc runs compinit after the block", async () => {
@@ -144,10 +169,17 @@ describe.skipIf(missing("fish"))("fish", () => {
 
 describe.skipIf(missing("pwsh"))("PowerShell", () => {
   /** Loads the profile pwsh reports, then asks PowerShell's own TabExpansion2 to complete the line. */
-  const tab = (environment: Record<string, string>, line: string) => shellOutput([
-    "pwsh", "-NoProfile", "-NonInteractive", "-Command",
-    `. $PROFILE.CurrentUserAllHosts; (TabExpansion2 -inputScript '${line}' -cursorColumn ${line.length}).CompletionMatches | ForEach-Object { "$($_.CompletionText)\`t$($_.ToolTip)" }`,
-  ], environment);
+  const tab = (environment: Record<string, string>, line: string) =>
+    shellOutput(
+      [
+        "pwsh",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `. $PROFILE.CurrentUserAllHosts; (TabExpansion2 -inputScript '${line}' -cursorColumn ${line.length}).CompletionMatches | ForEach-Object { "$($_.CompletionText)\`t$($_.ToolTip)" }`,
+      ],
+      environment,
+    );
 
   test("offers values with descriptions, including after a space", async () => {
     const environment = await setUpFor("pwsh");
@@ -191,7 +223,10 @@ describe("setting up missing completion from a real command", () => {
   test("the first run of an installed command sets completion up, with no install script", async () => {
     const compiledBin = join(root, "compiled-bin");
     mkdirSync(compiledBin, { recursive: true });
-    const built = Bun.spawnSync([process.execPath, "build", "--compile", FIXTURE, "--outfile", join(compiledBin, "fixturecli")], { stdout: "pipe", stderr: "pipe" });
+    const built = Bun.spawnSync([process.execPath, "build", "--compile", FIXTURE, "--outfile", join(compiledBin, "fixturecli")], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
     expect(built.exitCode).toBe(0);
     const env = homeFor("first-run", "/bin/zsh", compiledBin);
     const run = async () => {

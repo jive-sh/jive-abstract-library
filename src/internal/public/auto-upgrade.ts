@@ -45,23 +45,24 @@ const CHECK_INTERVAL = "5 minutes";
  */
 export const RESTART_EXIT_CODE = 75;
 
-const layer = pipe(
-  DaemonImpl.Layer,
-  Layer.provideMerge(installedPackageLayer),
-) satisfies Layer.Layer<never, unknown, never>;
+const layer = pipe(DaemonImpl.Layer, Layer.provideMerge(installedPackageLayer)) satisfies Layer.Layer<never, unknown, never>;
 
 export function autoUpgrade(options: UpgradeOptions): void {
-  Effect.runFork(pipe(
-    effunct(keepUpgraded)(options),
-    Effect.flatMap(Option.match({
-      onNone: () => Effect.void,
-      onSome: (exitCode) => Effect.sync(() => process.exit(exitCode)),
-    })),
-    Effect.provide(layer),
-    Effect.provide(Logger.layer([stderrLogger])),
-    // A daemon must not die because its own housekeeping failed; its job is whatever else it was started for.
-    Effect.catchCause((cause) => Effect.log(`Stopped upgrading ${options.packageName} automatically: ${String(cause)}`)),
-  ));
+  Effect.runFork(
+    pipe(
+      effunct(keepUpgraded)(options),
+      Effect.flatMap(
+        Option.match({
+          onNone: () => Effect.void,
+          onSome: (exitCode) => Effect.sync(() => process.exit(exitCode)),
+        }),
+      ),
+      Effect.provide(layer),
+      Effect.provide(Logger.layer([stderrLogger])),
+      // A daemon must not die because its own housekeeping failed; its job is whatever else it was started for.
+      Effect.catchCause((cause) => Effect.log(`Stopped upgrading ${options.packageName} automatically: ${String(cause)}`)),
+    ),
+  );
 }
 
 /** What one check leaves for the next. */
@@ -87,10 +88,13 @@ const StartedFrom = Data.taggedEnum<StartedFrom>();
 type Report = (message: string) => Effect.Effect<void>;
 
 /** Logs a failure or a wait, unless it was the last one logged. */
-const reportTo = (progress: Progress): Report => (message) => Effect.gen(function* () {
-  if (!Option.contains(progress.maybeLastReport, message)) yield* Effect.log(message);
-  progress.maybeLastReport = Option.some(message);
-});
+const reportTo =
+  (progress: Progress): Report =>
+  (message) =>
+    Effect.gen(function* () {
+      if (!Option.contains(progress.maybeLastReport, message)) yield* Effect.log(message);
+      progress.maybeLastReport = Option.some(message);
+    });
 
 /** What a check needs to know about the install and this process, which stays the same between checks. */
 interface Target {
@@ -156,12 +160,20 @@ function* findTarget(options: UpgradeOptions): EffectGen<Option.Option<Target>, 
     return Option.none();
   }
   const outputDirectory = join(
-    yield* osPlatform.getHomeDirectory(), DAEMON_HOME_DIR, DAEMON_LOG_SUBDIR, UPGRADE_LOG_SUBDIR,
+    yield* osPlatform.getHomeDirectory(),
+    DAEMON_HOME_DIR,
+    DAEMON_LOG_SUBDIR,
+    UPGRADE_LOG_SUBDIR,
     createHash("sha256").update(install.packageDir).digest("hex").slice(0, 10),
   );
   const run = installRun({ os: (yield* osPlatform.getCurrentPlatform()).os, maybeRegistration, outputDirectory });
   return Option.some({
-    packageName, install, platformPackage: maybePlatform.value, commandPath, registered: Option.isSome(maybeRegistration), run,
+    packageName,
+    install,
+    platformPackage: maybePlatform.value,
+    commandPath,
+    registered: Option.isSome(maybeRegistration),
+    run,
   });
 }
 
@@ -206,19 +218,28 @@ function* checkOnce(target: Target, progress: Progress): EffectGen<Option.Option
   const platformTag = platformDistTag(Option.none(), platformPackage.id);
   const maybePlatformBuild = Record.get(tags.success, platformTag);
   if (!Option.contains(maybePlatformBuild, platformVersion(latest, Option.none(), platformPackage.id))) {
-    yield* report(`${packageName} ${latest} is published but its ${platformPackage.id} build is not yet (${platformTag} is ${Option.getOrElse(maybePlatformBuild, () => "unset")}); waiting for it`);
+    yield* report(
+      `${packageName} ${latest} is published but its ${platformPackage.id} build is not yet (${platformTag} is ${Option.getOrElse(maybePlatformBuild, () => "unset")}); waiting for it`,
+    );
     return Option.none();
   }
   const maybeUnwritable = yield* installedPackage.unwritableInstallDirectory(install);
   if (Option.isSome(maybeUnwritable)) {
-    yield* report(`${packageName} ${latest} is published, but this process cannot write ${maybeUnwritable.value}, so it leaves installing it to whoever can and restarts on it once they have`);
+    yield* report(
+      `${packageName} ${latest} is published, but this process cannot write ${maybeUnwritable.value}, so it leaves installing it to whoever can and restarts on it once they have`,
+    );
     return Option.none();
   }
 
   yield* Effect.log(`Upgrading ${packageName} from ${installed.success} to ${latest} with ${install.packageManager}`);
-  const result = yield* Effect.result(effunct(installedPackage.installVersion.bind(installedPackage))({
-    packageName, install, version: latest, run,
-  }));
+  const result = yield* Effect.result(
+    effunct(installedPackage.installVersion.bind(installedPackage))({
+      packageName,
+      install,
+      version: latest,
+      run,
+    }),
+  );
   if (Result.isFailure(result)) {
     progress.maybeLastReport = Option.none();
     yield* Effect.log(`Upgrading ${packageName} to ${latest} failed: ${result.failure}; trying again in ${CHECK_INTERVAL}`);
@@ -235,16 +256,16 @@ function* checkOnce(target: Target, progress: Progress): EffectGen<Option.Option
 }
 
 /** Compares the program the install's command is now with the one this process started from. */
-function* checkProgram(
-  target: Target,
-  progress: Progress,
-): EffectGen<ProgramCheck, never, LibraryModules.InstalledPackage> {
+function* checkProgram(target: Target, progress: Progress): EffectGen<ProgramCheck, never, LibraryModules.InstalledPackage> {
   const { packageName, install, commandPath } = target;
   const report = reportTo(progress);
   const installedPackage = yield* libraryModules.InstalledPackage;
-  const looked = yield* Effect.result(effunct(installedPackage.installedProgram.bind(installedPackage))({
-    commandPath, platformPackage: target.platformPackage,
-  }));
+  const looked = yield* Effect.result(
+    effunct(installedPackage.installedProgram.bind(installedPackage))({
+      commandPath,
+      platformPackage: target.platformPackage,
+    }),
+  );
   if (Result.isFailure(looked)) {
     yield* report(`Could not tell whether an install replaced ${commandPath}: ${looked.failure}`);
     return ProgramCheck.Waiting();
@@ -268,7 +289,9 @@ function* checkProgram(
     yield* Effect.log(`${install.packageDir} now holds ${installed} in place of ${running}; exiting so the service manager starts this daemon on it`);
     return ProgramCheck.Restart();
   }
-  yield* report(`${install.packageDir} now holds ${installed} in place of ${running}, but no service manager started this process, so it runs ${running} until it is restarted`);
+  yield* report(
+    `${install.packageDir} now holds ${installed} in place of ${running}, but no service manager started this process, so it runs ${running} until it is restarted`,
+  );
   return ProgramCheck.Waiting();
 }
 

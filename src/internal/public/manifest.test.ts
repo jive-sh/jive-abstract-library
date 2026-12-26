@@ -23,21 +23,24 @@ const libraryNode = (input: LibrarySchemaInput): typeof LibraryNode.Type =>
 
 test("the generated schema pins the list to exactly the daemons that exist", () => {
   // Bounded on both sides, so neither a missing nor a repeated name passes; order is left free.
-  expect(libraryNode({ daemonNames: ["alpha", "beta"], copyablePaths: [] }).properties.daemons.allOf)
-    .toEqual([{ items: { enum: ["alpha", "beta"] }, uniqueItems: true, minItems: 2, maxItems: 2 }]);
+  expect(libraryNode({ daemonNames: ["alpha", "beta"], copyablePaths: [] }).properties.daemons.allOf).toEqual([
+    { items: { enum: ["alpha", "beta"] }, uniqueItems: true, minItems: 2, maxItems: 2 },
+  ]);
 });
 
 test("the generated schema offers exactly the copyable paths for copy, each once, and requires the field", () => {
   const copyablePaths = ["LICENSE", "README.md", "docs", "docs/guide.md"];
-  const { required, properties: { copy } } = libraryNode({ daemonNames: [], copyablePaths });
+  const {
+    required,
+    properties: { copy },
+  } = libraryNode({ daemonNames: [], copyablePaths });
   expect(copy.allOf).toEqual([{ items: { enum: copyablePaths }, uniqueItems: true }]);
   expect(required).toContain("copy");
   expect(copy.description).toContain('"package.json", "package.schema.json", "src", "dist"');
 });
 
 test("a package with no daemons gets a schema that accepts only an empty list", () => {
-  expect(libraryNode({ daemonNames: [], copyablePaths: [] }).properties.daemons.allOf)
-    .toEqual([expect.objectContaining({ minItems: 0, maxItems: 0 })]);
+  expect(libraryNode({ daemonNames: [], copyablePaths: [] }).properties.daemons.allOf).toEqual([expect.objectContaining({ minItems: 0, maxItems: 0 })]);
 });
 
 const SERVER = { serverUrl: "https://api.jive.sh" };
@@ -90,17 +93,13 @@ test("daemon discovery reads src/daemons, sorted, ignoring tests and non-sources
     writeFileSync(join(rootDir, "src", "daemons", file), "");
   }
 
-  const names = await Effect.runPromise(
-    discoverDaemonNames(rootDir).pipe(Effect.provide(BunFileSystem.layer)),
-  );
+  const names = await Effect.runPromise(discoverDaemonNames(rootDir).pipe(Effect.provide(BunFileSystem.layer)));
   expect(names).toEqual(["alpha", "beta"]);
 });
 
 test("a package without src/daemons has no daemons rather than failing", async () => {
   const rootDir = mkdtempSync(join(scratch, "package-"));
-  const names = await Effect.runPromise(
-    discoverDaemonNames(rootDir).pipe(Effect.provide(BunFileSystem.layer)),
-  );
+  const names = await Effect.runPromise(discoverDaemonNames(rootDir).pipe(Effect.provide(BunFileSystem.layer)));
   expect(names).toEqual([]);
 });
 
@@ -127,15 +126,21 @@ describe("provisionWithJive", () => {
     { name: "leaving it out", library: {}, why: "Missing key" },
     { name: "a relative URL", library: { provisionWithJive: { serverUrl: "api.jive.sh" } }, why: '"api.jive.sh" is not an absolute URL' },
     {
-      name: "plain http elsewhere", library: { provisionWithJive: { serverUrl: "http://api.jive.sh" } },
+      name: "plain http elsewhere",
+      library: { provisionWithJive: { serverUrl: "http://api.jive.sh" } },
       why: '"http://api.jive.sh" must use https (plain http only to localhost or 127.0.0.1)',
     },
   ])("refuses $name, saying why", ({ library, why }) => {
-    expect(Result.mapError(provisioning(library), ({ message }) => message)).toEqual(expect.objectContaining({ _tag: "Failure", failure: expect.stringContaining(why) }));
+    expect(Result.mapError(provisioning(library), ({ message }) => message)).toEqual(
+      expect.objectContaining({ _tag: "Failure", failure: expect.stringContaining(why) }),
+    );
   });
 
   test("the generated schema describes it, so an author can discover it", () => {
-    const { required, properties: { provisionWithJive } } = libraryNode({ daemonNames: [], copyablePaths: [] });
+    const {
+      required,
+      properties: { provisionWithJive },
+    } = libraryNode({ daemonNames: [], copyablePaths: [] });
     expect(required).toContain("provisionWithJive");
     expect(JSON.stringify(provisionWithJive)).toContain("its organization server with GitHub OIDC");
     expect(JSON.stringify(provisionWithJive)).toContain("The Jive server deployment's URL");

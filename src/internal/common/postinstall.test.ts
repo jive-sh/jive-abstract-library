@@ -105,15 +105,18 @@ function install(contents: PackageContents) {
   const { daemons, completionCommands } = contents;
   const commands = [...contents.commands, ...daemons];
   mkdirSync(join(base, BIN_DIR), { recursive: true });
-  writeFileSync(join(base, "package.json"), JSON.stringify({
-    name: PKG,
-    version: "1.0.0",
-    type: "module",
-    scripts: { postinstall: `node ./${POSTINSTALL_SCRIPT}` },
-    bin: Object.fromEntries(commands.map((command) => [command, `./${BIN_DIR}/${command}`])),
-    optionalDependencies: Object.fromEntries(PLATFORMS.map((platform) => [`${PKG}-${platform.id}`, `1.0.0-${platform.id}`])),
-    jive: { daemons, completionCommands },
-  }));
+  writeFileSync(
+    join(base, "package.json"),
+    JSON.stringify({
+      name: PKG,
+      version: "1.0.0",
+      type: "module",
+      scripts: { postinstall: `node ./${POSTINSTALL_SCRIPT}` },
+      bin: Object.fromEntries(commands.map((command) => [command, `./${BIN_DIR}/${command}`])),
+      optionalDependencies: Object.fromEntries(PLATFORMS.map((platform) => [`${PKG}-${platform.id}`, `1.0.0-${platform.id}`])),
+      jive: { daemons, completionCommands },
+    }),
+  );
   writeFileSync(join(base, BIN_DIR, "package.json"), JSON.stringify({ type: "commonjs" }));
   for (const command of commands) {
     writeFileSync(join(base, BIN_DIR, command), COMMAND_LAUNCHER_SOURCE);
@@ -142,17 +145,20 @@ function scratchHome() {
   const fakeBin = join(home, "fake-bin");
   mkdirSync(fakeBin);
   for (const command of ["launchctl", "systemctl", "loginctl"]) {
-    writeFileSync(join(fakeBin, command), [
-      "#!/bin/sh",
-      `echo "${command} $*" >> "$HOME/service-manager-calls"`,
-      `case "$*" in *bootstrap*|*restart*) cat "$HOME"/.jive/daemons/*.json > "$HOME/records-when-started";; esac`,
-      "exit 0",
-    ].join("\n"));
+    writeFileSync(
+      join(fakeBin, command),
+      [
+        "#!/bin/sh",
+        `echo "${command} $*" >> "$HOME/service-manager-calls"`,
+        `case "$*" in *bootstrap*|*restart*) cat "$HOME"/.jive/daemons/*.json > "$HOME/records-when-started";; esac`,
+        "exit 0",
+      ].join("\n"),
+    );
     chmodSync(join(fakeBin, command), 0o755);
   }
   const searchPath = [fakeBin, dirname(nodePrints("process.execPath")), dirname(process.execPath), "/usr/bin", "/bin"].join(":");
   const calls = join(home, "calls");
-  const linesOf = (file: string) => existsSync(file) ? readFileSync(file, "utf-8").trim().split("\n") : [];
+  const linesOf = (file: string) => (existsSync(file) ? readFileSync(file, "utf-8").trim().split("\n") : []);
   return {
     home,
     env: { HOME: home, PATH: searchPath, CALLS: calls },
@@ -165,7 +171,11 @@ function scratchHome() {
 /** The daemon records under a home folder. */
 function recordsIn(home: string): ReadonlyArray<string> {
   const registry = join(home, DAEMON_HOME_DIR, DAEMON_REGISTRY_SUBDIR);
-  return existsSync(registry) ? readdirSync(registry).filter((entry) => entry.endsWith(".json")).map((entry) => join(registry, entry)) : [];
+  return existsSync(registry)
+    ? readdirSync(registry)
+        .filter((entry) => entry.endsWith(".json"))
+        .map((entry) => join(registry, entry))
+    : [];
 }
 
 /** The kind of service manager this machine has, when it is one the fakes stand in for. */
@@ -197,22 +207,27 @@ describe.skipIf(process.platform === "win32")("choosing the platform package", (
   });
 
   test("refuses to guess between several when none matches Node", () => {
-    const others = PLATFORMS.filter((platform) => platform.id !== reported && platform.os !== "win32").slice(0, 2).map((platform) => platform.id);
+    const others = PLATFORMS.filter((platform) => platform.id !== reported && platform.os !== "win32")
+      .slice(0, 2)
+      .map((platform) => platform.id);
     const result = hello(others);
     expect(result.status).toBe(1);
     expect(result.stderr).toContain(`Several of ${PKG}'s platform packages are installed`);
   });
 
-  test.each(["node", process.execPath])("%s says which platform package it leaves out for a manifest it can't read, not only that none is installed", (runtime) => {
-    const { binary, launcher } = install(PLAIN);
-    const manifestPath = join(dirname(binary(reported)), "package.json");
-    writeFileSync(manifestPath, "{ not json");
-    const result = run({ ...HERE, cmd: [runtime, launcher("demo")], env: scratchHome().env });
-    expect(result.status).toBe(1);
-    expect(result.stderr).toStartWith(`Leaving out ${PKG}-${reported}: `);
-    expect(result.stderr).toContain(manifestPath);
-    expect(result.stderr).toContain(`\nNone of ${PKG}'s platform packages is installed`);
-  });
+  test.each(["node", process.execPath])(
+    "%s says which platform package it leaves out for a manifest it can't read, not only that none is installed",
+    (runtime) => {
+      const { binary, launcher } = install(PLAIN);
+      const manifestPath = join(dirname(binary(reported)), "package.json");
+      writeFileSync(manifestPath, "{ not json");
+      const result = run({ ...HERE, cmd: [runtime, launcher("demo")], env: scratchHome().env });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toStartWith(`Leaving out ${PKG}-${reported}: `);
+      expect(result.stderr).toContain(manifestPath);
+      expect(result.stderr).toContain(`\nNone of ${PKG}'s platform packages is installed`);
+    },
+  );
 });
 
 describe.skipIf(Option.isNone(maybeServiceManager))("postinstall.cjs", () => {
@@ -264,10 +279,18 @@ describe.skipIf(Option.isNone(maybeServiceManager))("postinstall.cjs", () => {
     expect(run({ ...HERE, cmd: ["node", installScript], env }).status).toBe(0);
 
     const library = join(import.meta.dir, "..", "public", "daemon.ts");
-    const listing = run({ ...HERE, env, cmd: [process.execPath, "-e", `import { Effect } from "effect";
+    const listing = run({
+      ...HERE,
+      env,
+      cmd: [
+        process.execPath,
+        "-e",
+        `import { Effect } from "effect";
       import { daemonStatuses } from ${JSON.stringify(library)};
       const statuses = await Effect.runPromise(daemonStatuses);
-      console.log(JSON.stringify(statuses.map(({ registration }) => registration)));`] });
+      console.log(JSON.stringify(statuses.map(({ registration }) => registration)));`,
+      ],
+    });
     expect({ status: listing.status, stderr: listing.stderr }).toEqual({ status: 0, stderr: "" });
 
     const listed = Schema.Array(Schema.Struct(Struct.omit(DaemonRecord.fields, ["executableDigest"])));
@@ -471,19 +494,21 @@ function serviceManagerHome(input: { readonly platform: "darwin" | "linux" }) {
     loginctl: [],
   };
   for (const [command, body] of Object.entries(scripts)) {
-    writeFileSync(join(fakeBin, command), [
-      "#!/bin/sh",
-      ...(command === "node" ? [] : [
-        `echo "${command} $*" >> "$HOME/service-manager-calls"`,
-        'state="$HOME/service-manager-state"; events="$HOME/daemon-events"; mkdir -p "$state"',
-      ]),
-      ...body,
-      ...(command === "node" ? [] : ["exit 0"]),
-      "",
-    ].join("\n"));
+    writeFileSync(
+      join(fakeBin, command),
+      [
+        "#!/bin/sh",
+        ...(command === "node"
+          ? []
+          : [`echo "${command} $*" >> "$HOME/service-manager-calls"`, 'state="$HOME/service-manager-state"; events="$HOME/daemon-events"; mkdir -p "$state"']),
+        ...body,
+        ...(command === "node" ? [] : ["exit 0"]),
+        "",
+      ].join("\n"),
+    );
     chmodSync(join(fakeBin, command), 0o755);
   }
-  const lines = (file: string) => existsSync(join(home, file)) ? readFileSync(join(home, file), "utf-8").trim().split("\n") : [];
+  const lines = (file: string) => (existsSync(join(home, file)) ? readFileSync(join(home, file), "utf-8").trim().split("\n") : []);
   return {
     home,
     env: { HOME: home, PATH: [fakeBin, dirname(process.execPath), "/usr/bin", "/bin"].join(":") },
@@ -637,28 +662,40 @@ describe.skipIf(Option.isNone(maybeServiceManager))("repairing a half-written da
     const logs: Array<{ readonly level: string; readonly message: string }> = [];
     const spawned: Array<string> = [];
     const osPlatform = OSPlatformImpl.mockLayer({
-      *getHomeDirectory() { return home; },
+      *getHomeDirectory() {
+        return home;
+      },
       *spawnProcess(spawn: SpawnProcessInput) {
         spawned.push(spawn.command);
         return { exitCode: 0, stdout: "", stderr: "" };
       },
     });
-    const listed = await Effect.runPromise(pipe(
-      effunct(function* () {
-        const daemon = yield* libraryModules.Daemon;
-        yield* daemon.repairBrokenRecords();
-        return yield* daemon.list();
-      })(),
-      Effect.provide(pipe(DaemonImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer))),
-      Effect.provide(Logger.layer([Logger.make(({ logLevel, message }) => { logs.push({ level: logLevel, message: String(message) }); })])),
-    ));
+    const listed = await Effect.runPromise(
+      pipe(
+        effunct(function* () {
+          const daemon = yield* libraryModules.Daemon;
+          yield* daemon.repairBrokenRecords();
+          return yield* daemon.list();
+        })(),
+        Effect.provide(pipe(DaemonImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer))),
+        Effect.provide(
+          Logger.layer([
+            Logger.make(({ logLevel, message }) => {
+              logs.push({ level: logLevel, message: String(message) });
+            }),
+          ]),
+        ),
+      ),
+    );
 
     expect(listed).toEqual([]);
     expect(records()).toEqual([]);
     expect(spawned).toEqual([]);
-    expect(logs).toEqual([{
-      level: "Warn",
-      message: `Removed ${recordPath}: it was not a complete daemon registration. Reinstall ${PKG} (installed at ${base}) to register its daemon again.`,
-    }]);
+    expect(logs).toEqual([
+      {
+        level: "Warn",
+        message: `Removed ${recordPath}: it was not a complete daemon registration. Reinstall ${PKG} (installed at ${base}) to register its daemon again.`,
+      },
+    ]);
   });
 });

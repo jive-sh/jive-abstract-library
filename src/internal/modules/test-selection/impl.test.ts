@@ -43,17 +43,31 @@ async function selectIn(input: {
 function selectAt(input: { readonly rootDir: string; readonly trackedFiles: ReadonlyArray<string>; readonly changedFiles: ReadonlyArray<string> }) {
   const layer = pipe(
     TestSelectionImpl.Layer,
-    Layer.provideMerge(GitImpl.mockLayer({ *listTrackedFiles() { return input.trackedFiles; } })),
-    Layer.provideMerge(OSPlatformImpl.mockLayer({ *getCurrentDirectory() { return input.rootDir; } })),
+    Layer.provideMerge(
+      GitImpl.mockLayer({
+        *listTrackedFiles() {
+          return input.trackedFiles;
+        },
+      }),
+    ),
+    Layer.provideMerge(
+      OSPlatformImpl.mockLayer({
+        *getCurrentDirectory() {
+          return input.rootDir;
+        },
+      }),
+    ),
     Layer.provideMerge(BunFileSystem.layer),
   );
-  return Effect.runPromise(pipe(
-    effunct(function* () {
-      return yield* (yield* libraryModules.TestSelection).selectTestsAffectedBy(input.changedFiles);
-    })(),
-    Effect.result,
-    Effect.provide(layer),
-  ));
+  return Effect.runPromise(
+    pipe(
+      effunct(function* () {
+        return yield* (yield* libraryModules.TestSelection).selectTestsAffectedBy(input.changedFiles);
+      })(),
+      Effect.result,
+      Effect.provide(layer),
+    ),
+  );
 }
 
 /** A package where `a.test.ts` reaches `src/a.ts` through `src/middle.ts`, and `b.test.ts` imports only `src/b.ts`. */
@@ -93,23 +107,29 @@ test.each([
 describe("selects every test when a test depends on an import nothing can follow", () => {
   test("a computed import()", async () => {
     const files = { ...TWO_TESTS, "src/a.ts": `const name = "./b";\nexport const a = await import(name);\n` };
-    expect(await select({ files, changedFiles: ["README.md"] })).toEqual(TestSelection.Everything({
-      reason: `the import graph can't follow src/a.ts's import(name), which src/a.test.ts depends on`,
-    }));
+    expect(await select({ files, changedFiles: ["README.md"] })).toEqual(
+      TestSelection.Everything({
+        reason: `the import graph can't follow src/a.ts's import(name), which src/a.test.ts depends on`,
+      }),
+    );
   });
 
   test("a computed require()", async () => {
     const files = { ...TWO_TESTS, "src/b.test.ts": `const name = "./b";\nrequire(name);\n` };
-    expect(await select({ files, changedFiles: ["src/a.ts"] })).toEqual(TestSelection.Everything({
-      reason: `the import graph can't follow src/b.test.ts's require(name)`,
-    }));
+    expect(await select({ files, changedFiles: ["src/a.ts"] })).toEqual(
+      TestSelection.Everything({
+        reason: `the import graph can't follow src/b.test.ts's require(name)`,
+      }),
+    );
   });
 
   test("a relative import of a file that is not there", async () => {
     const files = { ...TWO_TESTS, "src/middle.ts": `import { a } from "./removed";\nexport const middle = a;\n` };
-    expect(await select({ files, changedFiles: ["src/b.ts"] })).toEqual(TestSelection.Everything({
-      reason: `the import graph can't follow src/middle.ts's import of "./removed", which src/a.test.ts depends on`,
-    }));
+    expect(await select({ files, changedFiles: ["src/b.ts"] })).toEqual(
+      TestSelection.Everything({
+        reason: `the import graph can't follow src/middle.ts's import of "./removed", which src/a.test.ts depends on`,
+      }),
+    );
   });
 
   test("but not when no test depends on it", async () => {
@@ -163,7 +183,7 @@ describe("follows a path a string names", () => {
   test("a module a test runs, from its own folder", async () => {
     const files = {
       ...TWO_TESTS,
-      "src/cli.test.ts": "Bun.spawn([\"bun\", \"-e\", `import { middle } from ${JSON.stringify(import.meta.dir + \"/middle.ts\")}`]);\n",
+      "src/cli.test.ts": 'Bun.spawn(["bun", "-e", `import { middle } from ${JSON.stringify(import.meta.dir + "/middle.ts")}`]);\n',
     };
     expect(await select({ files, changedFiles: ["src/a.ts"] })).toEqual(TestSelection.Affected({ testFiles: ["src/a.test.ts", "src/cli.test.ts"], total: 3 }));
   });
@@ -174,7 +194,9 @@ describe("follows a path a string names", () => {
       "src/recorded/page.json": `{}\n`,
       "src/fixtures.test.ts": `import { join } from "node:path";\nconst read = (file: string) => Bun.file(join(import.meta.dir, "recorded", file));\nconsole.log(read);\n`,
     };
-    expect(await select({ files, changedFiles: ["src/recorded/page.json"] })).toEqual(TestSelection.Affected({ testFiles: ["src/fixtures.test.ts"], total: 3 }));
+    expect(await select({ files, changedFiles: ["src/recorded/page.json"] })).toEqual(
+      TestSelection.Affected({ testFiles: ["src/fixtures.test.ts"], total: 3 }),
+    );
   });
 
   test("but not a string of dots and slashes, which would name every file", async () => {
@@ -197,7 +219,9 @@ test("fails on a tsconfig.json TypeScript can't open, rather than resolving impo
   expect(Result.isSuccess(result)).toBe(true);
   chmodSync(join(rootDir, "tsconfig.json"), 0o000);
   const again = await selectAt({ rootDir, trackedFiles: Object.keys(TWO_TESTS), changedFiles: ["src/b.ts"] });
-  expect(again).toEqual(expect.objectContaining({ _tag: "Failure", failure: expect.stringMatching(new RegExp(`^Cannot read ${join(rootDir, "tsconfig.json")}: `)) }));
+  expect(again).toEqual(
+    expect.objectContaining({ _tag: "Failure", failure: expect.stringMatching(new RegExp(`^Cannot read ${join(rootDir, "tsconfig.json")}: `)) }),
+  );
 });
 
 test("resolves imports with the package's own tsconfig paths", async () => {

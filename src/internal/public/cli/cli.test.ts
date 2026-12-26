@@ -18,12 +18,16 @@ class Repos extends Context.Service<Repos, IRepos>()("Repos") {}
 
 function fakeRepos(loaded: Array<unknown>): IRepos {
   return {
-    *orgs() { return ["chaine-dance", "jive-sh"]; },
+    *orgs() {
+      return ["chaine-dance", "jive-sh"];
+    },
     *repos(org) {
       if (org === "offline") return yield* new RepoListError({ message: "GitHub is unreachable" });
       return org === "jive-sh" ? ["jive", "jive-abstract-library", "server"] : ["chaine"];
     },
-    *branches(_org, _repo) { return ["main", "maintenance", "release"]; },
+    *branches(_org, _repo) {
+      return ["main", "maintenance", "release"];
+    },
     *load(input) {
       if (input.repo === "broken") return yield* new CloneError({ message: "clone failed" });
       loaded.push(input);
@@ -34,26 +38,34 @@ function fakeRepos(loaded: Array<unknown>): IRepos {
 const jive = Cli.make("jive", {
   load: Cli.choose({
     description: "Clone a repo into the workspace",
-    *choices() { return yield* (yield* Repos).orgs(); },
-    next: (org) => Cli.choose({
-      description: `A repo of ${org}`,
-      *choices() { return yield* (yield* Repos).repos(org); },
-      next: (repo) => Cli.command({
-        description: `Clone ${org}/${repo}`,
-        flags: {
-          shallow: Cli.flag.boolean({ description: "Clone without history" }),
-          branch: Cli.flag.stringWithChoices({
-            description: "Branch to check out",
-            *choices() { return yield* (yield* Repos).branches(org, repo); },
+    *choices() {
+      return yield* (yield* Repos).orgs();
+    },
+    next: (org) =>
+      Cli.choose({
+        description: `A repo of ${org}`,
+        *choices() {
+          return yield* (yield* Repos).repos(org);
+        },
+        next: (repo) =>
+          Cli.command({
+            description: `Clone ${org}/${repo}`,
+            flags: {
+              shallow: Cli.flag.boolean({ description: "Clone without history" }),
+              branch: Cli.flag.stringWithChoices({
+                description: "Branch to check out",
+                *choices() {
+                  return yield* (yield* Repos).branches(org, repo);
+                },
+              }),
+            },
+            *run({ flags, args }) {
+              const typed: { readonly shallow: boolean; readonly branch: Option.Option<string> } = flags;
+              yield* (yield* Repos).load({ org, repo, ...typed });
+              if (args.length > 0) yield* (yield* Repos).load({ org: "args", repo: args.join(" "), shallow: false, branch: Option.none() });
+            },
           }),
-        },
-        *run({ flags, args }) {
-          const typed: { readonly shallow: boolean; readonly branch: Option.Option<string> } = flags;
-          yield* (yield* Repos).load({ org, repo, ...typed });
-          if (args.length > 0) yield* (yield* Repos).load({ org: "args", repo: args.join(" "), shallow: false, branch: Option.none() });
-        },
       }),
-    }),
   }),
   provision: {
     package: Cli.command({ description: "Provision a package", flags: {}, *run() {} }),
@@ -69,24 +81,42 @@ const jive = Cli.make("jive", {
   }),
   ssh: Cli.passThroughCommand({
     description: "Run ssh with these words",
-    *run({ args }) { yield* (yield* Repos).load({ org: "ssh", repo: JSON.stringify(args), shallow: false, branch: Option.none() }); },
+    *run({ args }) {
+      yield* (yield* Repos).load({ org: "ssh", repo: JSON.stringify(args), shallow: false, branch: Option.none() });
+    },
     maybeComplete: Option.none(),
   }),
 });
 
 // The types the tree infers, exactly (an `any` would pass a plain assignment): `run`'s failures, and every
 // service the tree's generators yield.
-type Equals<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
+type Equals<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
 type Ran<C extends Cli.Cli<unknown, unknown>> = ReturnType<typeof Cli.run<Cli.Errors<C>, Cli.Services<C>>>;
 type ErrorsOf<Ran> = Ran extends Effect.Effect<unknown, infer E, unknown> ? E : never;
 type ServicesOf<Ran> = Ran extends Effect.Effect<unknown, unknown, infer R> ? R : never;
 
 /** An author's own helper, which takes what comes after a choice from its caller, as jive's does. */
-const orgChoice = <E, R>(next: (org: string) => Cli.Node<E, R>) => Cli.choose({ description: "An org", *choices() { return yield* (yield* Repos).orgs(); }, next });
-const loadsThroughHelper = () => Cli.make("through-helper", {
-  load: orgChoice((org) => Cli.command({ description: `Load from ${org}`, flags: {}, *run() { yield* (yield* Repos).load({ org, repo: "x", shallow: false, branch: Option.none() }); } })),
-  nested: { list: Cli.command({ description: "List", flags: {}, *run() {} }) },
-});
+const orgChoice = <E, R>(next: (org: string) => Cli.Node<E, R>) =>
+  Cli.choose({
+    description: "An org",
+    *choices() {
+      return yield* (yield* Repos).orgs();
+    },
+    next,
+  });
+const loadsThroughHelper = () =>
+  Cli.make("through-helper", {
+    load: orgChoice((org) =>
+      Cli.command({
+        description: `Load from ${org}`,
+        flags: {},
+        *run() {
+          yield* (yield* Repos).load({ org, repo: "x", shallow: false, branch: Option.none() });
+        },
+      }),
+    ),
+    nested: { list: Cli.command({ description: "List", flags: {}, *run() {} }) },
+  });
 type ThroughHelper = ReturnType<typeof loadsThroughHelper>;
 
 test("a tree's errors and services are exact, through an author's own helpers too", () => {
@@ -112,23 +142,33 @@ async function invoke(args: ReadonlyArray<string>): Promise<Outcome> {
   const stderr: Array<string> = [];
   const loaded: Array<unknown> = [];
   const collect = (into: Array<string>) => () =>
-    Sink.forEach((chunk: string | Uint8Array) => Effect.sync(() => { into.push(typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk)); }));
-  const exit = await Effect.runPromise(pipe(
-    Cli.run(jive, { version: "1.2.3" }),
-    Effect.provide(Layer.mergeAll(
-      Stdio.layerTest({ args: Effect.succeed(args), stdout: collect(stdout), stderr: collect(stderr) }),
-      Layer.succeed(Repos, fakeRepos(loaded)),
-    )),
-    Effect.exit,
-  ));
+    Sink.forEach((chunk: string | Uint8Array) =>
+      Effect.sync(() => {
+        into.push(typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk));
+      }),
+    );
+  const exit = await Effect.runPromise(
+    pipe(
+      Cli.run(jive, { version: "1.2.3" }),
+      Effect.provide(
+        Layer.mergeAll(
+          Stdio.layerTest({ args: Effect.succeed(args), stdout: collect(stdout), stderr: collect(stderr) }),
+          Layer.succeed(Repos, fakeRepos(loaded)),
+        ),
+      ),
+      Effect.exit,
+    ),
+  );
   return { stdout: stdout.join(""), stderr: stderr.join(""), exit, loaded };
 }
 
 const exitCodeOf = (exit: Exit.Exit<void, unknown>) =>
-  Exit.isSuccess(exit) ? 0 : Option.match(Exit.findErrorOption(exit), {
-    onNone: () => -1,
-    onSome: (error) => error instanceof Cli.CliError ? error.exitCode : 1,
-  });
+  Exit.isSuccess(exit)
+    ? 0
+    : Option.match(Exit.findErrorOption(exit), {
+        onNone: () => -1,
+        onSome: (error) => (error instanceof Cli.CliError ? error.exitCode : 1),
+      });
 
 describe("running a command", () => {
   test("follows choices to the command and passes typed flags and the remaining words", async () => {
@@ -180,14 +220,16 @@ describe("a pass-through command", () => {
       const { stdout, exit, loaded } = await invoke(["ssh", flag, "user@host"]);
       expect(Exit.isSuccess(exit)).toBe(true);
       expect(loaded).toEqual([]);
-      expect(stdout).toBe([
-        "Usage: jive ssh [<arguments>…]",
-        "",
-        "Run ssh with these words",
-        "",
-        "Every word after 'jive ssh' goes to the program it runs, flags included; only --help or -h as the first word shows this help.",
-        "",
-      ].join("\n"));
+      expect(stdout).toBe(
+        [
+          "Usage: jive ssh [<arguments>…]",
+          "",
+          "Run ssh with these words",
+          "",
+          "Every word after 'jive ssh' goes to the program it runs, flags included; only --help or -h as the first word shows this help.",
+          "",
+        ].join("\n"),
+      );
     }
   });
 
@@ -227,22 +269,24 @@ describe("help and version", () => {
   test("the root lists its commands and the library's own flags", async () => {
     const { stdout, exit } = await invoke(["--help"]);
     expect(Exit.isSuccess(exit)).toBe(true);
-    expect(stdout).toBe([
-      "Usage: jive <command>",
-      "",
-      "Commands:",
-      "  load        Clone a repo into the workspace",
-      "  make        Make something of a kind",
-      "  provision",
-      "  ssh         Run ssh with these words",
-      "",
-      "Flags:",
-      "  --help, -h            Show this help",
-      "  --version             Print the version",
-      "  --setup-completion    Turn on Tab completion for jive in your shell",
-      "  --remove-completion   Turn off Tab completion for jive in your shell",
-      "",
-    ].join("\n"));
+    expect(stdout).toBe(
+      [
+        "Usage: jive <command>",
+        "",
+        "Commands:",
+        "  load        Clone a repo into the workspace",
+        "  make        Make something of a kind",
+        "  provision",
+        "  ssh         Run ssh with these words",
+        "",
+        "Flags:",
+        "  --help, -h            Show this help",
+        "  --version             Print the version",
+        "  --setup-completion    Turn on Tab completion for jive in your shell",
+        "  --remove-completion   Turn off Tab completion for jive in your shell",
+        "",
+      ].join("\n"),
+    );
   });
 
   test("no words at all shows the root's help", async () => {
@@ -250,17 +294,9 @@ describe("help and version", () => {
   });
 
   test("a choice's help lists what its choices returns", async () => {
-    expect((await invoke(["load", "jive-sh", "--help"])).stdout).toBe([
-      "Usage: jive load jive-sh <choice>",
-      "",
-      "A repo of jive-sh",
-      "",
-      "Choices:",
-      "  jive",
-      "  jive-abstract-library",
-      "  server",
-      "",
-    ].join("\n"));
+    expect((await invoke(["load", "jive-sh", "--help"])).stdout).toBe(
+      ["Usage: jive load jive-sh <choice>", "", "A repo of jive-sh", "", "Choices:", "  jive", "  jive-abstract-library", "  server", ""].join("\n"),
+    );
   });
 
   test("a choice whose choices fails still shows its help, with the failure", async () => {
@@ -270,17 +306,19 @@ describe("help and version", () => {
   });
 
   test("a command's help lists its flags", async () => {
-    expect((await invoke(["load", "jive-sh", "server", "--help"])).stdout).toBe([
-      "Usage: jive load jive-sh server [flags]",
-      "",
-      "Clone jive-sh/server",
-      "",
-      "Flags:",
-      "  --shallow          Clone without history",
-      "  --branch <value>   Branch to check out",
-      "  --help, -h         Show this help",
-      "",
-    ].join("\n"));
+    expect((await invoke(["load", "jive-sh", "server", "--help"])).stdout).toBe(
+      [
+        "Usage: jive load jive-sh server [flags]",
+        "",
+        "Clone jive-sh/server",
+        "",
+        "Flags:",
+        "  --shallow          Clone without history",
+        "  --branch <value>   Branch to check out",
+        "  --help, -h         Show this help",
+        "",
+      ].join("\n"),
+    );
   });
 
   test("--version prints the version given to run", async () => {
@@ -296,7 +334,12 @@ describe("Tab completion (--compgen)", () => {
   };
 
   test("offers a group's subcommands with their descriptions", async () => {
-    expect((await completes("")).lines).toEqual(["load\tClone a repo into the workspace", "make\tMake something of a kind", "provision", "ssh\tRun ssh with these words"]);
+    expect((await completes("")).lines).toEqual([
+      "load\tClone a repo into the workspace",
+      "make\tMake something of a kind",
+      "provision",
+      "ssh\tRun ssh with these words",
+    ]);
     expect((await completes("pro")).lines).toEqual(["provision"]);
     expect((await completes("provision", "")).lines).toEqual(["package\tProvision a package"]);
   });
@@ -320,7 +363,7 @@ describe("Tab completion (--compgen)", () => {
     expect((await completes("--")).lines).toEqual(["--help", "--version", "--setup-completion", "--remove-completion"]);
   });
 
-  test("reads a last word of \"\" as empty, which is how PowerShell's script sends an empty word", async () => {
+  test('reads a last word of "" as empty, which is how PowerShell\'s script sends an empty word', async () => {
     expect((await completes("load", '""')).lines).toEqual((await completes("load", "")).lines);
     expect((await completes('""', "")).lines).toEqual([]);
   });
@@ -341,27 +384,40 @@ describe("Tab completion (--compgen)", () => {
     const noisy = Cli.make("noisy", {
       pick: Cli.choose({
         description: "Pick one",
-        *choices() { yield* Effect.log("listing"); return ["x"]; },
+        *choices() {
+          yield* Effect.log("listing");
+          return ["x"];
+        },
         next: () => Cli.command({ description: "Take it", flags: {}, *run() {} }),
       }),
     });
     const stdout: Array<string> = [];
-    const logged = await Effect.runPromise(pipe(
-      Cli.run(noisy, { version: "0" }),
-      Effect.andThen(TestConsole.logLines),
-      Effect.provide(Stdio.layerTest({
-        args: Effect.succeed(["--compgen", "pick", ""]),
-        stdout: () => Sink.forEach((chunk: string | Uint8Array) => Effect.sync(() => { stdout.push(String(chunk)); })),
-      })),
-      Effect.provide(TestConsole.layer),
-    ));
+    const logged = await Effect.runPromise(
+      pipe(
+        Cli.run(noisy, { version: "0" }),
+        Effect.andThen(TestConsole.logLines),
+        Effect.provide(
+          Stdio.layerTest({
+            args: Effect.succeed(["--compgen", "pick", ""]),
+            stdout: () =>
+              Sink.forEach((chunk: string | Uint8Array) =>
+                Effect.sync(() => {
+                  stdout.push(String(chunk));
+                }),
+              ),
+          }),
+        ),
+        Effect.provide(TestConsole.layer),
+      ),
+    );
     expect(stdout.join("")).toBe("x\n");
     expect(logged).toEqual([]);
   });
 });
 
 describe("Tab completion of a pass-through command that says what its words may be", () => {
-  const candidates = async (...words: ReadonlyArray<string>) => (await invoke(["--compgen", "make", ...words])).stdout.split("\n").filter((line) => line !== "");
+  const candidates = async (...words: ReadonlyArray<string>) =>
+    (await invoke(["--compgen", "make", ...words])).stdout.split("\n").filter((line) => line !== "");
 
   test("offers what it lists for the words typed before the cursor, that start with the word being typed", async () => {
     expect(await candidates("")).toEqual(["chaine-dance", "jive-sh"]);
@@ -405,10 +461,6 @@ describe("the hidden flags shells, launchers and builds call", () => {
 
 test("a flag named help is a mistake in the CLI, not in what was typed", async () => {
   const wrong = Cli.make("wrong", { go: Cli.command({ description: "Go", flags: { help: Cli.flag.boolean({ description: "Help" }) }, *run() {} }) });
-  const exit = await Effect.runPromise(pipe(
-    Cli.run(wrong, { version: "0" }),
-    Effect.provide(Stdio.layerTest({ args: Effect.succeed(["go"]) })),
-    Effect.exit,
-  ));
+  const exit = await Effect.runPromise(pipe(Cli.run(wrong, { version: "0" }), Effect.provide(Stdio.layerTest({ args: Effect.succeed(["go"]) })), Effect.exit));
   expect(Exit.hasDies(exit)).toBe(true);
 });

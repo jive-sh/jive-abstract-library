@@ -30,11 +30,13 @@ const Owner = Schema.Struct({ login: Schema.String });
 const Repository = Schema.Struct({ nameWithOwner: Schema.String });
 const Run = Schema.Struct({ databaseId: Schema.Number, createdAt: Schema.String, status: Schema.String, url: Schema.String });
 const Jobs = Schema.Struct({
-  jobs: Schema.Array(Schema.Struct({
-    databaseId: Schema.Number,
-    name: Schema.String,
-    steps: Schema.Array(Schema.Struct({ name: Schema.String, conclusion: Schema.String })),
-  })),
+  jobs: Schema.Array(
+    Schema.Struct({
+      databaseId: Schema.Number,
+      name: Schema.String,
+      steps: Schema.Array(Schema.Struct({ name: Schema.String, conclusion: Schema.String })),
+    }),
+  ),
 });
 const Dependencies = Schema.Record(Schema.String, Schema.String).pipe(Schema.withDecodingDefaultKey(Effect.succeed({})));
 const Manifest = Schema.Struct({ name: Schema.OptionFromOptionalKey(Schema.String), dependencies: Dependencies, devDependencies: Dependencies });
@@ -44,7 +46,10 @@ function* gh(args: ReadonlyArray<string>): EffectGen<Result.Result<string, strin
   return exitCode === 0 ? Result.succeed(stdout) : Result.fail(`gh ${args.join(" ")} exited ${exitCode}: ${stderr.trim()}`);
 }
 
-function* ghJson<S extends Schema.Top & { readonly DecodingServices: never }>(schema: S, args: ReadonlyArray<string>): EffectGen<S["Type"], string, LibraryModules.OSPlatform> {
+function* ghJson<S extends Schema.Top & { readonly DecodingServices: never }>(
+  schema: S,
+  args: ReadonlyArray<string>,
+): EffectGen<S["Type"], string, LibraryModules.OSPlatform> {
   const output = yield* gh(args);
   if (Result.isFailure(output)) return yield* Effect.fail(output.failure);
   return yield* pipe(
@@ -109,13 +114,18 @@ function median(sorted: Arr.NonEmptyReadonlyArray<number>): number {
 function markdown(runs: ReadonlyArray<ReleaseRun>): string {
   const platforms = [...new Set(runs.flatMap((run) => run.release.downloads.map((d) => d.platform)))].sort();
   const secondsOf = (run: ReleaseRun, platform: string) =>
-    Option.map(Arr.findFirst(run.release.downloads, (d) => d.platform === platform), ({ seconds }) => seconds);
-  const releaseRows = [...runs].sort((a, b) => a.createdAt.localeCompare(b.createdAt)).map((run) => [
-    run.createdAt.slice(0, 16).replace("T", " "),
-    run.repository,
-    `[${run.release.packageName}@${run.release.version}](${run.runUrl})`,
-    ...platforms.map((platform) => Option.match(secondsOf(run, platform), { onNone: () => "", onSome: (s) => `${s}s` })),
-  ]);
+    Option.map(
+      Arr.findFirst(run.release.downloads, (d) => d.platform === platform),
+      ({ seconds }) => seconds,
+    );
+  const releaseRows = [...runs]
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    .map((run) => [
+      run.createdAt.slice(0, 16).replace("T", " "),
+      run.repository,
+      `[${run.release.packageName}@${run.release.version}](${run.runUrl})`,
+      ...platforms.map((platform) => Option.match(secondsOf(run, platform), { onNone: () => "", onSome: (s) => `${s}s` })),
+    ]);
   const spreadRows = platforms.flatMap((platform) => {
     const times = runs.flatMap((run) => Option.toArray(secondsOf(run, platform))).sort((a, b) => a - b);
     // A platform is listed because some run timed it.
@@ -151,26 +161,32 @@ function* program(): EffectGen<void, string, LibraryModules.OSPlatform> {
 
   const runs: Array<{ repository: string; run: typeof Run.Type }> = [];
   for (const repository of repositories) {
-    const listed = yield* ghJson(Schema.Array(Run), ["run", "list", "-R", repository, "--event", "push", "--limit", "1000", "--json", "databaseId,createdAt,status,url"]);
+    const listed = yield* ghJson(Schema.Array(Run), [
+      "run",
+      "list",
+      "-R",
+      repository,
+      "--event",
+      "push",
+      "--limit",
+      "1000",
+      "--json",
+      "databaseId,createdAt,status,url",
+    ]);
     runs.push(...listed.filter((run) => run.status === "completed").map((run) => ({ repository, run })));
   }
   yield* Effect.log(`Reading the logs of ${runs.length} completed push runs, ${LOG_FETCH_CONCURRENCY} at a time`);
 
-  const releases = (yield* Effect.forEach(
-    runs,
-    ({ repository, run }) => effunct(releasesInRun)(repository, run),
-    { concurrency: LOG_FETCH_CONCURRENCY },
-  )).flat();
+  const releases = (yield* Effect.forEach(runs, ({ repository, run }) => effunct(releasesInRun)(repository, run), {
+    concurrency: LOG_FETCH_CONCURRENCY,
+  })).flat();
   yield* Effect.log(`Found ${releases.length} releases with download times`);
   yield* Console.log(markdown(releases));
 }
 
-const result = await Effect.runPromise(pipe(
-  effunct(program)(),
-  Effect.provide(OSPlatformImpl.Layer),
-  Effect.provide(Logger.layer([stderrLogger])),
-  Effect.result,
-));
+const result = await Effect.runPromise(
+  pipe(effunct(program)(), Effect.provide(OSPlatformImpl.Layer), Effect.provide(Logger.layer([stderrLogger])), Effect.result),
+);
 if (Result.isFailure(result)) {
   process.stderr.write(`✗ ${result.failure}\n`);
   process.exit(1);

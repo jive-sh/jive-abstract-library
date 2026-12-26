@@ -7,9 +7,6 @@ import type { IPackage } from "./interface";
 
 export class PackageImpl extends implementing(libraryModules.Package).uses(FileSystem.FileSystem) implements IPackage {
   *load(): EffectGen<PackageJson, string> {
-    return yield* pipe(
-      loadPackageJson(PackageJsonSchema),
-      Effect.provideService(FileSystem.FileSystem, this.getDependency(FileSystem.FileSystem)),
-    );
+    return yield* pipe(loadPackageJson(PackageJsonSchema), Effect.provideService(FileSystem.FileSystem, this.getDependency(FileSystem.FileSystem)));
   }
 }

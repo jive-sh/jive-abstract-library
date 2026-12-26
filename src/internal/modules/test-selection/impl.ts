@@ -30,9 +30,10 @@ interface DependencyGraph {
   readonly unfollowableImports: ReadonlyArray<{ readonly file: string; readonly importText: string }>;
 }
 
-export class TestSelectionImpl extends implementing(libraryModules.TestSelection)
-  .uses(libraryModules.Git, libraryModules.OSPlatform, FileSystem.FileSystem)
-  implements ITestSelection {
+export class TestSelectionImpl
+  extends implementing(libraryModules.TestSelection).uses(libraryModules.Git, libraryModules.OSPlatform, FileSystem.FileSystem)
+  implements ITestSelection
+{
   *selectTestsAffectedBy(changedFiles: ReadonlyArray<string>): EffectGen<TestSelection, string> {
     const maybeEveryTestInput = Arr.findFirst(changedFiles, (file) => EVERY_TEST_INPUT.test(posix.basename(file)));
     if (Option.isSome(maybeEveryTestInput)) return TestSelection.Everything({ reason: `${maybeEveryTestInput.value} changed` });
@@ -70,29 +71,37 @@ export class TestSelectionImpl extends implementing(libraryModules.TestSelection
     const addDependency = (input: { readonly file: string; readonly dependency: string }) => {
       if (input.dependency === input.file) return;
       Option.match(Option.fromUndefinedOr(dependents.get(input.dependency)), {
-        onNone: () => { dependents.set(input.dependency, new Set([input.file])); },
-        onSome: (files) => { files.add(input.file); },
+        onNone: () => {
+          dependents.set(input.dependency, new Set([input.file]));
+        },
+        onSome: (files) => {
+          files.add(input.file);
+        },
       });
     };
     const unfollowableImports: Array<{ readonly file: string; readonly importText: string }> = [];
 
     for (const file of trackedFiles.filter((path) => MODULE_FILE.test(path))) {
       const absolutePath = resolve(rootDir, file);
-      const text = yield* pipe(fs.readFileString(absolutePath), Effect.mapError((e) => `Cannot read ${file}: ${e.message}`));
+      const text = yield* pipe(
+        fs.readFileString(absolutePath),
+        Effect.mapError((e) => `Cannot read ${file}: ${e.message}`),
+      );
       const references = readReferences({ fileName: absolutePath, text });
       for (const importText of references.computedImports) unfollowableImports.push({ file, importText });
 
       for (const specifier of references.specifiers) {
-        const maybeResolved = Option.fromUndefinedOr(
-          ts.resolveModuleName(specifier, absolutePath, compilerOptions, ts.sys, resolutionCache).resolvedModule,
-        );
+        const maybeResolved = Option.fromUndefinedOr(ts.resolveModuleName(specifier, absolutePath, compilerOptions, ts.sys, resolutionCache).resolvedModule);
         if (Option.isSome(maybeResolved)) {
           // A workspace package resolves through its node_modules link; its real path is in the package.
           const dependency = relative(realRootDir, realPath(maybeResolved.value.resolvedFileName)).split(sep).join("/");
           if (tracked.has(dependency)) addDependency({ file, dependency });
         } else if (/^\.{0,2}\//.test(specifier) || specifier === "." || specifier === "..") {
           // A path TypeScript doesn't resolve (`./query.sql`) is followed as a literal below, if it is there at all.
-          const exists = yield* pipe(fs.exists(resolve(absolutePath, "..", specifier)), Effect.mapError((e) => e.message));
+          const exists = yield* pipe(
+            fs.exists(resolve(absolutePath, "..", specifier)),
+            Effect.mapError((e) => e.message),
+          );
           if (!exists) unfollowableImports.push({ file, importText: `import of "${specifier}"` });
         }
       }
@@ -109,8 +118,7 @@ export class TestSelectionImpl extends implementing(libraryModules.TestSelection
 }
 
 /** A path with its links followed, where TypeScript's host can follow them. */
-const realPath = (path: string): string =>
-  Option.match(Option.fromUndefinedOr(ts.sys.realpath), { onNone: () => path, onSome: (follow) => follow(path) });
+const realPath = (path: string): string => Option.match(Option.fromUndefinedOr(ts.sys.realpath), { onNone: () => path, onSome: (follow) => follow(path) });
 
 /** Every folder a package path is in, nearest first, the package root left out. */
 function ancestorFolders(path: string): ReadonlyArray<string> {
@@ -150,10 +158,18 @@ function* readCompilerOptions(rootDir: string): EffectGen<ts.CompilerOptions, st
     return { module: ts.ModuleKind.Preserve, moduleResolution: ts.ModuleResolutionKind.Bundler, allowImportingTsExtensions: true, ...alsoJavaScript };
   }
   const problems: Array<string> = [];
-  const maybeParsed = Option.fromUndefinedOr(ts.getParsedCommandLineOfConfigFile(configPath, {}, {
-    ...ts.sys,
-    onUnRecoverableConfigFileDiagnostic: ({ messageText }) => { problems.push(ts.flattenDiagnosticMessageText(messageText, "\n")); },
-  }));
+  const maybeParsed = Option.fromUndefinedOr(
+    ts.getParsedCommandLineOfConfigFile(
+      configPath,
+      {},
+      {
+        ...ts.sys,
+        onUnRecoverableConfigFileDiagnostic: ({ messageText }) => {
+          problems.push(ts.flattenDiagnosticMessageText(messageText, "\n"));
+        },
+      },
+    ),
+  );
   return Option.isSome(maybeParsed)
     ? { ...maybeParsed.value.options, ...alsoJavaScript }
     : yield* Effect.fail(`Cannot read ${configPath}: ${problems.join("\n")}`);
@@ -177,8 +193,12 @@ function readReferences(input: { readonly fileName: string; readonly text: strin
       specifiers.push(node.expression.text);
     } else if (ts.isCallExpression(node) && isImportCall(node)) {
       Option.match(Option.filter(Arr.head(node.arguments), ts.isStringLiteralLike), {
-        onNone: () => { computedImports.push(node.getText(source)); },
-        onSome: ({ text }) => { specifiers.push(text); },
+        onNone: () => {
+          computedImports.push(node.getText(source));
+        },
+        onSome: ({ text }) => {
+          specifiers.push(text);
+        },
       });
     }
     ts.forEachChild(node, visit);
@@ -192,14 +212,14 @@ function readReferences(input: { readonly fileName: string; readonly text: strin
  * under `verbatimModuleSyntax` it still loads its module.
  */
 function isTypeOnly(node: ts.Node): boolean {
-  return (ts.isImportDeclaration(node) && Option.exists(Option.fromUndefinedOr(node.importClause), ({ isTypeOnly }) => isTypeOnly))
-    || (ts.isExportDeclaration(node) && node.isTypeOnly)
-    || (ts.isImportEqualsDeclaration(node) && node.isTypeOnly);
+  return (
+    (ts.isImportDeclaration(node) && Option.exists(Option.fromUndefinedOr(node.importClause), ({ isTypeOnly }) => isTypeOnly)) ||
+    (ts.isExportDeclaration(node) && node.isTypeOnly) ||
+    (ts.isImportEqualsDeclaration(node) && node.isTypeOnly)
+  );
 }
 
 /** `import(...)` or `require(...)`. */
 function isImportCall(node: ts.CallExpression): boolean {
-  return node.expression.kind === ts.SyntaxKind.ImportKeyword
-    || (ts.isIdentifier(node.expression) && node.expression.text === "require");
+  return node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === "require");
 }
-

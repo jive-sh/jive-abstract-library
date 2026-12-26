@@ -89,7 +89,19 @@ describe("checking copy", () => {
 
   test("refuses every reserved path, naming each, a nested node_modules and an extending abstract's output included", async () => {
     const rootDir = makePackage();
-    const copy = ["package.json", "src", "src/index.ts", "dist/base", "bin", "postinstall.cjs", "package.schema.json", "node_modules", ".git/HEAD", "test/fixture/node_modules", "template"];
+    const copy = [
+      "package.json",
+      "src",
+      "src/index.ts",
+      "dist/base",
+      "bin",
+      "postinstall.cjs",
+      "package.schema.json",
+      "node_modules",
+      ".git/HEAD",
+      "test/fixture/node_modules",
+      "template",
+    ];
     const result = await runResult(resolveCopyEntries({ rootDir, copy, extraReservedPaths: ["template"] }));
     expect(Result.isFailure(result)).toBe(true);
     const message = Option.getOrThrow(Result.getFailure(result));

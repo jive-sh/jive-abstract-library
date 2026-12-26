@@ -13,17 +13,13 @@ import { Availability, type INpm, type InstallTarballInput, type PackedTarball, 
 const TARBALL_REQUEST_TIMEOUT = "30 seconds";
 
 /** `npm pack --json` for one package directory: one entry, naming the tarball it wrote. */
-const PackOutput = Schema.fromJsonString(Schema.Tuple([
-  Schema.Struct({ filename: Schema.NonEmptyString, integrity: Schema.NonEmptyString }),
-]));
+const PackOutput = Schema.fromJsonString(Schema.Tuple([Schema.Struct({ filename: Schema.NonEmptyString, integrity: Schema.NonEmptyString })]));
 
 /** npm asks its configured registry unless told the one a package publishes to. */
 const registryArgs = (maybeRegistry: Option.Option<string>): ReadonlyArray<string> =>
   Option.match(maybeRegistry, { onNone: () => [], onSome: (url) => ["--registry", url] });
 
-export class NpmImpl extends implementing(libraryModules.Npm)
-  .uses(libraryModules.OSPlatform, FileSystem.FileSystem, HttpClient.HttpClient)
-  implements INpm {
+export class NpmImpl extends implementing(libraryModules.Npm).uses(libraryModules.OSPlatform, FileSystem.FileSystem, HttpClient.HttpClient) implements INpm {
   *ensureAvailable(): EffectGen<string, string> {
     const result = yield* this.dependencies.OSPlatform.spawnProcess({
       ...SPAWN_PROCESS_DEFAULTS,
@@ -42,29 +38,32 @@ export class NpmImpl extends implementing(libraryModules.Npm)
     // uploaded as the deploy artifact, and out of the user's own ~/.npm.
     const fs = this.getDependency(FileSystem.FileSystem);
     return yield* Effect.acquireUseRelease(
-      pipe(fs.makeTempDirectory({ prefix: "jive-npm-cache-" }), Effect.mapError((e) => `Cannot create a temporary npm cache: ${e.message}`)),
-      (cacheDir) => effunct(this.packWithCache.bind(this))({ packageDir, outDir, cacheDir }),
-      (cacheDir) => pipe(
-        fs.remove(cacheDir, { recursive: true, force: true }),
-        Effect.catch((e) => Effect.logWarning(`Could not delete npm's temporary cache ${cacheDir}: ${e.message}`)),
+      pipe(
+        fs.makeTempDirectory({ prefix: "jive-npm-cache-" }),
+        Effect.mapError((e) => `Cannot create a temporary npm cache: ${e.message}`),
       ),
+      (cacheDir) => effunct(this.packWithCache.bind(this))({ packageDir, outDir, cacheDir }),
+      (cacheDir) =>
+        pipe(
+          fs.remove(cacheDir, { recursive: true, force: true }),
+          Effect.catch((e) => Effect.logWarning(`Could not delete npm's temporary cache ${cacheDir}: ${e.message}`)),
+        ),
     );
   }
 
-  private *packWithCache({ packageDir, outDir, cacheDir }: {
-    readonly packageDir: string; readonly outDir: string; readonly cacheDir: string;
+  private *packWithCache({
+    packageDir,
+    outDir,
+    cacheDir,
+  }: {
+    readonly packageDir: string;
+    readonly outDir: string;
+    readonly cacheDir: string;
   }): EffectGen<PackedTarball, string> {
     const result = yield* this.dependencies.OSPlatform.spawnProcess({
       ...SPAWN_PROCESS_DEFAULTS,
       command: "bunx",
-      args: [
-        NPM_PACKAGE_SPEC, "pack", packageDir,
-        "--pack-destination", outDir,
-        "--ignore-scripts",
-        "--cache", cacheDir,
-        "--loglevel", "error",
-        "--json",
-      ],
+      args: [NPM_PACKAGE_SPEC, "pack", packageDir, "--pack-destination", outDir, "--ignore-scripts", "--cache", cacheDir, "--loglevel", "error", "--json"],
     });
     if (result.exitCode !== 0) {
       return yield* Effect.fail(`npm pack failed for ${packageDir}:\n${result.stderr.trim()}`);
@@ -92,15 +91,17 @@ export class NpmImpl extends implementing(libraryModules.Npm)
     const publishWith = (configArgs: ReadonlyArray<string>) => effunct(this.publishTarball.bind(this))({ tarballPath, tag, configArgs });
     yield* Option.match(maybeToken, {
       onNone: () => publishWith([]),
-      onSome: (token) => Effect.acquireUseRelease(
-        Effect.sync(() => resolve(tmpdir(), `jive-npmrc-${process.pid}-${Date.now()}`)),
-        // Written here rather than acquired, so a file whose writing failed halfway is deleted too.
-        (configPath) => Effect.andThen(effunct(this.writeNpmrc.bind(this))({ configPath, token }), publishWith(["--userconfig", configPath])),
-        (configPath) => pipe(
-          this.getDependency(FileSystem.FileSystem).remove(configPath, { force: true }),
-          Effect.catch((e) => Effect.logError(`Could not delete ${configPath}, which holds NPM_TOKEN. Delete it: ${e.message}`)),
+      onSome: (token) =>
+        Effect.acquireUseRelease(
+          Effect.sync(() => resolve(tmpdir(), `jive-npmrc-${process.pid}-${Date.now()}`)),
+          // Written here rather than acquired, so a file whose writing failed halfway is deleted too.
+          (configPath) => Effect.andThen(effunct(this.writeNpmrc.bind(this))({ configPath, token }), publishWith(["--userconfig", configPath])),
+          (configPath) =>
+            pipe(
+              this.getDependency(FileSystem.FileSystem).remove(configPath, { force: true }),
+              Effect.catch((e) => Effect.logError(`Could not delete ${configPath}, which holds NPM_TOKEN. Delete it: ${e.message}`)),
+            ),
         ),
-      ),
     });
   }
 
@@ -111,7 +112,14 @@ export class NpmImpl extends implementing(libraryModules.Npm)
       args: [
         // Scoped packages default to private, which needs a paid plan: without this every publish
         // under a scope fails with 402 Payment Required.
-        NPM_PACKAGE_SPEC, "publish", tarballPath, "--tag", tag, "--access", "public", ...configArgs,
+        NPM_PACKAGE_SPEC,
+        "publish",
+        tarballPath,
+        "--tag",
+        tag,
+        "--access",
+        "public",
+        ...configArgs,
       ],
       stdout: "inherit",
       stderr: "inherit",
@@ -124,11 +132,13 @@ export class NpmImpl extends implementing(libraryModules.Npm)
   *availability(input: { readonly spec: string; readonly registry: Option.Option<string> }): EffectGen<Availability> {
     const { spec, registry } = input;
     const osPlatform = this.dependencies.OSPlatform;
-    const view = yield* Effect.result(effunct(osPlatform.spawnProcess.bind(osPlatform))({
-      ...SPAWN_PROCESS_DEFAULTS,
-      command: "bunx",
-      args: [NPM_PACKAGE_SPEC, "view", spec, "dist.tarball", "--json", ...registryArgs(registry)],
-    }));
+    const view = yield* Effect.result(
+      effunct(osPlatform.spawnProcess.bind(osPlatform))({
+        ...SPAWN_PROCESS_DEFAULTS,
+        command: "bunx",
+        args: [NPM_PACKAGE_SPEC, "view", spec, "dist.tarball", "--json", ...registryArgs(registry)],
+      }),
+    );
     if (Result.isFailure(view)) return Availability.NotYet({ reason: view.failure });
     const output = [view.success.stdout, view.success.stderr].join(" ").trim().replace(/\s+/g, " ");
     if (view.success.exitCode !== 0) {
@@ -139,10 +149,7 @@ export class NpmImpl extends implementing(libraryModules.Npm)
     const maybeTarballUrl = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.NonEmptyString))(view.success.stdout.trim());
     if (Option.isNone(maybeTarballUrl)) return Availability.NotYet({ reason: `npm view printed no tarball URL: ${output}` });
 
-    const response = yield* Effect.result(pipe(
-      this.getDependency(HttpClient.HttpClient).head(maybeTarballUrl.value),
-      Effect.timeout(TARBALL_REQUEST_TIMEOUT),
-    ));
+    const response = yield* Effect.result(pipe(this.getDependency(HttpClient.HttpClient).head(maybeTarballUrl.value), Effect.timeout(TARBALL_REQUEST_TIMEOUT)));
     if (Result.isFailure(response)) return Availability.NotYet({ reason: `requesting ${maybeTarballUrl.value} failed: ${String(response.failure)}` });
     if (response.success.status < 200 || response.success.status >= 300) {
       return Availability.NotYet({ reason: `the registry lists it, but ${maybeTarballUrl.value} answers ${response.success.status}` });
@@ -159,7 +166,11 @@ export class NpmImpl extends implementing(libraryModules.Npm)
   }
 
   /** One string field of `spec`'s registry entry; none when the registry does not list `spec`. */
-  private *viewField(input: { readonly spec: string; readonly field: string; readonly registry: Option.Option<string> }): EffectGen<Option.Option<string>, string> {
+  private *viewField(input: {
+    readonly spec: string;
+    readonly field: string;
+    readonly registry: Option.Option<string>;
+  }): EffectGen<Option.Option<string>, string> {
     const { spec, field, registry } = input;
     const result = yield* this.dependencies.OSPlatform.spawnProcess({
       ...SPAWN_PROCESS_DEFAULTS,

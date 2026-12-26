@@ -15,11 +15,11 @@ import { OSPlatformImpl } from "../modules/os-platform/impl";
  * reached from here is the graph bundled into them. The full layer pulls in the builder, which a signing agent
  * has no use for.
  */
-const layer = pipe(
-  DaemonImpl.Layer,
-  Layer.provideMerge(OSPlatformImpl.Layer),
-  Layer.provideMerge(BunFileSystem.layer),
-) satisfies Layer.Layer<never, unknown, never>;
+const layer = pipe(DaemonImpl.Layer, Layer.provideMerge(OSPlatformImpl.Layer), Layer.provideMerge(BunFileSystem.layer)) satisfies Layer.Layer<
+  never,
+  unknown,
+  never
+>;
 
 /**
  * The one thing every registered daemon has to do, offered as a single call so no daemon has to remember it.
@@ -38,13 +38,15 @@ const layer = pipe(
 const CHECK_INTERVAL = "60 seconds";
 
 export function exitWhenUninstalled(): void {
-  Effect.runFork(pipe(
-    effunct(supervise)(),
-    Effect.provide(layer),
-    Effect.provide(Logger.layer([stderrLogger])),
-    // A daemon must not die because its own housekeeping failed; its job is whatever else it was started for.
-    Effect.catchCause((cause) => Effect.log(`Stopped supervising this daemon's registration: ${String(cause)}`)),
-  ));
+  Effect.runFork(
+    pipe(
+      effunct(supervise)(),
+      Effect.provide(layer),
+      Effect.provide(Logger.layer([stderrLogger])),
+      // A daemon must not die because its own housekeeping failed; its job is whatever else it was started for.
+      Effect.catchCause((cause) => Effect.log(`Stopped supervising this daemon's registration: ${String(cause)}`)),
+    ),
+  );
 }
 
 function* supervise(): EffectGen<void, string, LibraryModules.Daemon | FileSystem.FileSystem> {
@@ -52,18 +54,20 @@ function* supervise(): EffectGen<void, string, LibraryModules.Daemon | FileSyste
   const fs = yield* FileSystem.FileSystem;
   if (Option.isNone(yield* daemon.currentRegistration())) return;
 
-  yield* Effect.forever(Effect.gen(function* () {
-    yield* Effect.sleep(CHECK_INTERVAL);
-    const maybeRegistration = yield* daemon.currentRegistration();
-    if (Option.isNone(maybeRegistration)) return;
+  yield* Effect.forever(
+    Effect.gen(function* () {
+      yield* Effect.sleep(CHECK_INTERVAL);
+      const maybeRegistration = yield* daemon.currentRegistration();
+      if (Option.isNone(maybeRegistration)) return;
 
-    const executable = maybeRegistration.value.executable;
-    if (yield* Effect.orDie(fs.exists(executable))) return;
+      const executable = maybeRegistration.value.executable;
+      if (yield* Effect.orDie(fs.exists(executable))) return;
 
-    yield* Effect.log(`${executable} no longer exists — removing this daemon's registration`);
-    yield* daemon.deregister(maybeRegistration.value);
-    yield* Effect.sync(() => process.exit(0));
-  }));
+      yield* Effect.log(`${executable} no longer exists — removing this daemon's registration`);
+      yield* daemon.deregister(maybeRegistration.value);
+      yield* Effect.sync(() => process.exit(0));
+    }),
+  );
 }
 
 /**
@@ -74,10 +78,7 @@ function* supervise(): EffectGen<void, string, LibraryModules.Daemon | FileSyste
  * implementation of "where the records live and what they mean" would be a second thing to keep in step
  * with the installer. Requirements are already provided, so a consumer can yield it directly.
  */
-export const daemonStatuses: Effect.Effect<ReadonlyArray<DaemonStatus>, string> = pipe(
-  effunct(collectStatuses)(),
-  Effect.provide(layer),
-);
+export const daemonStatuses: Effect.Effect<ReadonlyArray<DaemonStatus>, string> = pipe(effunct(collectStatuses)(), Effect.provide(layer));
 
 /**
  * Deletes the broken records `daemonStatuses` would skip (`IDaemon.repairBrokenRecords`), warning through the caller's
@@ -86,10 +87,7 @@ export const daemonStatuses: Effect.Effect<ReadonlyArray<DaemonStatus>, string> 
  * For a person's listing command to run before `daemonStatuses`, so they see the warning, never for a daemon: a daemon
  * calling it would delete records other packages' installs may be writing.
  */
-export const repairDaemonRecords: Effect.Effect<void, string> = pipe(
-  effunct(repairRecords)(),
-  Effect.provide(layer),
-);
+export const repairDaemonRecords: Effect.Effect<void, string> = pipe(effunct(repairRecords)(), Effect.provide(layer));
 
 function* repairRecords(): EffectGen<void, string, LibraryModules.Daemon> {
   yield* (yield* libraryModules.Daemon).repairBrokenRecords();

@@ -23,12 +23,17 @@ describe("reading download times back from a deploy job's log", () => {
       "  - linux-x64 downloads after 427s: https://registry.npmjs.org/@jive-sh/skill-sync/-/skill-sync-0.4.8-latest-linux-x64.tgz",
       "Publishing base package",
     ];
-    expect(parseReleaseDownloadTimes(messages)).toEqual([{
-      packageName: "@jive-sh/skill-sync",
-      version: "0.4.8",
-      distTag: "latest",
-      downloads: [{ platform: "darwin-arm64", seconds: 116 }, { platform: "linux-x64", seconds: 427 }],
-    }]);
+    expect(parseReleaseDownloadTimes(messages)).toEqual([
+      {
+        packageName: "@jive-sh/skill-sync",
+        version: "0.4.8",
+        distTag: "latest",
+        downloads: [
+          { platform: "darwin-arm64", seconds: 116 },
+          { platform: "linux-x64", seconds: 427 },
+        ],
+      },
+    ]);
   });
 
   test("leaves out a release that logged no download time", () => {
@@ -38,20 +43,29 @@ describe("reading download times back from a deploy job's log", () => {
 
 describe.skipIf(process.platform === "win32")("scripts/platform-download-times.ts", () => {
   const SCRIPT = join(import.meta.dir, "../../../../scripts/platform-download-times.ts");
-  const run = (id: number) => ({ databaseId: id, createdAt: `2026-12-0${id}T10:00:00Z`, status: "completed", url: `https://github.com/me/uses/actions/runs/${id}` });
-  const log = (version: string, linuxSeconds: number) => [
-    "Publishing uses",
-    `  - base: ${version} (tag latest)`,
-    "  - darwin-arm64 downloads after 10s: https://r.example/a.tgz",
-    `  - linux-x64 downloads after ${linuxSeconds}s: https://r.example/b.tgz`,
-  ].map((message) => `Deploy\tDeploy\t2026-12-01T10:00:00Z ${message}\r\n`).join("") + "a line gh adds\n";
+  const run = (id: number) => ({
+    databaseId: id,
+    createdAt: `2026-12-0${id}T10:00:00Z`,
+    status: "completed",
+    url: `https://github.com/me/uses/actions/runs/${id}`,
+  });
+  const log = (version: string, linuxSeconds: number) =>
+    [
+      "Publishing uses",
+      `  - base: ${version} (tag latest)`,
+      "  - darwin-arm64 downloads after 10s: https://r.example/a.tgz",
+      `  - linux-x64 downloads after ${linuxSeconds}s: https://r.example/b.tgz`,
+    ]
+      .map((message) => `Deploy\tDeploy\t2026-12-01T10:00:00Z ${message}\r\n`)
+      .join("") + "a line gh adds\n";
   const DEPLOYED = JSON.stringify({ jobs: [{ databaseId: 7, name: "Deploy", steps: [{ name: "Deploy", conclusion: "success" }] }] });
 
   /** What a signed-in `gh` prints for each call, by its arguments; a call it has no answer for exits 1 with `refusal`. */
   const ANSWERS = {
     "api user": '{"login":"me"}',
     "api user/orgs": "[]",
-    "repo list me --no-archived --limit 1000 --json nameWithOwner": '[{"nameWithOwner":"me/uses"},{"nameWithOwner":"me/other"},{"nameWithOwner":"me/odd"},{"nameWithOwner":"me/none"}]',
+    "repo list me --no-archived --limit 1000 --json nameWithOwner":
+      '[{"nameWithOwner":"me/uses"},{"nameWithOwner":"me/other"},{"nameWithOwner":"me/odd"},{"nameWithOwner":"me/none"}]',
     "api repos/me/uses/contents/package.json -H Accept: application/vnd.github.raw+json": '{"devDependencies":{"jive-abstract-library":"1"}}',
     "api repos/me/other/contents/package.json -H Accept: application/vnd.github.raw+json": '{"name":"other"}',
     "api repos/me/odd/contents/package.json -H Accept: application/vnd.github.raw+json": "{ not json",
@@ -72,7 +86,8 @@ describe.skipIf(process.platform === "win32")("scripts/platform-download-times.t
     writeFileSync(join(folder, "gh"), `#!/bin/sh\ncat "${folder}/answers/$(echo "$*" | tr / _)" 2>/dev/null || { echo "${refusal}" >&2; exit 1; }\n`);
     chmodSync(join(folder, "gh"), 0o755);
     const { exitCode, stdout, stderr } = Bun.spawnSync({
-      cmd: [process.execPath, SCRIPT], env: { ...currentEnvironment(), PATH: `${folder}:/usr/bin:/bin` },
+      cmd: [process.execPath, SCRIPT],
+      env: { ...currentEnvironment(), PATH: `${folder}:/usr/bin:/bin` },
     });
     return { exitCode, stdout: stdout.toString(), stderr: stderr.toString() };
   }
@@ -80,12 +95,14 @@ describe.skipIf(process.platform === "win32")("scripts/platform-download-times.t
   test("prints every release's times, oldest first, and each platform's spread, for the repositories that use the library", () => {
     const { exitCode, stdout, stderr } = report("gh: Not Found (HTTP 404)");
     expect({ exitCode, stderr }).toMatchObject({ exitCode: 0 });
-    expect(stdout).toContain([
-      "| Run started (UTC) | Repository | Release | darwin-arm64 | linux-x64 |",
-      "| --- | --- | --- | --- | --- |",
-      "| 2026-12-01 10:00 | me/uses | [uses@1.0.0](https://github.com/me/uses/actions/runs/1) | 10s | 20s |",
-      "| 2026-12-02 10:00 | me/uses | [uses@1.0.1](https://github.com/me/uses/actions/runs/2) | 10s | 40s |",
-    ].join("\n"));
+    expect(stdout).toContain(
+      [
+        "| Run started (UTC) | Repository | Release | darwin-arm64 | linux-x64 |",
+        "| --- | --- | --- | --- | --- |",
+        "| 2026-12-01 10:00 | me/uses | [uses@1.0.0](https://github.com/me/uses/actions/runs/1) | 10s | 20s |",
+        "| 2026-12-02 10:00 | me/uses | [uses@1.0.1](https://github.com/me/uses/actions/runs/2) | 10s | 40s |",
+      ].join("\n"),
+    );
     expect(stdout).toContain("| darwin-arm64 | 2 | 10s | 10s | 10s | 10, 10 |\n| linux-x64 | 2 | 20s | 30s | 40s | 20, 40 |");
     expect(stderr).toContain("Repositories that build with jive-abstract-library: me/uses\n");
     expect(stderr).toContain("Leaving out me/odd, whose package.json can't be read: ");

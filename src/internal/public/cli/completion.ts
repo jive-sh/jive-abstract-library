@@ -50,8 +50,10 @@ export function complete<E, R>(cli: Cli<E, R>, words: ReadonlyArray<string>): Ef
 
   const subcommands = subcommandsOf(node).map((child) => ({ value: child.name, description: nodeDescription(child.node) }));
   const flags = current.startsWith("-")
-    ? [...HELP_FLAGS, ...(node === cli.commands ? [VERSION_FLAG, SET_UP_COMPLETION_FLAG, REMOVE_COMPLETION_FLAG] : [])]
-      .map((value) => ({ value, description: Option.none<string>() }))
+    ? [...HELP_FLAGS, ...(node === cli.commands ? [VERSION_FLAG, SET_UP_COMPLETION_FLAG, REMOVE_COMPLETION_FLAG] : [])].map((value) => ({
+        value,
+        description: Option.none<string>(),
+      }))
     : [];
   return Effect.succeed(filtered({ candidates: [...subcommands, ...flags], failure: Option.none() }));
 }
@@ -95,9 +97,11 @@ const offers = <R>(maybeChoices: Option.Option<ListChoices<R>>): Effect.Effect<C
   Option.match(maybeChoices, { onNone: () => Effect.succeed(NOTHING), onSome: fromChoices });
 
 function fromChoices<R>(choices: ListChoices<R>): Effect.Effect<Completion, never, R> {
-  return Effect.map(listChoices(choices), (listed) => Result.isSuccess(listed)
-    ? { candidates: listed.success.map((value) => ({ value, description: Option.none<string>() })), failure: Option.none() }
-    : { candidates: [], failure: Option.some(listed.failure) });
+  return Effect.map(listChoices(choices), (listed) =>
+    Result.isSuccess(listed)
+      ? { candidates: listed.success.map((value) => ({ value, description: Option.none<string>() })), failure: Option.none() }
+      : { candidates: [], failure: Option.some(listed.failure) },
+  );
 }
 
 /**
@@ -107,10 +111,12 @@ function fromChoices<R>(choices: ListChoices<R>): Effect.Effect<Completion, neve
  */
 export function formatCompletion(candidates: ReadonlyArray<Candidate>): string {
   return candidates
-    .map(({ value, description }) => Option.match(description, {
-      onNone: () => value,
-      onSome: (text) => `${value}\t${text.replace(/\s+/g, " ")}`,
-    }))
+    .map(({ value, description }) =>
+      Option.match(description, {
+        onNone: () => value,
+        onSome: (text) => `${value}\t${text.replace(/\s+/g, " ")}`,
+      }),
+    )
     .map((line) => `${line}\n`)
     .join("");
 }

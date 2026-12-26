@@ -35,9 +35,11 @@ export function* typeCheckAndTestChanges(): EffectGen<void, string, AuditModules
     yield* Effect.log(`None of the ${selection.total} test files depends on a changed file, so no test runs`);
     return;
   }
-  yield* Effect.log(selection._tag === "Everything"
-    ? `Running every test file: ${selection.reason}`
-    : `Running the ${selection.testFiles.length} of ${selection.total} test files that depend on a changed file:\n  ${selection.testFiles.join("\n  ")}`);
+  yield* Effect.log(
+    selection._tag === "Everything"
+      ? `Running every test file: ${selection.reason}`
+      : `Running the ${selection.testFiles.length} of ${selection.total} test files that depend on a changed file:\n  ${selection.testFiles.join("\n  ")}`,
+  );
   const tests = yield* osPlatform.spawnProcess({
     ...checkSettings,
     command: "bun",
@@ -63,8 +65,8 @@ function* selectTests(): EffectGen<TestSelection, string, AuditModules> {
   }
   const changedFiles = changes.files;
   yield* Effect.log(
-    `${changedFiles.length} file(s) changed since ${commitSha}, which the last passed run ${url} tested`
-    + (changedFiles.length > 0 ? `:\n  ${changedFiles.join("\n  ")}` : ""),
+    `${changedFiles.length} file(s) changed since ${commitSha}, which the last passed run ${url} tested` +
+      (changedFiles.length > 0 ? `:\n  ${changedFiles.join("\n  ")}` : ""),
   );
   return yield* (yield* libraryModules.TestSelection).selectTestsAffectedBy(changedFiles);
 }

@@ -56,13 +56,15 @@ function gitResult<A>(input: { readonly cwd: string; readonly use: (git: IGit) =
       return yield* real.spawnProcess({ ...spawn, maybeCwd: Option.some(input.cwd) });
     },
   });
-  return Effect.runPromise(pipe(
-    effunct(function* () {
-      return yield* input.use(yield* libraryModules.Git);
-    })(),
-    Effect.result,
-    Effect.provide(pipe(GitImpl.Layer, Layer.provideMerge(osPlatform))),
-  ));
+  return Effect.runPromise(
+    pipe(
+      effunct(function* () {
+        return yield* input.use(yield* libraryModules.Git);
+      })(),
+      Effect.result,
+      Effect.provide(pipe(GitImpl.Layer, Layer.provideMerge(osPlatform))),
+    ),
+  );
 }
 
 /** An empty repository whose origin is `url`. */
@@ -91,22 +93,25 @@ test("has no origin outside a repository, or in one that sets none", async () =>
 });
 
 test("fails on an origin that names no owner and repo", async () => {
-  expect(await gitResult({ cwd: repositoryWithOrigin("/srv/git/widget"), use: (git) => git.getRemoteOrigin() }))
-    .toEqual(Result.fail('Cannot parse remote.origin.url "/srv/git/widget" as an owner/repo pair'));
+  expect(await gitResult({ cwd: repositoryWithOrigin("/srv/git/widget"), use: (git) => git.getRemoteOrigin() })).toEqual(
+    Result.fail('Cannot parse remote.origin.url "/srv/git/widget" as an owner/repo pair'),
+  );
 });
 
 test("fails, with git's reason, on a configuration git can't read, which is not the same as no origin", async () => {
   const cwd = repositoryWithOrigin("git@github.com:acme/widget.git");
-  writeFileSync(join(cwd, ".git", "config"), "[remote \"origin\n");
-  expect(await gitResult({ cwd, use: (git) => git.getRemoteOrigin() })).toEqual(expect.objectContaining({
-    _tag: "Failure", failure: expect.stringMatching(/^git config --get remote\.origin\.url exited \d+:\n.*bad config line/),
-  }));
+  writeFileSync(join(cwd, ".git", "config"), '[remote "origin\n');
+  expect(await gitResult({ cwd, use: (git) => git.getRemoteOrigin() })).toEqual(
+    expect.objectContaining({
+      _tag: "Failure",
+      failure: expect.stringMatching(/^git config --get remote\.origin\.url exited \d+:\n.*bad config line/),
+    }),
+  );
 });
 
 test("lists the files git tracks under the current directory, from it", async () => {
   const { packageDir } = makeRepository();
-  expect(await withGit({ cwd: packageDir, use: (git) => git.listTrackedFiles() }))
-    .toEqual(["src/a.ts", "src/c.ts", "src/renamed b.ts"]);
+  expect(await withGit({ cwd: packageDir, use: (git) => git.listTrackedFiles() })).toEqual(["src/a.ts", "src/c.ts", "src/renamed b.ts"]);
 });
 
 const CHANGED = ChangesSince.Listed({ files: ["src/a.ts", "src/b.ts", "src/renamed b.ts"] });
@@ -130,6 +135,7 @@ test("fetches the commit from origin when a shallow clone lacks it", async () =>
 test("says a commit origin can't supply is unavailable, with git's reason", async () => {
   const { packageDir } = makeRepository();
   const gone = "0123456789abcdef0123456789abcdef01234567";
-  expect(await withGit({ cwd: packageDir, use: (git) => git.listFilesChangedSince(gone) }))
-    .toEqual(ChangesSince.CommitUnavailable({ reason: expect.stringMatching(new RegExp(`^git fetch origin ${gone} exited 128:\\n.*'origin'`)) }));
+  expect(await withGit({ cwd: packageDir, use: (git) => git.listFilesChangedSince(gone) })).toEqual(
+    ChangesSince.CommitUnavailable({ reason: expect.stringMatching(new RegExp(`^git fetch origin ${gone} exited 128:\\n.*'origin'`)) }),
+  );
 });

@@ -43,8 +43,9 @@ function loadFrom(contents: string) {
   writeFileSync(join(rootDir, "package.json"), contents);
   const previous = process.cwd();
   process.chdir(rootDir);
-  return Effect.runPromise(Effect.result(loadPackageJson(OtherAbstractSchema).pipe(Effect.provide(BunFileSystem.layer))))
-    .finally(() => process.chdir(previous));
+  return Effect.runPromise(Effect.result(loadPackageJson(OtherAbstractSchema).pipe(Effect.provide(BunFileSystem.layer)))).finally(() =>
+    process.chdir(previous),
+  );
 }
 
 test("another abstract's block decodes beside cicd", async () => {
@@ -64,6 +65,9 @@ test("malformed JSON names the file rather than throwing", async () => {
 });
 
 test("a reserved environment name is rejected for every abstract, not only the library", () => {
-  const withLocal = { ...manifest, jive: { ...manifest.jive, cicd: { ...manifest.jive.cicd, deploy: { ...manifest.jive.cicd.deploy, branches: { main: ["local"] } } } } };
+  const withLocal = {
+    ...manifest,
+    jive: { ...manifest.jive, cicd: { ...manifest.jive.cicd, deploy: { ...manifest.jive.cicd.deploy, branches: { main: ["local"] } } } },
+  };
   expect(() => Schema.decodeUnknownSync(OtherAbstractSchema)(withLocal)).toThrow(/reserved/);
 });

@@ -9,17 +9,20 @@ import { GENERATED_PACKAGE_JSON_FIELDS } from "../../public/manifest";
 import { libraryModules } from "../index";
 import type { IJsonSchema } from "./interface";
 
-export class JsonSchemaImpl extends implementing(libraryModules.JsonSchema)
-  .uses(FileSystem.FileSystem)
-  implements IJsonSchema {
-
+export class JsonSchemaImpl extends implementing(libraryModules.JsonSchema).uses(FileSystem.FileSystem) implements IJsonSchema {
   *render(schema: Schema.Top): EffectGen<string> {
     return yield* Effect.sync(() => {
       const document = JsonSchema.toDocumentDraft07(Schema.toJsonSchemaDocument(schema));
-      const rendered = banGeneratedFields(allowAdditionalProperties(withMetaSchema(normalizeArrays({
-        ...document.schema,
-        ...(Object.keys(document.definitions).length === 0 ? {} : { definitions: document.definitions }),
-      }))));
+      const rendered = banGeneratedFields(
+        allowAdditionalProperties(
+          withMetaSchema(
+            normalizeArrays({
+              ...document.schema,
+              ...(Object.keys(document.definitions).length === 0 ? {} : { definitions: document.definitions }),
+            }),
+          ),
+        ),
+      );
       return jsonFileText(rendered);
     });
   }
@@ -37,9 +40,7 @@ export class JsonSchemaImpl extends implementing(libraryModules.JsonSchema)
 
     const packageJsonPath = resolve(rootDir, "package.json");
     const originalText = yield* this.fsOp(fs.readFileString(packageJsonPath));
-    const updatedText = yield* editJsonc(packageJsonPath, originalText, [
-      { path: ["$schema"], value: `./${PACKAGE_SCHEMA_FILE}`, insertAt: () => 0 },
-    ]);
+    const updatedText = yield* editJsonc(packageJsonPath, originalText, [{ path: ["$schema"], value: `./${PACKAGE_SCHEMA_FILE}`, insertAt: () => 0 }]);
     if (updatedText !== originalText) {
       yield* this.fsOp(fs.writeFileString(packageJsonPath, updatedText));
     }
@@ -48,7 +49,10 @@ export class JsonSchemaImpl extends implementing(libraryModules.JsonSchema)
   }
 
   private fsOp<A>(effect: Effect.Effect<A, { readonly message: string }>): Effect.Effect<A, string> {
-    return pipe(effect, Effect.mapError((e) => e.message));
+    return pipe(
+      effect,
+      Effect.mapError((e) => e.message),
+    );
   }
 }
 
@@ -83,11 +87,11 @@ function normalizeArrays(schema: JsonSchema.JsonSchema): JsonSchema.JsonSchema {
   const items = normalized["items"];
   const additionalItems = normalized["additionalItems"];
   if (
-    normalized["type"] === "array"
-    && Array.isArray(items)
-    && items.length === 1
-    && "additionalItems" in normalized
-    && JSON.stringify(items[0]) === JSON.stringify(additionalItems)
+    normalized["type"] === "array" &&
+    Array.isArray(items) &&
+    items.length === 1 &&
+    "additionalItems" in normalized &&
+    JSON.stringify(items[0]) === JSON.stringify(additionalItems)
   ) {
     normalized["items"] = items[0];
     delete normalized["additionalItems"];

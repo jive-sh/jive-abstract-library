@@ -86,11 +86,7 @@ export const genPackageJsonSchema: PackageJsonSchemaGenerator = Effect.gen(funct
 
 /** Runs a template's dev server until it is interrupted. Never returns normally. */
 export async function runDevServer(config: DevServerConfig): Promise<never> {
-  const exit = await Effect.runPromiseExit(pipe(
-    effunct(devServer)(config),
-    Effect.provide(layerLive),
-    Effect.provide(Logger.layer([stderrLogger])),
-  ));
+  const exit = await Effect.runPromiseExit(pipe(effunct(devServer)(config), Effect.provide(layerLive), Effect.provide(Logger.layer([stderrLogger]))));
 
   if (exit._tag === "Failure") {
     process.stderr.write(`✗ ${String(exit.cause)}\n`);
@@ -120,7 +116,8 @@ function* devServer(config: DevServerConfig): EffectGen<void, string, LibraryMod
       pipe(
         effunct(regenerate)(rootDir, config),
         Effect.catchCause((cause) => Effect.log(`Could not regenerate ${PACKAGE_SCHEMA_FILE}: ${String(cause)}`)),
-      )),
+      ),
+    ),
     Effect.mapError((e) => `Stopped watching ${rootDir}: ${e.message}`),
   );
 }

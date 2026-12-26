@@ -11,14 +11,7 @@
  * processes through `OSPlatform`, and a CLI built with `Cli` logs through `Cli.terminalLogger`.
  */
 
-export {
-  ensureNpm,
-  planNpmRelease,
-  publishPackage,
-  releaseDistTag,
-  releaseVersion,
-  type ReleaseTarget,
-} from "./internal/public/release";
+export { ensureNpm, planNpmRelease, publishPackage, releaseDistTag, releaseVersion, type ReleaseTarget } from "./internal/public/release";
 
 export {
   CicdSchema,

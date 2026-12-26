@@ -13,14 +13,15 @@ const NAME = "jive-deploy-plan-test";
 const registry = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
-  fetch: (request) => new URL(request.url).pathname === `/${NAME}`
-    ? Response.json({
-      name: NAME,
-      "dist-tags": { latest: "1.0.0" },
-      versions: { "1.0.0": { name: NAME, version: "1.0.0", dist: { tarball: `http://127.0.0.1/${NAME}-1.0.0.tgz` } } },
-      time: { "1.0.0": "2026-10-26T00:00:00.000Z" },
-    })
-    : new Response("{}", { status: 404 }),
+  fetch: (request) =>
+    new URL(request.url).pathname === `/${NAME}`
+      ? Response.json({
+          name: NAME,
+          "dist-tags": { latest: "1.0.0" },
+          versions: { "1.0.0": { name: NAME, version: "1.0.0", dist: { tarball: `http://127.0.0.1/${NAME}-1.0.0.tgz` } } },
+          time: { "1.0.0": "2026-10-26T00:00:00.000Z" },
+        })
+      : new Response("{}", { status: 404 }),
 });
 const scratch = mkdtempSync(join(tmpdir(), "deploy-plan-test-"));
 afterAll(() => {
@@ -32,11 +33,14 @@ afterAll(() => {
 async function deployPlan(version: string) {
   const dir = mkdtempSync(join(scratch, "package-"));
   mkdirSync(join(dir, "dist", "base"), { recursive: true });
-  writeFileSync(join(dir, "dist", "base", "package.json"), JSON.stringify({
-    name: NAME,
-    version: `${version}-local`,
-    publishConfig: { registry: registry.url.href },
-  }));
+  writeFileSync(
+    join(dir, "dist", "base", "package.json"),
+    JSON.stringify({
+      name: NAME,
+      version: `${version}-local`,
+      publishConfig: { registry: registry.url.href },
+    }),
+  );
   // Async spawn: the fake registry is served from this process, so a synchronous spawn would block it.
   const child = Bun.spawn(["bun", ENTRYPOINT, "cicd", "deploy-plan"], {
     cwd: dir,
@@ -49,7 +53,7 @@ async function deployPlan(version: string) {
   return { stdout, stderr, exitCode };
 }
 
-test("prints only {\"deploy\":false} when the registry already lists this version", async () => {
+test('prints only {"deploy":false} when the registry already lists this version', async () => {
   const { stdout, stderr, exitCode } = await deployPlan("1.0.0");
   expect({ exitCode, stdout }).toEqual({ exitCode: 0, stdout: '{"deploy":false}\n' });
   expect(stderr).toContain(`${NAME}@1.0.0 is already on ${registry.url.href}`);

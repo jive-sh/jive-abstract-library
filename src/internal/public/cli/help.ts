@@ -11,13 +11,17 @@ export function renderHelp<E, R>(cli: Cli<E, R>, node: Node<E, R>, path: Readonl
   const isRoot = node === cli.commands;
   if (isCommand(node)) return Effect.succeed(commandHelp(node, path));
   if (isChoice(node)) {
-    return Effect.map(listChoices(node.choices), (listed) => sections([
-      `Usage: ${[...path, "<choice>"].join(" ")}`,
-      node.description,
-      Result.isSuccess(listed)
-        ? listed.success.length === 0 ? "Choices: none right now." : `Choices:\n${table([...listed.success].sort().map((name) => ({ name, maybeDescription: Option.none() })))}`
-        : `Choices: could not be listed: ${listed.failure}`,
-    ]));
+    return Effect.map(listChoices(node.choices), (listed) =>
+      sections([
+        `Usage: ${[...path, "<choice>"].join(" ")}`,
+        node.description,
+        Result.isSuccess(listed)
+          ? listed.success.length === 0
+            ? "Choices: none right now."
+            : `Choices:\n${table([...listed.success].sort().map((name) => ({ name, maybeDescription: Option.none() })))}`
+          : `Choices: could not be listed: ${listed.failure}`,
+      ]),
+    );
   }
   return Effect.succeed(groupHelp(node, path, isRoot ? rootFlags(cli.name) : []));
 }
@@ -57,12 +61,9 @@ function commandHelp(command: Command<FlagSet, unknown, unknown>, path: Readonly
     ]);
   }
   const declared = Object.entries(command.flags).map(([name, flag]) =>
-    describedRow(flag._tag === "BooleanFlag" ? `--${name}` : `--${name} <value>`, flag.description));
-  return sections([
-    `Usage: ${[...path, "[flags]"].join(" ")}`,
-    command.description,
-    `Flags:\n${table([...declared, HELP_ROW])}`,
-  ]);
+    describedRow(flag._tag === "BooleanFlag" ? `--${name}` : `--${name} <value>`, flag.description),
+  );
+  return sections([`Usage: ${[...path, "[flags]"].join(" ")}`, command.description, `Flags:\n${table([...declared, HELP_ROW])}`]);
 }
 
 /** What a command or a choice says it is; a group says nothing. */
@@ -77,8 +78,12 @@ function sections(parts: ReadonlyArray<string>): string {
 /** Names, then their descriptions lined up. */
 function table(rows: ReadonlyArray<HelpRow>): string {
   const width = Math.max(...rows.map(({ name }) => name.length));
-  return rows.map(({ name, maybeDescription }) => Option.match(maybeDescription, {
-    onNone: () => `  ${name}`,
-    onSome: (description) => `  ${name.padEnd(width)}   ${description}`,
-  })).join("\n");
+  return rows
+    .map(({ name, maybeDescription }) =>
+      Option.match(maybeDescription, {
+        onNone: () => `  ${name}`,
+        onSome: (description) => `  ${name.padEnd(width)}   ${description}`,
+      }),
+    )
+    .join("\n");
 }

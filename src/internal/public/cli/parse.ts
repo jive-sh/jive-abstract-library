@@ -41,7 +41,11 @@ const END_OF_FLAGS = "--";
 
 /** The root's own flags that take nothing after them. */
 const ROOT_ACTION_FLAGS: ReadonlyArray<string> = [
-  VERSION_FLAG, SET_UP_COMPLETION_FLAG, REMOVE_COMPLETION_FLAG, COMPLETION_PROTOCOL_FLAG, SET_UP_MISSING_COMPLETION_FLAG,
+  VERSION_FLAG,
+  SET_UP_COMPLETION_FLAG,
+  REMOVE_COMPLETION_FLAG,
+  COMPLETION_PROTOCOL_FLAG,
+  SET_UP_MISSING_COMPLETION_FLAG,
 ];
 
 export type FlagValue = boolean | Option.Option<string>;
@@ -81,7 +85,7 @@ export function parseInvocation<E, R>(cli: Cli<E, R>, words: ReadonlyArray<strin
   const [first, ...rest] = words;
   if (first === COMPGEN_FLAG) {
     const last = rest.length - 1;
-    return Invocation.Complete({ words: rest.map((word, i) => i === last && word === EMPTY_WORD_FROM_POWERSHELL ? "" : word) });
+    return Invocation.Complete({ words: rest.map((word, i) => (i === last && word === EMPTY_WORD_FROM_POWERSHELL ? "" : word)) });
   }
 
   if (first === COMPLETION_SCRIPT_FLAG) {
@@ -95,11 +99,15 @@ export function parseInvocation<E, R>(cli: Cli<E, R>, words: ReadonlyArray<strin
     if (rest.length > 0) {
       return Invocation.UsageError({ message: `${first} takes nothing after it.`, node: cli.commands, path: rootPath });
     }
-    return first === VERSION_FLAG ? Invocation.Version()
-      : first === SET_UP_COMPLETION_FLAG ? Invocation.SetUpCompletion()
-      : first === REMOVE_COMPLETION_FLAG ? Invocation.RemoveCompletion()
-      : first === COMPLETION_PROTOCOL_FLAG ? Invocation.CompletionProtocol()
-      : Invocation.SetUpMissingCompletion();
+    return first === VERSION_FLAG
+      ? Invocation.Version()
+      : first === SET_UP_COMPLETION_FLAG
+        ? Invocation.SetUpCompletion()
+        : first === REMOVE_COMPLETION_FLAG
+          ? Invocation.RemoveCompletion()
+          : first === COMPLETION_PROTOCOL_FLAG
+            ? Invocation.CompletionProtocol()
+            : Invocation.SetUpMissingCompletion();
   }
 
   let node: Node<E, R> = cli.commands;
@@ -172,7 +180,7 @@ export function parseInvocation<E, R>(cli: Cli<E, R>, words: ReadonlyArray<strin
     remaining = after.slice(1);
   }
 
-  const notGiven = Record.map(command.flags, (flag): FlagValue => flag._tag === "BooleanFlag" ? false : Option.none());
+  const notGiven = Record.map(command.flags, (flag): FlagValue => (flag._tag === "BooleanFlag" ? false : Option.none()));
   return Invocation.Execute({ command, path, flags: { ...notGiven, ...Object.fromEntries(given) }, args });
 }
 

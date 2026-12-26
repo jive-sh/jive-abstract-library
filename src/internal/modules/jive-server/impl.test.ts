@@ -11,20 +11,24 @@ function provision(exitCode: number) {
   const commands: Array<ReadonlyArray<string>> = [];
   const layer = pipe(
     JiveCliProvisioningImpl.Layer,
-    Layer.provideMerge(OSPlatformImpl.mockLayer({
-      *spawnProcess({ command, args }: SpawnProcessInput) {
-        commands.push([command, ...args]);
-        return { exitCode, stdout: "", stderr: "" };
-      },
-    })),
+    Layer.provideMerge(
+      OSPlatformImpl.mockLayer({
+        *spawnProcess({ command, args }: SpawnProcessInput) {
+          commands.push([command, ...args]);
+          return { exitCode, stdout: "", stderr: "" };
+        },
+      }),
+    ),
   );
-  const outcome = Effect.runPromise(pipe(
-    effunct(function* () {
-      yield* (yield* libraryModules.JiveServer).provisionPackage({ packageName: "@acme/widget" });
-    })(),
-    Effect.result,
-    Effect.provide(layer),
-  ));
+  const outcome = Effect.runPromise(
+    pipe(
+      effunct(function* () {
+        yield* (yield* libraryModules.JiveServer).provisionPackage({ packageName: "@acme/widget" });
+      })(),
+      Effect.result,
+      Effect.provide(layer),
+    ),
+  );
   return { outcome, commands };
 }
 

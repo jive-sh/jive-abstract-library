@@ -24,12 +24,23 @@ function tree(files: Record<string, string>): string {
 }
 
 /** Detects the install `commandPath` is in, and everything logged on the way. */
-function detectLogging(commandPath: string, environment: Record<string, string>): { readonly maybeInstall: Option.Option<Install>; readonly logs: ReadonlyArray<string> } {
+function detectLogging(
+  commandPath: string,
+  environment: Record<string, string>,
+): { readonly maybeInstall: Option.Option<Install>; readonly logs: ReadonlyArray<string> } {
   const logs: Array<string> = [];
-  const maybeInstall = Effect.runSync(pipe(
-    effunct(detectInstall)({ packageName: PKG, commandPath, searchPath: SEARCH_PATH, environment }),
-    Effect.provide(Logger.layer([Logger.make(({ logLevel, message }) => { logs.push(`${logLevel}: ${String(message)}`); })])),
-  ));
+  const maybeInstall = Effect.runSync(
+    pipe(
+      effunct(detectInstall)({ packageName: PKG, commandPath, searchPath: SEARCH_PATH, environment }),
+      Effect.provide(
+        Logger.layer([
+          Logger.make(({ logLevel, message }) => {
+            logs.push(`${logLevel}: ${String(message)}`);
+          }),
+        ]),
+      ),
+    ),
+  );
   return { maybeInstall, logs };
 }
 const detect = (commandPath: string, environment: Record<string, string> = { PATH: "/usr/bin", HOME: "/home/me" }) =>
@@ -94,7 +105,11 @@ describe("detectInstall", () => {
   test.each([
     { name: "packageManager", manifest: { packageManager: "yarn@1.22.22" }, manager: "yarn" },
     { name: "devEngines", manifest: { devEngines: { packageManager: { name: "bun", version: "1" } } }, manager: "bun" },
-    { name: "the first of several devEngines it knows", manifest: { devEngines: { packageManager: [{ version: "1" }, { name: "deno" }, { name: "pnpm" }, { name: "npm" }] } }, manager: "pnpm" },
+    {
+      name: "the first of several devEngines it knows",
+      manifest: { devEngines: { packageManager: [{ version: "1" }, { name: "deno" }, { name: "pnpm" }, { name: "npm" }] } },
+      manager: "pnpm",
+    },
     { name: "packageManager before devEngines", manifest: { packageManager: "npm@11", devEngines: { packageManager: { name: "bun" } } }, manager: "npm" },
     { name: "the lockfile, for a manager it doesn't know", manifest: { packageManager: "deno@2" }, manager: "yarn" },
     { name: "the lockfile, for a field of another shape", manifest: { packageManager: 4, devEngines: "bun" }, manager: "yarn" },
@@ -117,9 +132,13 @@ describe("detectInstall", () => {
     const root = tree({ "project/package.json": "{ not json", "project/bun.lock": "", [command]: "" });
     const { maybeInstall, logs } = detectLogging(join(root, command), {});
     expect(Option.getOrThrow(maybeInstall)).toMatchObject({ packageManager: "bun", scope: "local" });
-    expect(logs).toEqual([expect.stringMatching(new RegExp(
-      `^Warn: Cannot tell which package manager ${join(root, "project/package.json")} declares, so its lockfile decides: ${join(root, "project/package.json")} is not valid JSON: JSON Parse error`,
-    ))]);
+    expect(logs).toEqual([
+      expect.stringMatching(
+        new RegExp(
+          `^Warn: Cannot tell which package manager ${join(root, "project/package.json")} declares, so its lockfile decides: ${join(root, "project/package.json")} is not valid JSON: JSON Parse error`,
+        ),
+      ),
+    ]);
   });
 
   test("a command that is there and can't be followed fails, and one that is gone is taken by its path", () => {
@@ -128,7 +147,9 @@ describe("detectInstall", () => {
     rmSync(join(root, command));
     expect(Option.getOrThrow(detect(join(root, command)))).toMatchObject({ packageManager: "bun", cwd: join(root, "project") });
     symlinkSync(join(root, command), join(root, command));
-    const detected = Effect.runSync(Effect.result(effunct(detectInstall)({ packageName: PKG, commandPath: join(root, command), searchPath: SEARCH_PATH, environment: {} })));
+    const detected = Effect.runSync(
+      Effect.result(effunct(detectInstall)({ packageName: PKG, commandPath: join(root, command), searchPath: SEARCH_PATH, environment: {} })),
+    );
     expect(detected).toEqual(Result.fail(expect.stringMatching(new RegExp(`^Cannot tell where ${join(root, command)} is installed: .*ELOOP`))));
   });
 

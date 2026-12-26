@@ -1,15 +1,6 @@
 import { Effect, FileSystem, Option, PlatformError } from "effect";
 import { posix, relative, resolve, sep } from "node:path";
-import {
-  BIN_DIR,
-  GIT_DIR,
-  NODE_MODULES_DIR,
-  OUTDIR,
-  PACKAGE_JSON_FILE,
-  PACKAGE_SCHEMA_FILE,
-  POSTINSTALL_SCRIPT,
-  SOURCE_DIR,
-} from "../common/constants";
+import { BIN_DIR, GIT_DIR, NODE_MODULES_DIR, OUTDIR, PACKAGE_JSON_FILE, PACKAGE_SCHEMA_FILE, POSTINSTALL_SCRIPT, SOURCE_DIR } from "../common/constants";
 
 /**
  * `jive.library.copy`: files and folders of a package, by path from its root, that the build copies verbatim into the
@@ -54,8 +45,10 @@ export interface CopyEntry {
 
 function isReserved(path: string, reservedPaths: ReadonlyArray<string>): boolean {
   const segments = path.split("/");
-  return reservedPaths.some((reserved) => path === reserved || path.startsWith(`${reserved}/`))
-    || segments.some((segment) => RESERVED_FOLDER_NAMES.includes(segment));
+  return (
+    reservedPaths.some((reserved) => path === reserved || path.startsWith(`${reserved}/`)) ||
+    segments.some((segment) => RESERVED_FOLDER_NAMES.includes(segment))
+  );
 }
 
 /**
@@ -69,19 +62,20 @@ export function listCopyableEntries(input: CopyablePathsInput): Effect.Effect<Re
     const visited = new Set<string>();
     const entries: Array<CopyEntry> = [];
 
-    const walk = (dir: string): Effect.Effect<void, PlatformError.PlatformError> => Effect.gen(function* () {
-      const real = yield* fs.realPath(dir);
-      if (visited.has(real)) return;
-      visited.add(real);
-      for (const child of [...(yield* fs.readDirectory(dir))].sort()) {
-        const absolute = resolve(dir, child);
-        const path = relative(input.rootDir, absolute).split(sep).join("/");
-        if (isReserved(path, reservedPaths)) continue;
-        const kind: CopyKind = (yield* fs.stat(absolute)).type === "Directory" ? "folder" : "file";
-        entries.push({ path, kind });
-        if (kind === "folder") yield* walk(absolute);
-      }
-    });
+    const walk = (dir: string): Effect.Effect<void, PlatformError.PlatformError> =>
+      Effect.gen(function* () {
+        const real = yield* fs.realPath(dir);
+        if (visited.has(real)) return;
+        visited.add(real);
+        for (const child of [...(yield* fs.readDirectory(dir))].sort()) {
+          const absolute = resolve(dir, child);
+          const path = relative(input.rootDir, absolute).split(sep).join("/");
+          if (isReserved(path, reservedPaths)) continue;
+          const kind: CopyKind = (yield* fs.stat(absolute)).type === "Directory" ? "folder" : "file";
+          entries.push({ path, kind });
+          if (kind === "folder") yield* walk(absolute);
+        }
+      });
     yield* walk(input.rootDir);
     return entries.sort((a, b) => a.path.localeCompare(b.path));
   }).pipe(Effect.mapError((e) => (typeof e === "string" ? e : e.message)));
@@ -112,14 +106,18 @@ export function resolveCopyEntries(input: CheckCopyInput): Effect.Effect<Readonl
       } else if (posix.isAbsolute(path) || posix.normalize(path) !== path || path.startsWith("../") || path.endsWith("/")) {
         problems.push(`"${path}" must be a path from the package root with no "./", "..", or trailing "/", e.g. "README.md" or "docs"`);
       } else if (isReserved(path, reservedPaths)) {
-        problems.push(`"${path}" is reserved: the build generates or manages ${reservedPaths.map((reserved) => `"${reserved}"`).join(", ")}, and a node_modules or .git folder at any depth`);
+        problems.push(
+          `"${path}" is reserved: the build generates or manages ${reservedPaths.map((reserved) => `"${reserved}"`).join(", ")}, and a node_modules or .git folder at any depth`,
+        );
       } else {
         problems.push(`"${path}" does not exist in the package`);
       }
     }
 
     if (problems.length > 0) {
-      return yield* Effect.fail(`jive.library.copy has ${problems.length === 1 ? "a bad entry" : "bad entries"}:\n${problems.map((problem) => `  ${problem}`).join("\n")}`);
+      return yield* Effect.fail(
+        `jive.library.copy has ${problems.length === 1 ? "a bad entry" : "bad entries"}:\n${problems.map((problem) => `  ${problem}`).join("\n")}`,
+      );
     }
     return resolved;
   });

@@ -34,11 +34,8 @@ export const installedPackageLayer = pipe(
 /** This process's PATH, which finds nothing when it isn't set. */
 export const ownSearchPath: Effect.Effect<string> = Effect.sync(() => Option.getOrElse(environmentVariable("PATH"), () => ""));
 
-export const upgrade = (options: UpgradeOptions): Effect.Effect<void, string> => pipe(
-  effunct(upgradeAction)(options),
-  Effect.provide(installedPackageLayer),
-  Effect.provide(Logger.layer([stderrLogger])),
-);
+export const upgrade = (options: UpgradeOptions): Effect.Effect<void, string> =>
+  pipe(effunct(upgradeAction)(options), Effect.provide(installedPackageLayer), Effect.provide(Logger.layer([stderrLogger])));
 
 function* upgradeAction(options: UpgradeOptions): EffectGen<void, string, LibraryModules.OSPlatform | LibraryModules.InstalledPackage> {
   const osPlatform = yield* libraryModules.OSPlatform;
@@ -50,9 +47,7 @@ function* upgradeAction(options: UpgradeOptions): EffectGen<void, string, Librar
     searchPath: yield* ownSearchPath,
   });
   if (Option.isNone(maybeInstall)) {
-    return yield* Effect.fail(
-      `could not tell how ${options.packageName} was installed from ${commandPath}; upgrade it with your package manager`,
-    );
+    return yield* Effect.fail(`could not tell how ${options.packageName} was installed from ${commandPath}; upgrade it with your package manager`);
   }
   const install = maybeInstall.value;
   yield* Effect.log(`${options.packageName} was installed ${install.scope === "global" ? "globally" : "in this project"} with ${install.packageManager}.`);
@@ -61,7 +56,10 @@ function* upgradeAction(options: UpgradeOptions): EffectGen<void, string, Librar
   // EBUSY. A helper waits for this process to exit and then installs.
   if ((yield* osPlatform.getCurrentPlatform()).os === "win32") {
     yield* installedPackage.installVersion({
-      packageName: options.packageName, install, version: "latest", run: InstallRun.AfterExit({ afterFailure: Option.none() }),
+      packageName: options.packageName,
+      install,
+      version: "latest",
+      run: InstallRun.AfterExit({ afterFailure: Option.none() }),
     });
     yield* Effect.log("The upgrade continues in a separate window once this command exits.");
     return;

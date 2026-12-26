@@ -93,8 +93,8 @@ export function downloadTimesSummary(input: {
   return [
     `### Platform package download times: ${input.packageName}@${input.version}`,
     "",
-    `Seconds from publishing every platform package until each downloads from the registry`
-    + ` (checked every ${input.checkSeconds} seconds, for up to ${input.timeoutSeconds / 60} minutes).`,
+    `Seconds from publishing every platform package until each downloads from the registry` +
+      ` (checked every ${input.checkSeconds} seconds, for up to ${input.timeoutSeconds / 60} minutes).`,
     "",
     "| Platform | Downloads after |",
     "| --- | --- |",

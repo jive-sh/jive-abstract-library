@@ -22,8 +22,8 @@ export function runLibraryHook(hook: LibraryHook): Effect.Effect<void, string> {
       const maybeCli = yield* osPlatform.findExecutable(CLI_CMD_NAME);
       if (Option.isNone(maybeCli)) {
         return yield* Effect.fail(
-          `${CLI_CMD_NAME} is not on PATH, so its ${hook} hook can't run. Run the calling hook as \`bun run jive:cicd:<hook>\`,`
-          + ` which puts node_modules/.bin on PATH, in a package that has jive-abstract-library installed`,
+          `${CLI_CMD_NAME} is not on PATH, so its ${hook} hook can't run. Run the calling hook as \`bun run jive:cicd:<hook>\`,` +
+            ` which puts node_modules/.bin on PATH, in a package that has jive-abstract-library installed`,
         );
       }
       yield* Effect.log(`Running jive-abstract-library's ${hook} hook: ${maybeCli.value} cicd ${hook}`);

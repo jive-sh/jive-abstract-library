@@ -10,41 +10,50 @@ import { OSPlatformImpl, PROCESS_STOP_GRACE_MS } from "./impl";
 import { SPAWN_PROCESS_DEFAULTS, type IOSPlatform, type SpawnProcessInput } from "./interface";
 
 /** What a call to the real platform comes to. */
-const onPlatform = <A>(use: (osPlatform: IOSPlatform) => EffectGen<A, string>): Promise<Result.Result<A, string>> => Effect.runPromise(pipe(
-  effunct(function* () { return yield* use(yield* libraryModules.OSPlatform); })(),
-  Effect.result,
-  Effect.provide(OSPlatformImpl.Layer),
-));
+const onPlatform = <A>(use: (osPlatform: IOSPlatform) => EffectGen<A, string>): Promise<Result.Result<A, string>> =>
+  Effect.runPromise(
+    pipe(
+      effunct(function* () {
+        return yield* use(yield* libraryModules.OSPlatform);
+      })(),
+      Effect.result,
+      Effect.provide(OSPlatformImpl.Layer),
+    ),
+  );
 
 /** Runs a shell script to its end, with every setting at its default. */
 const sh = (script: string): SpawnProcessInput => ({ ...SPAWN_PROCESS_DEFAULTS, command: "/bin/sh", args: ["-c", script] });
 
 test("findExecutable finds an installed command and returns none for a missing one", async () => {
-  const { found, missing } = await Effect.runPromise(pipe(
-    effunct(function* () {
-      const osPlatform = yield* libraryModules.OSPlatform;
-      return {
-        found: yield* osPlatform.findExecutable("sh"),
-        missing: yield* osPlatform.findExecutable("no-such-command-anywhere"),
-      };
-    })(),
-    Effect.provide(OSPlatformImpl.Layer),
-  ));
+  const { found, missing } = await Effect.runPromise(
+    pipe(
+      effunct(function* () {
+        const osPlatform = yield* libraryModules.OSPlatform;
+        return {
+          found: yield* osPlatform.findExecutable("sh"),
+          missing: yield* osPlatform.findExecutable("no-such-command-anywhere"),
+        };
+      })(),
+      Effect.provide(OSPlatformImpl.Layer),
+    ),
+  );
   expect(Option.isSome(found) && found.value.endsWith("/sh")).toBe(true);
   expect(missing).toEqual(Option.none());
 });
 
 test("findExecutableOnSearchPath searches only the search path it is given", async () => {
-  const { inBin, inEmpty } = await Effect.runPromise(pipe(
-    effunct(function* () {
-      const osPlatform = yield* libraryModules.OSPlatform;
-      return {
-        inBin: yield* osPlatform.findExecutableOnSearchPath({ command: "sh", searchPath: "/bin" }),
-        inEmpty: yield* osPlatform.findExecutableOnSearchPath({ command: "sh", searchPath: "/nonexistent-dir" }),
-      };
-    })(),
-    Effect.provide(OSPlatformImpl.Layer),
-  ));
+  const { inBin, inEmpty } = await Effect.runPromise(
+    pipe(
+      effunct(function* () {
+        const osPlatform = yield* libraryModules.OSPlatform;
+        return {
+          inBin: yield* osPlatform.findExecutableOnSearchPath({ command: "sh", searchPath: "/bin" }),
+          inEmpty: yield* osPlatform.findExecutableOnSearchPath({ command: "sh", searchPath: "/nonexistent-dir" }),
+        };
+      })(),
+      Effect.provide(OSPlatformImpl.Layer),
+    ),
+  );
   expect(inBin).toEqual(Option.some("/bin/sh"));
   expect(inEmpty).toEqual(Option.none());
 });
@@ -52,13 +61,15 @@ test("findExecutableOnSearchPath searches only the search path it is given", asy
 test("spawnProcess without an env gives the child this process's environment as it is now", async () => {
   process.env["JIVE_SPAWN_TEST"] = "set after start";
   try {
-    const { stdout } = await Effect.runPromise(pipe(
-      effunct(function* () {
-        const osPlatform = yield* libraryModules.OSPlatform;
-        return yield* osPlatform.spawnProcess(sh("printf %s \"$JIVE_SPAWN_TEST\""));
-      })(),
-      Effect.provide(OSPlatformImpl.Layer),
-    ));
+    const { stdout } = await Effect.runPromise(
+      pipe(
+        effunct(function* () {
+          const osPlatform = yield* libraryModules.OSPlatform;
+          return yield* osPlatform.spawnProcess(sh('printf %s "$JIVE_SPAWN_TEST"'));
+        })(),
+        Effect.provide(OSPlatformImpl.Layer),
+      ),
+    );
     expect(stdout).toBe("set after start");
   } finally {
     delete process.env["JIVE_SPAWN_TEST"];
@@ -66,7 +77,7 @@ test("spawnProcess without an env gives the child this process's environment as 
 });
 
 test("spawnProcess gives the child exactly the env it is given", async () => {
-  const ran = await onPlatform((osPlatform) => osPlatform.spawnProcess({ ...sh("echo \"$GIVEN ${HOME-unset}\""), maybeEnv: Option.some({ GIVEN: "yes" }) }));
+  const ran = await onPlatform((osPlatform) => osPlatform.spawnProcess({ ...sh('echo "$GIVEN ${HOME-unset}"'), maybeEnv: Option.some({ GIVEN: "yes" }) }));
   expect(ran).toEqual(Result.succeed({ exitCode: 0, stdout: "yes unset\n", stderr: "" }));
 });
 
@@ -82,14 +93,19 @@ test("spawnProcess has nothing to answer of a stream it doesn't capture", async 
 
 test("spawnProcess fails, naming the command, when it can't be started", async () => {
   const ran = await onPlatform((osPlatform) => osPlatform.spawnProcess({ ...SPAWN_PROCESS_DEFAULTS, command: "no-such-command-anywhere", args: [] }));
-  expect(ran).toEqual(expect.objectContaining({ _tag: "Failure", failure: expect.stringMatching(/^Failed to run no-such-command-anywhere: .*no-such-command-anywhere/) }));
+  expect(ran).toEqual(
+    expect.objectContaining({ _tag: "Failure", failure: expect.stringMatching(/^Failed to run no-such-command-anywhere: .*no-such-command-anywhere/) }),
+  );
 });
 
 test("runDetached answers the exit code, and fails for a process a signal stopped or that can't be started", async () => {
-  const run = (command: string, script: string) => onPlatform((osPlatform) => osPlatform.runDetached({ command, args: ["-c", script], cwd: "/", env: currentEnvironment() }));
+  const run = (command: string, script: string) =>
+    onPlatform((osPlatform) => osPlatform.runDetached({ command, args: ["-c", script], cwd: "/", env: currentEnvironment() }));
   expect(await run("sh", "exit 4")).toEqual(Result.succeed(4));
   expect(await run("sh", "kill -TERM $$")).toEqual(Result.fail("sh was stopped by SIGTERM"));
-  expect(await run("no-such-command-anywhere", "")).toEqual(expect.objectContaining({ _tag: "Failure", failure: expect.stringMatching(/^Failed to run no-such-command-anywhere: /) }));
+  expect(await run("no-such-command-anywhere", "")).toEqual(
+    expect.objectContaining({ _tag: "Failure", failure: expect.stringMatching(/^Failed to run no-such-command-anywhere: /) }),
+  );
 });
 
 test("an empty environment variable counts as unset", async () => {
@@ -111,14 +127,16 @@ async function interruptAfterOneSecond(script: string): Promise<{ readonly resul
   const pidFile = join(dir, "pid");
   try {
     const started = Date.now();
-    const maybeResult = await Effect.runPromise(pipe(
-      effunct(function* () {
-        const osPlatform = yield* libraryModules.OSPlatform;
-        return yield* osPlatform.spawnProcess({ ...sh(script), maybeEnv: Option.some({ ...currentEnvironment(), PID_FILE: pidFile }) });
-      })(),
-      Effect.timeoutOption("1 second"),
-      Effect.provide(OSPlatformImpl.Layer),
-    ));
+    const maybeResult = await Effect.runPromise(
+      pipe(
+        effunct(function* () {
+          const osPlatform = yield* libraryModules.OSPlatform;
+          return yield* osPlatform.spawnProcess({ ...sh(script), maybeEnv: Option.some({ ...currentEnvironment(), PID_FILE: pidFile }) });
+        })(),
+        Effect.timeoutOption("1 second"),
+        Effect.provide(OSPlatformImpl.Layer),
+      ),
+    );
     return { result: maybeResult, elapsedMs: Date.now() - started, pid: Number(readFileSync(pidFile, "utf8").trim()) };
   } finally {
     rmSync(dir, { recursive: true });
@@ -135,7 +153,7 @@ function isRunning(pid: number): boolean {
 }
 
 test("interrupting spawnProcess stops its process with SIGTERM and finishes only once the process is gone", async () => {
-  const { result, elapsedMs, pid } = await interruptAfterOneSecond("echo $$ > \"$PID_FILE\"; exec sleep 30");
+  const { result, elapsedMs, pid } = await interruptAfterOneSecond('echo $$ > "$PID_FILE"; exec sleep 30');
   expect(result).toEqual(Option.none());
   expect(isRunning(pid)).toBe(false);
   expect(elapsedMs).toBeLessThan(1_000 + PROCESS_STOP_GRACE_MS);

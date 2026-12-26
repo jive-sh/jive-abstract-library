@@ -46,39 +46,30 @@ function caseInsensitivePattern(name: string): string {
   return [...name].map((letter) => `[${letter.toLowerCase()}${letter.toUpperCase()}]`).join("");
 }
 
-const reservedEnvironmentPattern = new RegExp(
-  `^(?!(?:${RESERVED_ENVIRONMENTS.map(caseInsensitivePattern).join("|")})$).+$`,
-);
+const reservedEnvironmentPattern = new RegExp(`^(?!(?:${RESERVED_ENVIRONMENTS.map(caseInsensitivePattern).join("|")})$).+$`);
 
-const reservedEnvironmentMessage =
-  `${RESERVED_ENVIRONMENTS.map((name) => `"${name}"`).join(" and ")} are reserved by the pipeline and cannot be deploy environments`;
+const reservedEnvironmentMessage = `${RESERVED_ENVIRONMENTS.map((name) => `"${name}"`).join(" and ")} are reserved by the pipeline and cannot be deploy environments`;
 
 /**
  * A deploy target. One check serves both validators: the decoder runs the predicate, and the
  * generated JSON Schema gets the equivalent pattern plus `patternErrorMessage`, a keyword VS Code
  * shows in place of the raw regex.
  */
-const EnvironmentName = Schema.NonEmptyString
-  .check(Schema.makeFilter(
-    (name: string) =>
-      RESERVED_ENVIRONMENTS.some((reserved) => isEnvironment(name, reserved))
-        ? `"${name}": ${reservedEnvironmentMessage}`
-        : true,
+const EnvironmentName = Schema.NonEmptyString.check(
+  Schema.makeFilter(
+    (name: string) => (RESERVED_ENVIRONMENTS.some((reserved) => isEnvironment(name, reserved)) ? `"${name}": ${reservedEnvironmentMessage}` : true),
     {
       toJsonSchema: () => ({
         pattern: reservedEnvironmentPattern.source,
         patternErrorMessage: reservedEnvironmentMessage,
       }),
     },
-  ))
-  .annotate({
-    description: 'A deploy target name, e.g. "Production" or "latest". "local" and "preview" are reserved.',
-  });
+  ),
+).annotate({
+  description: 'A deploy target name, e.g. "Production" or "latest". "local" and "preview" are reserved.',
+});
 
-const RunsOnLabels = Schema.Union([
-  Schema.NonEmptyString,
-  Schema.NonEmptyArray(Schema.NonEmptyString),
-]);
+const RunsOnLabels = Schema.Union([Schema.NonEmptyString, Schema.NonEmptyArray(Schema.NonEmptyString)]);
 
 /**
  * The `cicd` block. Every field is required: the schema is the list of options a package author
@@ -92,22 +83,24 @@ export const CicdSchema = Schema.Struct({
     verb: Schema.NonEmptyString.annotate({
       description: 'Verb shown in the deploy job\'s display name, e.g. "Deploy to" or "Publish Tag".',
     }),
-    branches: Schema.Record(
-      Schema.String,
-      Schema.NonEmptyArray(EnvironmentName),
-    ).annotate({
-      description: 'Maps each deployable branch to its ordered, non-empty list of target environments, e.g. {"main": ["Staging", "Production"]}. To stop a branch deploying, remove its entry. {} means this package never deploys on a branch push.',
+    branches: Schema.Record(Schema.String, Schema.NonEmptyArray(EnvironmentName)).annotate({
+      description:
+        'Maps each deployable branch to its ordered, non-empty list of target environments, e.g. {"main": ["Staging", "Production"]}. To stop a branch deploying, remove its entry. {} means this package never deploys on a branch push.',
     }),
     previews: Schema.Boolean.annotate({
       description: 'If true, a pull request run — or a manual run on a branch absent from deploy.branches — deploys a "Preview" environment after the build.',
     }),
     sequentially: Schema.Boolean.annotate({
-      description: "If true, a branch's environments deploy one at a time, in the order listed, each waiting for the previous to finish. If false, they all deploy at once.",
+      description:
+        "If true, a branch's environments deploy one at a time, in the order listed, each waiting for the previous to finish. If false, they all deploy at once.",
     }),
   }),
-  requiredSecrets: Schema.optionalKey(Schema.Array(Schema.NonEmptyString).annotate({
-    description: 'Secret names the pipeline exports into the environment for the build and deploy hooks, e.g. ["NPM_TOKEN"]. A secret absent from this list is never passed through, however it is set on the repository.',
-  })),
+  requiredSecrets: Schema.optionalKey(
+    Schema.Array(Schema.NonEmptyString).annotate({
+      description:
+        'Secret names the pipeline exports into the environment for the build and deploy hooks, e.g. ["NPM_TOKEN"]. A secret absent from this list is never passed through, however it is set on the repository.',
+    }),
+  ),
   runsOnPullRequests: Schema.Boolean.annotate({
     description: "If true, opening or pushing to a pull request runs the build and audit pipeline, plus a preview deploy when deploy.previews is also true.",
   }),
@@ -124,7 +117,8 @@ export const CicdSchema = Schema.Struct({
       labels: RunsOnLabels,
     }),
   ]).annotate({
-    description: 'Runner for the build and deploy jobs: a string, a string array, or a {group, labels} object — the same shapes GitHub Actions\' own "runs-on" accepts.',
+    description:
+      'Runner for the build and deploy jobs: a string, a string array, or a {group, labels} object — the same shapes GitHub Actions\' own "runs-on" accepts.',
   }),
 });
 export type CicdConfig = Schema.Schema.Type<typeof CicdSchema>;
@@ -173,9 +167,9 @@ function serverUrlProblem(url: string): Option.Option<string> {
  */
 const ProvisionWithJive = Schema.Struct({
   // A description goes on before `check`: one set after it does not reach the generated JSON Schema.
-  serverUrl: Schema.NonEmptyString
-    .annotate({ description: 'The Jive server deployment\'s URL, e.g. "https://api.jive.sh".' })
-    .check(Schema.makeFilter((url) => Option.getOrElse(serverUrlProblem(url), () => true))),
+  serverUrl: Schema.NonEmptyString.annotate({ description: 'The Jive server deployment\'s URL, e.g. "https://api.jive.sh".' }).check(
+    Schema.makeFilter((url) => Option.getOrElse(serverUrlProblem(url), () => true)),
+  ),
 });
 export type ProvisionWithJive = Schema.Schema.Type<typeof ProvisionWithJive>;
 
@@ -183,9 +177,12 @@ export type ProvisionWithJive = Schema.Schema.Type<typeof ProvisionWithJive>;
  * `Schema.OptionFromNullOr`, spelled out so the description sits on the nullable shape the JSON Schema is
  * generated from; annotating the Option it decodes to never reaches the editor.
  */
-export const ProvisionWithJiveSchema = Schema.NullOr(ProvisionWithJive).annotate({
-  description: 'null to publish to npm without provisioning, or {"serverUrl": …} to enable the publishing job to provision the package on its organization server with GitHub OIDC. A refusal stops the release before publish. Requires id-token: write.',
-}).pipe(Schema.decodeTo(Schema.Option(Schema.toType(ProvisionWithJive)), SchemaTransformation.optionFromNullOr()));
+export const ProvisionWithJiveSchema = Schema.NullOr(ProvisionWithJive)
+  .annotate({
+    description:
+      'null to publish to npm without provisioning, or {"serverUrl": …} to enable the publishing job to provision the package on its organization server with GitHub OIDC. A refusal stops the release before publish. Requires id-token: write.',
+  })
+  .pipe(Schema.decodeTo(Schema.Option(Schema.toType(ProvisionWithJive)), SchemaTransformation.optionFromNullOr()));
 
 /**
  * Files and folders copied verbatim into the published package, by path from the package root. Which paths are
@@ -195,9 +192,9 @@ export const ProvisionWithJiveSchema = Schema.NullOr(ProvisionWithJive).annotate
 const CopyDeclarations = Schema.Array(Schema.NonEmptyString);
 
 const copyDescription =
-  'Files and folders, by path from the package root, that the build copies verbatim into the published package and adds to its "files" and "exports" (a file as "./<path>", a folder as "./<path>/*"), e.g. ["README.md", "LICENSE"]. Anything the build generates or manages cannot be listed: '
-  + RESERVED_COPY_PATHS.map((path) => `"${path}"`).join(", ")
-  + ', and a node_modules or .git folder at any depth. The build fails on an entry that does not exist.';
+  'Files and folders, by path from the package root, that the build copies verbatim into the published package and adds to its "files" and "exports" (a file as "./<path>", a folder as "./<path>/*"), e.g. ["README.md", "LICENSE"]. Anything the build generates or manages cannot be listed: ' +
+  RESERVED_COPY_PATHS.map((path) => `"${path}"`).join(", ") +
+  ", and a node_modules or .git folder at any depth. The build fails on an entry that does not exist.";
 
 /** What `makeLibrarySchema` narrows the `library` block to: the daemons and copyable paths a package actually has. */
 export interface LibrarySchemaInput {
@@ -217,24 +214,24 @@ export interface LibrarySchemaInput {
  */
 export function makeLibrarySchema(input: LibrarySchemaInput): typeof LibrarySchema {
   return Schema.Struct({
-    daemons: DaemonDeclarations
-      .annotate({ description: daemonsDescription })
-      .check(Schema.makeFilter(() => true, {
+    daemons: DaemonDeclarations.annotate({ description: daemonsDescription }).check(
+      Schema.makeFilter(() => true, {
         toJsonSchema: () => ({
           items: { enum: [...input.daemonNames] },
           uniqueItems: true,
           minItems: input.daemonNames.length,
           maxItems: input.daemonNames.length,
         }),
-      })),
-    copy: CopyDeclarations
-      .annotate({ description: copyDescription })
-      .check(Schema.makeFilter(() => true, {
+      }),
+    ),
+    copy: CopyDeclarations.annotate({ description: copyDescription }).check(
+      Schema.makeFilter(() => true, {
         toJsonSchema: () => ({
           items: { enum: [...input.copyablePaths] },
           uniqueItems: true,
         }),
-      })),
+      }),
+    ),
     provisionWithJive: ProvisionWithJiveSchema,
   });
 }
@@ -275,10 +272,7 @@ function jivePackageJsonFields<const AbstractFields extends Schema.Struct.Fields
     license: Schema.NonEmptyString,
     description: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
     type: Schema.OptionFromOptionalKey(Schema.Literal("module")),
-    scripts: Schema.StructWithRest(
-      Schema.Struct(requiredScriptFields),
-      [Schema.Record(Schema.String, Schema.String)],
-    ),
+    scripts: Schema.StructWithRest(Schema.Struct(requiredScriptFields), [Schema.Record(Schema.String, Schema.String)]),
     dependencies: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.String)),
     devDependencies: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.String)),
     peerDependencies: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.String)),

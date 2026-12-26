@@ -19,7 +19,10 @@ const commandLog = join(scratch, "commands.log");
 const fakeBin = join(scratch, "bin");
 const fakeBun = join(fakeBin, "bun");
 mkdirSync(fakeBin);
-writeFileSync(fakeBun, `#!/bin/sh\necho "$*" >> "${commandLog}"\n[ "$3" = provision ] && { echo "Jive refused: @test/client is provisioned for another code repository" >&2; exit 1; }\nexit 0\n`);
+writeFileSync(
+  fakeBun,
+  `#!/bin/sh\necho "$*" >> "${commandLog}"\n[ "$3" = provision ] && { echo "Jive refused: @test/client is provisioned for another code repository" >&2; exit 1; }\nexit 0\n`,
+);
 chmodSync(fakeBun, 0o755);
 
 /** Requests that reached the package's registry, had publishing got that far. */
@@ -35,10 +38,15 @@ const registry = Bun.serve({
 
 const originalPath = Option.getOrThrow(environmentVariable("PATH"));
 const maybeOriginalOptIn = environmentVariable("JIVE_PROVISION_NPM");
-const setOptIn = (maybeOptIn: Option.Option<string>) => Option.match(maybeOptIn, {
-  onNone: () => { delete process.env["JIVE_PROVISION_NPM"]; },
-  onSome: (optIn) => { process.env["JIVE_PROVISION_NPM"] = optIn; },
-});
+const setOptIn = (maybeOptIn: Option.Option<string>) =>
+  Option.match(maybeOptIn, {
+    onNone: () => {
+      delete process.env["JIVE_PROVISION_NPM"];
+    },
+    onSome: (optIn) => {
+      process.env["JIVE_PROVISION_NPM"] = optIn;
+    },
+  });
 afterEach(() => {
   process.env["PATH"] = originalPath;
   setOptIn(maybeOriginalOptIn);
@@ -55,19 +63,26 @@ test.each(["manifest", "wrapper opt-in"] as const)("a package Jive refuses is ne
   const packageDir = mkdtempSync(join(scratch, "package-"));
   const outDir = mkdtempSync(join(scratch, "out-"));
   // The package publishes to this fake, so even a publishPackage that skipped Jive could never reach npm.
-  writeFileSync(join(packageDir, "package.json"), JSON.stringify({
-    name: "@test/client",
-    version: "0.0.0",
-    publishConfig: { registry: registry.url.href },
-  }));
+  writeFileSync(
+    join(packageDir, "package.json"),
+    JSON.stringify({
+      name: "@test/client",
+      version: "0.0.0",
+      publishConfig: { registry: registry.url.href },
+    }),
+  );
 
-  const result = await Effect.runPromise(Effect.result(publishPackage({
-    packageDir,
-    outDir,
-    version: "1.0.0",
-    distTag: "latest",
-    provisionWithJive: optIn === "manifest" ? Option.some({ serverUrl: "https://api.jive.sh" }) : Option.none(),
-  })));
+  const result = await Effect.runPromise(
+    Effect.result(
+      publishPackage({
+        packageDir,
+        outDir,
+        version: "1.0.0",
+        distTag: "latest",
+        provisionWithJive: optIn === "manifest" ? Option.some({ serverUrl: "https://api.jive.sh" }) : Option.none(),
+      }),
+    ),
+  );
 
   expect(Result.isFailure(result) && result.failure).toContain("could not provision @test/client");
   expect(Result.isFailure(result) && result.failure).toContain("nothing was published");

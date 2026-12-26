@@ -15,9 +15,7 @@ import { DAEMON_SOURCE_DIR } from "../common/constants";
 const SOURCE_SUFFIX = ".ts";
 const TEST_SUFFIX = ".test.ts";
 
-export function discoverDaemonNames(
-  rootDir: string,
-): Effect.Effect<ReadonlyArray<string>, string, FileSystem.FileSystem> {
+export function discoverDaemonNames(rootDir: string): Effect.Effect<ReadonlyArray<string>, string, FileSystem.FileSystem> {
   return Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const dir = resolve(rootDir, DAEMON_SOURCE_DIR);

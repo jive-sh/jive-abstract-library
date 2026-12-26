@@ -6,8 +6,9 @@ configuration of its own:
 
 - a build that type-checks and emits its TypeScript, compiles each of its commands into a standalone binary for
   macOS, Linux and Windows, and lays the result out as npm packages;
-- an audit that type-checks it and runs the test files that import a file changed since its branch last passed
-  ([which tests the audit runs](#which-tests-the-audit-runs));
+- an audit that type-checks it, runs the test files that import a file changed since its branch last passed
+  ([which tests the audit runs](#which-tests-the-audit-runs)), then lints it and checks its formatting
+  ([the shared lint and format settings](#the-shared-lint-and-format-settings));
 - a publish to npm on every push to a branch it deploys, skipped when that version is already on the registry;
 - a JSON Schema for the `jive` block of its `package.json`, so an editor completes and checks it;
 - one strict `tsconfig.json` shared with every other package built with this abstract.
@@ -67,7 +68,7 @@ Jive's reusable pipeline runs each `jive:cicd:*` script with no arguments
 | --- | --- |
 | `get-config` | Prints the package's `jive` block, checked against the schema, as JSON on stdout |
 | `build` | Builds `dist/base` and one package per platform under `dist/`, writes `package.schema.json`, then installs the result on this machine, so the audit sees the package as a consumer would |
-| `audit` | Type-checks the package with its own `tsc --noEmit -p tsconfig.json`, then runs `bun test` on the test files that depend on a file changed since the branch last passed ([below](#which-tests-the-audit-runs)) |
+| `audit` | Type-checks the package with its own `tsc --noEmit -p tsconfig.json`, then runs `bun test` on the test files that depend on a file changed since the branch last passed ([below](#which-tests-the-audit-runs)), then `bun lint` and `bun fmt` on all of its code ([below](#the-shared-lint-and-format-settings)) |
 | `deploy-plan` | Prints `{"deploy":false}` when npm already lists the environment's version, else `{"deploy":true,"url":"<its npm page>"}` |
 | `upload-artifacts` | Nothing; publishing happens in `deploy`, per environment |
 | `deploy` | Stamps the packages with the environment's version (bare on `latest`, a prerelease elsewhere), provisions the package with Jive when `provisionWithJive` says so, and publishes them under the environment's dist-tag |
@@ -81,8 +82,8 @@ The audit type-checks the whole package, then runs only the test files whose res
 last passed can alter:
 
 1. It asks GitHub's API for the newest push run of the same workflow that passed on the branch, and the commit that
-   run tested. Jive's pipeline gives the audit step the run's `GITHUB_TOKEN` for this; `tsc` and the tests don't get
-   it.
+   run tested. Jive's pipeline gives the audit step the run's `GITHUB_TOKEN` for this; none of the checks the audit
+   runs gets it.
 2. `git diff` lists the files that differ between that commit and this one, after fetching that commit into the
    shallow checkout.
 3. From those files it walks the dependency graph backwards to the test files (the names `bun test` finds) that
@@ -108,7 +109,7 @@ Every test file runs when:
 
 Its log names the passed run, the changed files and the test files it runs, or why it runs every one.
 
-A package with no test files passes on its type check alone.
+A package with no test files runs none, which is not a failure.
 
 ## The `library` block
 
@@ -158,14 +159,138 @@ extends that file, this package included. It sets Bun's bundler-mode TypeScript 
 { "extends": "jive-abstract-library/tsconfig.json", "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }
 ```
 
+## The shared lint and format settings
+
+Once the type check and the tests pass, the audit runs [`bun lint`](https://bun.com/docs/lint) and
+[`bun fmt`](https://bun.com/docs/format), Bun's own linter and formatter, with the settings in this package's
+[`bunfig.toml`](bunfig.toml), and between them two rules of its own that need types, `no-inferred-nullish` and
+`maybe-prefix`.
+
+**A package turns this on by running the audit**, with no setting to add: its `jive:cicd:audit` script is
+`jive-library cicd audit`, as [above](#a-package-built-with-it), and the lint comes with the version of
+`jive-abstract-library` it installs. A package of another abstract gets it when that abstract's audit runs
+[`runLibraryHook("audit")`](#for-abstracts-extending-this-one). Both tools run on the Bun that `jive-library` was
+compiled with, and the two rules on the TypeScript 7.1 this package installs, so a package's own versions of Bun and
+TypeScript don't matter. A new version of `jive-abstract-library` can bring new rules.
+
+**`null` and `undefined` are banned**, in every written form. A value that may be absent is an Effect
+[`Option`](https://effect.website/docs/data-types/option/):
+
+| Instead of | Write |
+| --- | --- |
+| `null`, `undefined`, `void 0` | `Option.none()` |
+| `string \| null`, `string \| undefined` | `Option.Option<string>` |
+| `{ label?: string }`, `Partial<T>` | `{ label: Option.Option<string> }` |
+| `(label?: string) => …` | `(maybeLabel: Option.Option<string>) => …`, or a default value |
+| `user?.name` | `Option.map(maybeUser, (user) => user.name)` |
+| `name ?? "none"` | `Option.getOrElse(maybeName, () => "none")` |
+| `name === undefined` | `Option.isNone(maybeName)` |
+| `ages.get("ann")!` | `Option.fromNullishOr(ages.get("ann"))`, then `Option.match` |
+
+Casts other than `as const` are banned too, since one can hide an `undefined`, and so are comments that hide a type
+error, a lint finding or unformatted code. Bun's default rules are on, except `require-yield`, and a warning fails the
+audit as an error does.
+
+**A value whose type includes either word is refused too**, though neither is written: `ages.get("ann")`, `names[0]`, what
+a library returns. `no-inferred-nullish` finds these from the types, and the value becomes an `Option` where it is read:
+
+```ts
+const maybeAge = Option.fromUndefinedOr(ages.get("ann"));
+```
+
+A result nobody uses, such as that of `mkdirSync(path, { recursive: true })` on a line of its own, is not reported. A value
+of type `any` hides what it can be, so reading a property of one, calling it, assigning it or passing it on is refused:
+decode it with Effect's `Schema` first. A test may assign and pass one, because `bun:test` types its matchers `any`.
+
+**A variable or parameter that holds an `Option` starts with `maybe`** (`maybeAge`), so a reader sees that it can be empty.
+`maybe-prefix` refuses any other name. It leaves properties alone, since a schema, a manifest or a flag can set theirs, and
+a variable taken out of an object under the property's own name.
+
+Three ways past these checks remain: a function that returns an `any` under a declared type, a function passed by name
+whose result can be `undefined` (`names.map(byName.get, byName)`), and plain JavaScript, which declares no types.
+
+**When a check fails**, the other two still run, so one audit reports everything. Each finding shows the line, what is
+wrong, for a banned form what to write instead, the rule, and the place:
+
+```text
+Running bun lint
+1 | const ages = new Map([["ann", 41]]);
+2 | export const youngest = null;
+                            ^
+error: null is banned: use Option.none(), or Option.fromNullishOr(value) on a value a library returns.  no-restricted-syntax
+    at src/ages.ts:2:25
+
+Running type-aware rules
+3 | export const listed = [ages.get('ann')];
+                           ^
+error: This can be undefined: pass it to Option.fromUndefinedOr right here.  no-inferred-nullish
+    at src/ages.ts:3:24
+
+Running bun fmt
+src/ages.ts
+✗ bun lint failed: fix each finding above: it names the file, the line, the rule and what to use instead
+✗ type-aware rules failed: fix each finding above: it names the file, the line, the rule and what to use instead
+✗ bun fmt failed: the files listed above aren't formatted. Format them with:
+    BUN_BE_BUN=1 node_modules/jive-abstract-library/bin/jive-library --config=node_modules/jive-abstract-library/bunfig.toml fmt --no-script --no-config --no-editorconfig
+```
+
+Under GitHub Actions, the findings of the first two are also annotations on their lines.
+
+**What is checked** is every JavaScript and TypeScript file a person writes, in any folder: source, tests, scripts,
+templates and fixtures. Files a tool writes are left out in one of two ways: the package's `.gitignore` lists them, as
+it does `dist` or a fixture's built site, or `bunfig.toml` here names them, as it does the files Convex generates.
+The two rules check each TypeScript file with the options of the nearest `tsconfig.json`, whether or not its `include`
+lists the file, and always with `strictNullChecks` and `noUncheckedIndexedAccess` on.
+
+A folder with a `package.json` of its own, such as a fixture or a template, may have dependencies nobody installed, and
+then nothing is known of their types. The rules that need types leave out the files there that import such a dependency, or
+a file that isn't there, and the audit names the folder and what is missing. Install its dependencies before the audit to
+have those files checked too. Everything else still applies to them. A file that can run is never left out, so a
+`package.json` can't hide a package's own source. The audit fails, naming the file, on one there that isn't valid code.
+
+**To format a package**, run this in its folder. The audit prints the command when a file needs it:
+
+```sh
+BUN_BE_BUN=1 node_modules/.bin/jive-library --config=node_modules/jive-abstract-library/bunfig.toml fmt --no-script --no-config --no-editorconfig
+```
+
+`BUN_BE_BUN=1` makes a compiled command act as the `bun` inside it. With `lint --no-script` in place of `fmt` and what
+follows it, the same command runs `bun lint` alone, without the two rules that need types. Lines are up to 160 characters,
+and every other option is Bun's default (2 spaces, double quotes, semicolons).
+
+**A package can't change these settings.** The audit fails, naming what to delete, on:
+
+- an ESLint, oxlint, Prettier or oxfmt settings, ignore or suppressions file, and an ESLint one in a folder above the
+  package, which Bun reads as well;
+- `eslintConfig`, `eslintIgnore` or `prettier` in `package.json`, or a `patchedDependencies` entry for this package;
+- a `[lint]`, `[fmt]` or `[format]` section in the package's own `bunfig.toml` (its other sections are fine), unless the
+  whole file is a copy of this package's;
+- a code file git tracks that `bun lint` would skip: one `.gitignore` lists, one in a `node_modules` folder, or one
+  named `.min.js`.
+
+An `.editorconfig` and scripts named `lint` or `fmt` may stay: the audit doesn't use them.
+
 ## For abstracts extending this one
 
 Every other abstract builds its CLI from this package's exports in [`src/index.ts`](src/index.ts) rather than
 restating them: `Cli` (the command tree, its help and Tab completion), `makeCicdCommandFactory` (the six hooks' input
 reading, output printing and exit codes), `makeJivePackageJsonSchema` (the fields every Jive package has, plus the
-abstract's own block), `discoverLibrarySchema` and `resolveCopyEntries` (the `library` block narrowed to a package's
+abstract's own block), `OSPlatform` (running processes, and reading the environment and the machine), `discoverLibrarySchema` and `resolveCopyEntries` (the `library` block narrowed to a package's
 files, and the build's check of `copy`, each taking the paths the abstract's own build writes), and the release
 helpers (`releaseVersion`, `planNpmRelease`, `publishPackage`).
+
+**These exports follow the rules above.** What may be absent is an `Option`, and every field of an input is
+required, so a call says what it leaves out. `spawnProcess` has the one input with defaults, which a call
+spreads before the settings that differ:
+
+```ts
+const { exitCode, stdout } = yield* osPlatform.spawnProcess({
+  ...SPAWN_PROCESS_DEFAULTS, // this process's folder and environment, no input, output captured, no time limit
+  command: "git",
+  args: ["status", "--porcelain"],
+  maybeCwd: Option.some(packageDir),
+});
+```
 
 An abstract whose hook does what this package's does, alone or among other steps, runs it with `runLibraryHook(hook)`,
 where `hook` is one of the six names above. An audit that also checks the abstract's own output:
@@ -184,12 +309,15 @@ fails when that hook fails. `bun run jive:cicd:<hook>` puts `jive-library` on PA
 
 ```sh
 bun install
-bun run jive:cicd:audit   # type check and tests
+bun run jive:cicd:audit   # type check, tests, lint and format check
 bun run jive:cicd:build   # dist/base and the platform packages, a local install, then the template step
 ```
 
 This package builds itself from source, then runs `jive-abstraction build-template` from its devDependency on
 `jive-abstract-abstraction`, which turns `src/template/` into the template `jive create library` renders.
+
+The audit lints and formats this package with the `bun` that runs it, which must be 1.5.0 or later. `bun lint` and
+`bun fmt` typed in its folder use the same settings, since `bunfig.toml` is its own.
 
 Run tests and builds on a person's machine with `HOME` set to a scratch folder inside the package (`.scratch/` is
 gitignored): a build's local install sets up Tab completion in the home folder's shell files.

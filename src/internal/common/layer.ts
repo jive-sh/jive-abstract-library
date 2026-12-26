@@ -14,6 +14,7 @@ import { PackageImpl } from "../modules/package/impl";
 import { ShellCompletionImpl } from "../modules/shell-completion/impl";
 import { GitHubActionsPipelineHistoryImpl } from "../modules/pipeline-history/impl";
 import { TestSelectionImpl } from "../modules/test-selection/impl";
+import { SourceChecksImpl } from "../modules/source-checks/impl";
 
 /**
  * Every module this package owns, composed most-dependent first. Commands and daemons are small enough
@@ -21,6 +22,7 @@ import { TestSelectionImpl } from "../modules/test-selection/impl";
  */
 export const layerLive = pipe(
   DeployerImpl.Layer,
+  Layer.provideMerge(SourceChecksImpl.Layer),
   Layer.provideMerge(TestSelectionImpl.Layer),
   Layer.provideMerge(GitHubActionsPipelineHistoryImpl.Layer),
   Layer.provideMerge(JiveCliProvisioningImpl.Layer),

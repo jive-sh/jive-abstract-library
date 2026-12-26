@@ -1,6 +1,6 @@
-import { Effect, Option, Record } from "effect";
+import { Effect, Option } from "effect";
 import type { EffectGen } from "effective-modules";
-import { currentEnvironment } from "../../common/environment";
+import { checkEnvironment } from "../../common/environment";
 import { typeScriptCompilerPath } from "../../common/typescript";
 import { makeCicdCommand } from "../../common/command";
 import { libraryModules, type LibraryModules } from "../../modules";
@@ -14,10 +14,9 @@ export function* typeCheckAndTestChanges(): EffectGen<void, string, AuditModules
   const osPlatform = yield* libraryModules.OSPlatform;
   const rootDir = yield* osPlatform.getCurrentDirectory();
   const { os } = yield* osPlatform.getCurrentPlatform();
-  // The checks get this process's environment without the token the pipeline gives the audit to read its run history.
   const checkSettings = {
     ...SPAWN_PROCESS_DEFAULTS,
-    maybeEnv: Option.some(Record.remove(yield* Effect.sync(currentEnvironment), "GITHUB_TOKEN")),
+    maybeEnv: Option.some(yield* Effect.sync(checkEnvironment)),
     stdout: "inherit",
     stderr: "inherit",
   } as const;
@@ -72,6 +71,9 @@ function* selectTests(): EffectGen<TestSelection, string, AuditModules> {
 
 export const audit = makeCicdCommand(
   "audit",
-  "type-check the package, then run the test files that depend on a file changed since the branch's last passed pipeline run",
-  typeCheckAndTestChanges,
+  "type-check the package, run the test files that depend on a file changed since the branch's last passed pipeline run, then lint it and check its formatting",
+  function* () {
+    yield* typeCheckAndTestChanges();
+    yield* (yield* libraryModules.SourceChecks).checkSource();
+  },
 );

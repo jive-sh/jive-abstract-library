@@ -12,6 +12,7 @@ import type { IJiveServer } from "./jive-server/interface";
 import type { IShellCompletion } from "./shell-completion/interface";
 import type { IPipelineHistory } from "./pipeline-history/interface";
 import type { ITestSelection } from "./test-selection/interface";
+import type { ISourceChecks } from "./source-checks/interface";
 
 export enum LibraryModules {
   OSPlatform = "OSPlatform",
@@ -27,6 +28,7 @@ export enum LibraryModules {
   ShellCompletion = "ShellCompletion",
   PipelineHistory = "PipelineHistory",
   TestSelection = "TestSelection",
+  SourceChecks = "SourceChecks",
 }
 
 export const libraryModules = interfaces<LibraryModules, {
@@ -43,4 +45,5 @@ export const libraryModules = interfaces<LibraryModules, {
   ShellCompletion: IShellCompletion;
   PipelineHistory: IPipelineHistory;
   TestSelection: ITestSelection;
+  SourceChecks: ISourceChecks;
 }>(LibraryModules);

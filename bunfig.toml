@@ -1,0 +1,73 @@
+# The lint and format settings every package built with jive-abstract-library is audited with, this one included.
+# `jive-library cicd audit` runs `bun lint` and `bun fmt` with this file and refuses a package that has settings of its own.
+#
+# Both read a package's JavaScript and TypeScript, wherever it is in the package: source, tests and scripts. Bun leaves out
+# node_modules and what .gitignore lists, such as dist. `ignorePatterns` leaves out the files Convex generates.
+
+[lint]
+ignorePatterns = ["**/_generated/api.*", "**/_generated/component.*", "**/_generated/dataModel.*", "**/_generated/server.*"]
+inlineConfig = false # a comment can't turn a rule off
+maxWarnings = 0 # a warning fails the audit too
+
+# Bun's default rules are on. These change them or add to them.
+[lint.rules]
+"require-yield" = "off" # an Effect generator may have nothing to yield
+"@typescript-eslint/ban-ts-comment" = "off" # the @ts- pattern below also refuses one that gives a reason
+"@typescript-eslint/no-empty-object-type" = ["error", { allowInterfaces = "with-single-extends", allowObjectTypes = "always" }] # {} is refused below
+# Null and undefined can hide behind any, which a type check reads as every type. These need types, which Bun works out itself.
+# no-unsafe-return is off: it reports `Effect.gen(() => generator)`, since an Effect generator takes any back from its yields.
+"@typescript-eslint/no-unsafe-argument" = "error"
+"@typescript-eslint/no-unsafe-assignment" = "error"
+"@typescript-eslint/no-unsafe-call" = "error"
+"@typescript-eslint/no-unsafe-member-access" = "error"
+"bun/no-restricted-text" = ["error", { patterns = [
+  { pattern = "(?:^|\\n)[\\s/*]*@ts-(?:ignore|expect-error|nocheck)\\b", message = "Comments that hide type errors are banned: fix the type, or decode the value with Effect's Schema.", in = ["comments"] },
+  { pattern = "(?:eslint|oxlint|biome|tslint)-(?:disable|enable|ignore)|\\beslint\\s+[\\w@/-]+\\s*:", message = "Comments that hide lint findings are banned: fix the code.", in = ["comments"] },
+  { pattern = "(?:^|\\n)[\\s/*]*prettier-ignore\\b", message = "Comments that hide code from the formatter are banned: let it format the code.", in = ["comments"] },
+] }]
+"no-restricted-syntax" = ["error",
+  { selector = "Literal[raw='null']", message = "null is banned: use Option.none(), or Option.fromNullishOr(value) on a value a library returns." },
+  { selector = "TSNullKeyword", message = "null is banned in types: use Option.Option<T>." },
+  { selector = "Identifier[name='undefined']", message = "undefined is banned: use Option.none(), or Option.fromNullishOr(value) on a value a library returns." },
+  { selector = "TSUndefinedKeyword", message = "undefined is banned in types: use Option.Option<T>." },
+  { selector = "UnaryExpression[operator='void']", message = "void makes undefined: use Option.none() for no value, or Effect.asVoid to drop a result." },
+  { selector = "TSPropertySignature[optional=true]", message = "Optional properties are banned: make it required, with type Option.Option<T>." },
+  { selector = "PropertyDefinition[optional=true]", message = "Optional properties are banned: make it required, with type Option.Option<T>." },
+  { selector = "TSMethodSignature[optional=true]", message = "Optional methods are banned: make it a required property, with type Option.Option<T>." },
+  { selector = "TSNamedTupleMember[optional=true]", message = "Optional tuple members are banned: make it required, with type Option.Option<T>." },
+  { selector = "TSOptionalType", message = "Optional tuple members are banned: make it required, with type Option.Option<T>." },
+  { selector = "TSMappedType[optional=true], TSMappedType[optional='+']", message = "Optional mapped types are banned: map each property to Option.Option<T>." },
+  { selector = "Identifier[optional=true]", message = "Optional parameters are banned: take an Option.Option<T>, or give the parameter a default value." },
+  { selector = "RestElement TSUnionType > TSTupleType[elementTypes.length=0], RestElement TSUnionType > TSTypeOperator > TSTupleType[elementTypes.length=0]", message = "A rest parameter that may be empty is an optional parameter: take an Option.Option<T>, or give the parameter a default value." },
+  { selector = "TSTypeReference[typeName.name='Partial']", message = "Partial makes every property optional: declare each property as Option.Option<T>." },
+  { selector = "ChainExpression", message = "?. is banned: use Option.map or Option.flatMap." },
+  { selector = "LogicalExpression[operator='??']", message = "?? is banned: use Option.getOrElse." },
+  { selector = "AssignmentExpression[operator='??=']", message = "??= is banned: use Option.getOrElse." },
+  { selector = "TSNonNullExpression", message = "! is banned: use Option.fromNullishOr(value) and say what happens for none with Option.match." },
+  { selector = "TSAsExpression:not([typeAnnotation.typeName.name='const'])", message = "Casts are banned, except as const: fix the type, or decode the value with Effect's Schema." },
+  { selector = "TSTypeAssertion:not([typeAnnotation.typeName.name='const'])", message = "Casts are banned, except as const: fix the type, or decode the value with Effect's Schema." },
+  { selector = "TSTypeLiteral[members.length=0]:not(TSIntersectionType > TSTypeLiteral):not(TSTypeReference:matches([typeName.name='TaggedEnum'], [typeName.right.name='TaggedEnum']) > TSTypeParameterInstantiation > TSTypeLiteral > TSPropertySignature > TSTypeAnnotation > TSTypeLiteral)", message = "{} accepts every value but null and undefined: name the properties, or use Record<string, never> for none." },
+  { selector = "BinaryExpression[left.operator='typeof'][right.value='undefined']", message = "Comparing with undefined is banned: use Option.isNone." },
+  { selector = "BinaryExpression[right.operator='typeof'][left.value='undefined']", message = "Comparing with undefined is banned: use Option.isNone." },
+]
+
+# bun:test types expect.objectContaining(…) and the other matchers any, so a test may pass one on. Reading from an any or calling
+# it is refused there too.
+[[lint.overrides]]
+files = ["*.{test,spec}.{ts,tsx,js,jsx}"]
+rules = { "@typescript-eslint/no-unsafe-argument" = "off", "@typescript-eslint/no-unsafe-assignment" = "off" }
+
+# Bun's defaults except the width, which is the one that changes the fewest lines of Jive's own packages. The defaults are
+# written out so that no other settings file can change them.
+[fmt]
+ignorePatterns = [
+  "*", "!*/", "!*.ts", "!*.tsx", "!*.mts", "!*.cts", "!*.js", "!*.jsx", "!*.mjs", "!*.cjs", # only what `bun lint` reads
+  "**/_generated/api.*", "**/_generated/component.*", "**/_generated/dataModel.*", "**/_generated/server.*",
+]
+printWidth = 160
+tabWidth = 2
+useTabs = false
+semi = true
+singleQuote = false
+trailingComma = "all"
+endOfLine = "lf"

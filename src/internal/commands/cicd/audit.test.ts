@@ -1,12 +1,12 @@
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { Array as Arr, Option, Record, pipe } from "effect";
-import { CLI_CMD_NAME, NODE_MODULES_DIR, OUTDIR } from "../../common/constants";
+import { Array as Arr, Option, pipe } from "effect";
+import { BIN_DIR, BUNFIG_FILE, CLI_CMD_NAME, NODE_MODULES_DIR, OUTDIR } from "../../common/constants";
 import { currentEnvironment } from "../../common/environment";
 import { platformBinaryFile } from "../../modules/builder/impl";
-import { PLATFORMS } from "../../modules/builder/interface";
+import { BASE_PACKAGE_DIR, PLATFORMS } from "../../modules/builder/interface";
 
 const PACKAGE_ROOT = resolve(import.meta.dir, "../../../..");
 const ENTRYPOINT = resolve(PACKAGE_ROOT, "src/entrypoints/jive-library.ts");
@@ -66,8 +66,8 @@ function makePackage(): { readonly dir: string; readonly firstCommit: string } {
   }));
   writeFileSync(join(dir, "src", "a.ts"), "export const a: number = 1;\n");
   writeFileSync(join(dir, "src", "b.ts"), "export const b: number = 2;\n");
-  writeFileSync(join(dir, "src", "a.test.ts"), `import { expect, test } from "bun:test";\nimport { a } from "./a";\ntest("a is positive", () => { expect(a).toBeGreaterThan(0); });\n`);
-  writeFileSync(join(dir, "src", "b.test.ts"), `import { expect, test } from "bun:test";\nimport { b } from "./b";\ntest("b is positive", () => { expect(b).toBeGreaterThan(0); });\n`);
+  writeFileSync(join(dir, "src", "a.test.ts"), `import { expect, test } from "bun:test";\nimport { a } from "./a";\n\ntest("a is positive", () => {\n  expect(a).toBeGreaterThan(0);\n});\n`);
+  writeFileSync(join(dir, "src", "b.test.ts"), `import { expect, test } from "bun:test";\nimport { b } from "./b";\n\ntest("b is positive", () => {\n  expect(b).toBeGreaterThan(0);\n});\n`);
   git({ cwd: dir, args: ["init", "--quiet"] });
   git({ cwd: dir, args: ["add", "."] });
   git({ cwd: dir, args: ["commit", "--quiet", "-m", "first"] });
@@ -84,7 +84,8 @@ async function audit(input: { readonly dir: string; readonly launch: Launch }) {
     argv0: input.launch.argv0,
     cwd: input.dir,
     env: {
-      ...Record.remove(currentEnvironment(), "GITHUB_TOKEN"),
+      ...currentEnvironment(),
+      GITHUB_TOKEN: "run-token",
       // tsc otherwise leaves a compile cache in the temporary folder.
       NODE_DISABLE_COMPILE_CACHE: "1",
       GITHUB_ACTIONS: "true",
@@ -141,6 +142,16 @@ test("passes a package that has no test files on its type check alone", async ()
   expect(output).toContain("Running every test file");
 }, 60_000);
 
+test("runs the tests without the token it reads the run history with", async () => {
+  const { dir } = makePackage();
+  maybeLastPassedCommit = Option.none();
+  const test = `test("has no token", () => {\n  expect(Object.keys(process.env)).not.toContain("GITHUB_TOKEN");\n});\n`;
+  writeFileSync(join(dir, "src", "token.test.ts"), `import { expect, test } from "bun:test";\n\n${test}`);
+  const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
+  expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+  expect(output).toContain("Ran 3 tests across 3 files.");
+}, 60_000);
+
 test("fails when every test runs and one fails", async () => {
   const { dir } = makePackage();
   maybeLastPassedCommit = Option.none();
@@ -170,11 +181,31 @@ test("fails when a selected test fails", async () => {
   expect(output).toContain("✗ bun test exited 1");
 }, 60_000);
 
+test("lints and checks the formatting when no test depends on a change", async () => {
+  const { dir } = makePackage();
+  maybeLastPassedCommit = Option.some(git({ cwd: dir, args: ["rev-parse", "HEAD"] }));
+  const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
+  expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+  expect(output).toContain("None of the 2 test files depends on a changed file, so no test runs");
+  expect(output).toContain("No problems in 4 files");
+  expect(output).toContain("Running bun fmt");
+}, 60_000);
+
 test.skipIf(Option.isNone(maybeCompiled))("the binary the build compiled, which a consumer runs, runs only the tests a change affects", async () => {
   const { dir, firstCommit } = makePackage();
   maybeLastPassedCommit = Option.some(firstCommit);
+  // Where an install links the command: in the package's bin, beside the settings the audit lints with. In this repo's
+  // .scratch, so it can be linked rather than copied.
+  const scratch = resolve(PACKAGE_ROOT, ".scratch");
+  mkdirSync(scratch, { recursive: true });
+  const installed = mkdtempSync(join(scratch, "audit-test-"));
+  packageDirs.push(installed);
+  const command = join(installed, BIN_DIR, CLI_CMD_NAME);
+  mkdirSync(join(installed, BIN_DIR));
+  linkSync(Option.getOrThrow(maybeCompiled), command);
+  copyFileSync(resolve(PACKAGE_ROOT, OUTDIR, BASE_PACKAGE_DIR, BUNFIG_FILE), join(installed, BUNFIG_FILE));
   // The multi-call binary runs the command it is invoked as.
-  const { output, exitCode } = await audit({ dir, launch: { cmd: [Option.getOrThrow(maybeCompiled), "cicd", "audit"], argv0: CLI_CMD_NAME } });
+  const { output, exitCode } = await audit({ dir, launch: { cmd: [command, "cicd", "audit"], argv0: CLI_CMD_NAME } });
   expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
   expect(output).toContain("Running the 1 of 2 test files that depend on a changed file:\n  src/a.test.ts");
   expect(output).toContain("Ran 1 test across 1 file.");

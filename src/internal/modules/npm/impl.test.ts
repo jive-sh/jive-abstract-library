@@ -185,17 +185,22 @@ describe("ensureAvailable", () => {
 });
 
 describe("publish", () => {
-  const maybeOriginalToken = Option.fromUndefinedOr(process.env["NPM_TOKEN"]);
-  const setToken = (maybeToken: Option.Option<string>) =>
-    Option.match(maybeToken, {
+  const setVariable = (name: string, maybeValue: Option.Option<string>) =>
+    Option.match(maybeValue, {
       onNone: () => {
-        delete process.env["NPM_TOKEN"];
+        delete process.env[name];
       },
-      onSome: (token) => {
-        process.env["NPM_TOKEN"] = token;
+      onSome: (value) => {
+        process.env[name] = value;
       },
     });
-  afterEach(() => setToken(maybeOriginalToken));
+  const setToken = (maybeToken: Option.Option<string>) => setVariable("NPM_TOKEN", maybeToken);
+  const maybeOriginalToken = Option.fromUndefinedOr(process.env["NPM_TOKEN"]);
+  const maybeOriginalTmp = Option.fromUndefinedOr(process.env["TMPDIR"]);
+  afterEach(() => {
+    setToken(maybeOriginalToken);
+    setVariable("TMPDIR", maybeOriginalTmp);
+  });
 
   /**
    * Publishes with npm exiting `exitCode` after `meanwhile` is given the config file's path; returns the outcome, what was
@@ -258,11 +263,8 @@ describe("publish", () => {
 
   test("deletes the token's file when writing it failed, and publishes nothing", async () => {
     setToken(Option.some("secret"));
-    const originalTmp = Option.getOrThrow(Option.fromUndefinedOr(process.env["TMPDIR"]));
-    process.env["TMPDIR"] = join(scratch, "not-there");
-    const { result, logs, argv } = await publish(0).finally(() => {
-      process.env["TMPDIR"] = originalTmp;
-    });
+    setVariable("TMPDIR", Option.some(join(scratch, "not-there")));
+    const { result, logs, argv } = await publish(0);
     expect(result).toEqual(Result.fail(expect.stringMatching(new RegExp(`^Cannot write ${join(scratch, "not-there")}/jive-npmrc-`))));
     expect({ logs, argv }).toEqual({ logs: [], argv: [] });
   });

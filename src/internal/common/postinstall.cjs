@@ -35,7 +35,10 @@ const {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
+  truncateSync,
   writeFileSync,
+  writeSync,
 } = require("fs");
 const { createHash } = require("crypto");
 const { homedir, userInfo } = require("os");
@@ -62,6 +65,12 @@ const DAEMON_ID_PREFIX = "jive-daemon";
 const DAEMON_HOME_DIR = ".jive";
 const DAEMON_REGISTRY_SUBDIR = "daemons";
 const DAEMON_LOG_SUBDIR = "logs";
+/** Maximum size of a daemon's active log file before copy-truncate rotation (10 MiB). */
+const DAEMON_LOG_MAX_BYTES = 10 * 1024 * 1024;
+/** Number of rotated generations kept beside `<id>.log` (`<id>.log.1` .. `<id>.log.N`). */
+const DAEMON_LOG_MAX_FILES = 3;
+const LOG_ROTATE_CHUNK_BYTES = 1024 * 1024;
+const DEFAULT_LOG_MODE = 0o644;
 
 /**
  * Tells this script to link the commands and stop, leaving daemons unregistered.
@@ -586,6 +595,138 @@ function registrationIsCurrent(input) {
   );
 }
 
+/** Parses the positive generation number of a rotated log sibling (`<base>.1`, `<base>.2`, ...). */
+function rotatedGeneration(fileName, baseLogName) {
+  const prefix = `${baseLogName}.`;
+  if (!fileName.startsWith(prefix)) return { matched: false };
+  const suffix = fileName.slice(prefix.length);
+  if (!/^[1-9]\d*$/.test(suffix)) return { matched: false };
+  return { matched: true, generation: Number(suffix) };
+}
+
+/** Copies the last `bytesToCopy` bytes of `logPath` into `tempPath` in fixed-size chunks. */
+function copyLogTail(input) {
+  const { logPath, tempPath, startOffset, bytesToCopy, mode } = input;
+  const srcFd = openSync(logPath, "r");
+  try {
+    const dstFd = openSync(tempPath, "w", mode);
+    try {
+      const buffer = Buffer.alloc(Math.min(LOG_ROTATE_CHUNK_BYTES, Math.max(1, bytesToCopy)));
+      let position = startOffset;
+      let remaining = bytesToCopy;
+      while (remaining > 0) {
+        const toRead = Math.min(buffer.length, remaining);
+        const bytesRead = readSync(srcFd, buffer, 0, toRead, position);
+        if (bytesRead <= 0) break;
+        let written = 0;
+        while (written < bytesRead) {
+          written += writeSync(dstFd, buffer, written, bytesRead - written);
+        }
+        position += bytesRead;
+        remaining -= bytesRead;
+      }
+    } finally {
+      closeSync(dstFd);
+    }
+  } finally {
+    closeSync(srcFd);
+  }
+  try {
+    chmodSync(tempPath, mode);
+  } catch {
+    // Windows and some filesystems do not support POSIX mode bits.
+  }
+}
+
+/**
+ * Rotates a daemon log file in place (copy-truncate) when its size reaches `maxBytes`, keeping up to `maxFiles`
+ * rotated generations (`<logPath>.1` .. `<logPath>.<maxFiles>`). Non-fatal: a failure is reported and never stops
+ * installation or daemon startup.
+ */
+function rotateLogFile(input) {
+  const { logPath, maxBytes, maxFiles } = input;
+  if (maxBytes <= 0 || !existsSync(logPath)) return false;
+
+  try {
+    const stats = statSync(logPath);
+    if (!stats.isFile() || stats.size < maxBytes) return false;
+
+    const dir = dirname(logPath);
+    const base = basename(logPath);
+    const keepCount = Math.max(0, Math.floor(maxFiles));
+    const mode = stats.mode & 0o777 || DEFAULT_LOG_MODE;
+
+    for (const entry of readdirSync(dir)) {
+      const parsed = rotatedGeneration(entry, base);
+      if (parsed.matched && parsed.generation >= keepCount) {
+        rmSync(join(dir, entry), { force: true });
+      }
+    }
+
+    if (keepCount === 0) {
+      truncateSync(logPath, 0);
+      return true;
+    }
+
+    const startOffset = stats.size > maxBytes ? stats.size - maxBytes : 0;
+    const bytesToCopy = stats.size - startOffset;
+    const tempPath = `${logPath}.1.${process.pid}.${Date.now()}.tmp`;
+    rmSync(tempPath, { force: true });
+
+    try {
+      copyLogTail({ logPath, tempPath, startOffset, bytesToCopy, mode });
+      for (let generation = keepCount - 1; generation >= 1; generation -= 1) {
+        const from = `${logPath}.${generation}`;
+        if (!existsSync(from)) continue;
+        const to = `${logPath}.${generation + 1}`;
+        rmSync(to, { force: true });
+        renameSync(from, to);
+      }
+      const firstBackup = `${logPath}.1`;
+      rmSync(firstBackup, { force: true });
+      renameSync(tempPath, firstBackup);
+      truncateSync(logPath, 0);
+    } finally {
+      rmSync(tempPath, { force: true });
+    }
+    return true;
+  } catch (error) {
+    console.error(`  Could not rotate daemon log ${logPath}: ${reasonOf(error)}`);
+    return false;
+  }
+}
+
+/** Removes a daemon's canonical log file and every rotated generation (`<logPath>.<n>`), non-fatally. */
+function removeDaemonLogs(record) {
+  const logPath =
+    typeof record.logPath === "string" && record.logPath !== ""
+      ? record.logPath
+      : typeof record.id === "string" && record.id !== ""
+        ? join(logDir(), `${record.id}.log`)
+        : "";
+  if (logPath === "") return;
+
+  const dir = dirname(logPath);
+  const base = basename(logPath);
+  const targets = [logPath];
+  if (existsSync(dir)) {
+    try {
+      for (const entry of readdirSync(dir)) {
+        if (rotatedGeneration(entry, base).matched) targets.push(join(dir, entry));
+      }
+    } catch (error) {
+      console.error(`  Could not list rotated logs beside ${logPath}: ${reasonOf(error)}`);
+    }
+  }
+  for (const target of targets) {
+    try {
+      rmSync(target, { force: true });
+    } catch (error) {
+      console.error(`  Could not remove daemon log ${target}: ${reasonOf(error)}`);
+    }
+  }
+}
+
 function removeRegistration(record, reason) {
   console.log(`Removing daemon ${record.id} (${reason})`);
   if (record.unregister.length > 0) {
@@ -594,6 +735,7 @@ function removeRegistration(record, reason) {
   for (const file of record.files) {
     rmSync(file, { force: true });
   }
+  removeDaemonLogs(record);
 }
 
 /**
@@ -608,7 +750,7 @@ function removeRegistration(record, reason) {
  * this copy's, except where the copy itself has been deleted.
  */
 function pruneRemovedDaemons(pkg, currentIds) {
-  for (const entry of registeredFiles()) {
+  for (const entry of registeredFiles().entries) {
     if (!entry.endsWith(".json")) continue;
     const path = join(registryDir(), entry);
     const read = readRecord(path);
@@ -623,6 +765,51 @@ function pruneRemovedDaemons(pkg, currentIds) {
   }
 }
 
+/**
+ * Removes orphaned log files in `~/.jive/logs/` belonging to this package whose daemon id has no registration record
+ * (such as stale logs left behind by an older installer before log cleanup existed), leaving active registrations' logs,
+ * other packages' logs, and unrelated files untouched.
+ */
+function pruneStaleLogsForPackage(pkg, currentIds) {
+  const logsDirectory = logDir();
+  if (!existsSync(logsDirectory)) return;
+
+  const registered = registeredFiles();
+  if (!registered.readable) return;
+
+  const activeIds = new Set(currentIds);
+  for (const entry of registered.entries) {
+    if (entry.endsWith(".json")) activeIds.add(entry.slice(0, -".json".length));
+  }
+
+  const [scope, packageName] = packageSegments(pkg.name);
+  const prefix = `${DAEMON_ID_PREFIX}.${scope}.${packageName}.`;
+  let logEntries;
+  try {
+    logEntries = readdirSync(logsDirectory);
+  } catch (error) {
+    console.error(`  Could not list ${logsDirectory} to clean stale logs: ${reasonOf(error)}`);
+    return;
+  }
+
+  for (const entry of logEntries) {
+    if (!entry.startsWith(prefix)) continue;
+    const remainder = entry.slice(prefix.length);
+    const suffixMatch = remainder.match(/^([A-Za-z0-9-]+\.[0-9a-f]{10})\.log(?:\.\d+)?$/);
+    if (!suffixMatch) continue;
+
+    const id = `${prefix}${suffixMatch[1]}`;
+    if (activeIds.has(id)) continue;
+
+    const fullPath = join(logsDirectory, entry);
+    try {
+      if (statSync(fullPath).isFile()) rmSync(fullPath, { force: true });
+    } catch (error) {
+      console.error(`  Could not remove stale daemon log ${fullPath}: ${reasonOf(error)}`);
+    }
+  }
+}
+
 /** Whether a registration of this package should no longer exist: `{ remove: false }` or `{ remove: true, reason }`. */
 function pruning(pkg, currentIds, record) {
   if (!pkg.daemons.includes(record.name)) return { remove: true, reason: `no longer part of ${pkg.name}` };
@@ -633,12 +820,12 @@ function pruning(pkg, currentIds, record) {
 
 /** The files in the registry, none before the first daemon on this machine is registered. */
 function registeredFiles() {
-  if (!existsSync(registryDir())) return [];
+  if (!existsSync(registryDir())) return { readable: true, entries: [] };
   try {
-    return readdirSync(registryDir());
+    return { readable: true, entries: readdirSync(registryDir()) };
   } catch (error) {
     console.error(`Cannot list ${registryDir()}, so any daemon this install no longer has stays registered: ${reasonOf(error)}`);
-    return [];
+    return { readable: false, entries: [] };
   }
 }
 
@@ -658,10 +845,9 @@ function registerDaemons(pkg, repairOnly) {
   // copy registered earlier, or one such install would leave them starting at every login forever. Before the early
   // return below, too: a version that drops its last daemon still has to take the previous version's registration away,
   // and the record carries everything undoing it needs.
-  pruneRemovedDaemons(
-    pkg,
-    names.map((name) => daemonId(pkg, name)),
-  );
+  const currentIds = names.map((name) => daemonId(pkg, name));
+  pruneRemovedDaemons(pkg, currentIds);
+  pruneStaleLogsForPackage(pkg, currentIds);
   if (skip.skipped) {
     if (pkg.daemons.length > 0) console.log(`${skip.why}: not registering ${pkg.daemons.join(", ")}`);
     return;
@@ -693,6 +879,7 @@ function registerDaemons(pkg, repairOnly) {
     // it is not running. The record is left as it is too, since it still describes the running daemon.
     if (registrationIsCurrent({ previous, registration, executableDigest })) {
       console.log(`Keeping daemon ${id} (${name} from ${pkg.name}): its unit file and executable are unchanged`);
+      rotateLogFile({ logPath, maxBytes: DAEMON_LOG_MAX_BYTES, maxFiles: DAEMON_LOG_MAX_FILES });
       if (!registration.keepRunning()) {
         console.error(`  ${id} is registered but could not be started; it will start at your next login`);
       }
@@ -701,6 +888,8 @@ function registerDaemons(pkg, repairOnly) {
 
     if (previous.state === "unreadable") console.error(`Replacing ${path}, which could not be read: ${previous.reason}`);
     console.log(`${previous.state === "read" ? "Replacing existing" : "Creating"} daemon ${id}` + ` (${name} from ${pkg.name}) in ${workingDirectory}`);
+
+    rotateLogFile({ logPath, maxBytes: DAEMON_LOG_MAX_BYTES, maxFiles: DAEMON_LOG_MAX_FILES });
 
     // The unit file goes down first, then the record, whole, before the unit is loaded, because loading it starts the
     // daemon, and the first thing the daemon does is read this file to find out how it was registered. Whole, so an
@@ -756,11 +945,14 @@ function setUp(input) {
   if (input.setUpCompletion) setUpMissingCompletion(pkg);
 }
 
-// What a command's launcher in bin/ uses.
+// What a command's launcher in bin/ uses, plus log rotation helpers tested for parity with the library.
 module.exports = {
   COMPLETION_FLAGS,
+  DAEMON_LOG_MAX_BYTES,
+  DAEMON_LOG_MAX_FILES,
   commandTarget,
   commandsAreCurrent,
+  rotateLogFile,
   setUp,
 };
 

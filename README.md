@@ -124,6 +124,17 @@ Every field is required: the schema is how an author finds out what can be confi
   executable it runs, differs from what is registered. An upgrade of the package changes the executable, so it
   restarts the daemon on the new version. Any other install leaves a running daemon alone, and starts it only if the
   service manager no longer runs it.
+  - **Bounded daemon log rotation**: each daemon logs to `~/.jive/logs/<daemon-id>.log` in append mode across macOS,
+    Linux and Windows. Once that file reaches 10 MiB, copy-truncate rotation moves at most the last 10 MiB into
+    `<daemon-id>.log.1`, shifts existing backups up to 3 rotated generations (`.log.1` through `.log.3`, capping each
+    daemon at ~40 MiB total), preserves file permissions, and truncates `<daemon-id>.log` in place so a long-running
+    daemon's open descriptor resumes at offset 0 without restarting. Rotation runs on startup and periodically inside
+    `exitWhenUninstalled()`, as well as during install/upgrade in `postinstall.cjs`, and rotation errors are non-fatal.
+  - **Stale daemon log cleanup**: when a daemon registration is removed, replaced, or uninstalled (in `postinstall.cjs`
+    or `exitWhenUninstalled()`), its `<daemon-id>.log` and rotated `<daemon-id>.log.*` files are deleted. Running
+    `repairDaemonRecords` (as `jive daemons` does) and reinstalling a package also prune orphaned daemon log files
+    under `~/.jive/logs/` whose daemon ID is no longer registered, leaving active daemon logs and unrelated files (such
+    as `upgrades/`) untouched.
 - **`copy`**: the files and folders, by path from the package root, that the build copies verbatim into the published
   package and adds to its `files` and `exports` (a file as `"./<path>"`, a folder as `"./<path>/*"`). A README or
   LICENSE ships only when `copy` lists it. Anything the build generates or manages can't be listed: `package.json`,

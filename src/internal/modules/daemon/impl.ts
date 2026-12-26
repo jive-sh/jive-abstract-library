@@ -1,13 +1,14 @@
 import { Array as Arr, Effect, FileSystem, Option, Result, Schema, SchemaIssue, pipe } from "effect";
 import { effunct, implementing, type EffectGen } from "effective-modules";
 import { resolve } from "node:path";
-import { DAEMON_HOME_DIR, DAEMON_REGISTRY_SUBDIR } from "../../common/constants";
+import { DAEMON_HOME_DIR, DAEMON_LOG_MAX_BYTES, DAEMON_LOG_MAX_FILES, DAEMON_LOG_SUBDIR, DAEMON_REGISTRY_SUBDIR } from "../../common/constants";
 import { ifPresent } from "../../common/if-present";
 import { namedGroups } from "../../common/named-groups";
 import { discoverDaemonNames } from "../../public/daemons";
 import { libraryModules } from "../index";
 import { SPAWN_PROCESS_DEFAULTS, type IOSPlatform } from "../os-platform/interface";
 import type { DaemonRegistration, DaemonStatus, IDaemon } from "./interface";
+import { pruneStaleDaemonLogs, removeDaemonLogFiles, rotateDaemonLog } from "./log-files";
 
 export class DaemonImpl extends implementing(libraryModules.Daemon).uses(libraryModules.OSPlatform, FileSystem.FileSystem) implements IDaemon {
   *discoverNames(rootDir: string): EffectGen<ReadonlyArray<string>, string> {
@@ -53,8 +54,15 @@ export class DaemonImpl extends implementing(libraryModules.Daemon).uses(library
 
   *repairBrokenRecords(): EffectGen<void, string> {
     const fs = this.getDependency(FileSystem.FileSystem);
+    const activeIds = new Set<string>();
+    const activeLogPaths = new Set<string>();
     for (const { path, text } of yield* this.readRecords()) {
-      if (Result.isSuccess(Schema.decodeUnknownResult(RecordedRegistration)(text))) continue;
+      const decoded = Schema.decodeUnknownResult(RecordedRegistration)(text);
+      if (Result.isSuccess(decoded)) {
+        activeIds.add(decoded.success.id);
+        activeLogPaths.add(resolve(decoded.success.logPath));
+        continue;
+      }
       yield* this.fsOp(fs.remove(path, { force: true }));
 
       const maybeRecorded = Schema.decodeUnknownOption(RecordedPackage)(text);
@@ -75,6 +83,8 @@ export class DaemonImpl extends implementing(libraryModules.Daemon).uses(library
         `Removed ${path}: it was not a complete daemon registration. Reinstall ${packageName} (installed at ${packageDir})` + " to register its daemon again.",
       );
     }
+
+    yield* Effect.provideService(effunct(pruneStaleDaemonLogs)({ logDir: yield* this.logDir(), activeIds, activeLogPaths }), FileSystem.FileSystem, fs);
   }
 
   /** Every `.json` record in the registry, sorted by file name, as text. */
@@ -129,6 +139,7 @@ export class DaemonImpl extends implementing(libraryModules.Daemon).uses(library
     for (const file of registration.files) {
       yield* this.fsOp(fs.remove(file, { force: true }));
     }
+    yield* Effect.provideService(effunct(removeDaemonLogFiles)(registration.logPath), FileSystem.FileSystem, fs);
     yield* Effect.log(`Removed daemon ${registration.id}`);
 
     if (Arr.isReadonlyArrayNonEmpty(registration.unregister)) {
@@ -141,8 +152,24 @@ export class DaemonImpl extends implementing(libraryModules.Daemon).uses(library
     }
   }
 
+  *rotateLog(registration: DaemonRegistration): EffectGen<boolean, string> {
+    return yield* Effect.provideService(
+      effunct(rotateDaemonLog)({
+        logPath: registration.logPath,
+        maxBytes: DAEMON_LOG_MAX_BYTES,
+        maxFiles: DAEMON_LOG_MAX_FILES,
+      }),
+      FileSystem.FileSystem,
+      this.getDependency(FileSystem.FileSystem),
+    );
+  }
+
   private *registryDir(): EffectGen<string, string> {
     return resolve(yield* this.dependencies.OSPlatform.getHomeDirectory(), DAEMON_HOME_DIR, DAEMON_REGISTRY_SUBDIR);
+  }
+
+  private *logDir(): EffectGen<string, string> {
+    return resolve(yield* this.dependencies.OSPlatform.getHomeDirectory(), DAEMON_HOME_DIR, DAEMON_LOG_SUBDIR);
   }
 
   private fsOp<A>(effect: Effect.Effect<A, { readonly message: string }>): Effect.Effect<A, string> {

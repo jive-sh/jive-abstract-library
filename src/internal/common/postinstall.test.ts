@@ -15,6 +15,8 @@ import {
   BIN_DIR,
   DAEMON_HOME_DIR,
   DAEMON_ID_PREFIX,
+  DAEMON_LOG_MAX_BYTES,
+  DAEMON_LOG_MAX_FILES,
   DAEMON_LOG_SUBDIR,
   DAEMON_REGISTRY_SUBDIR,
   MULTI_CALL_BINARY,
@@ -338,12 +340,16 @@ describe.skipIf(Option.isNone(maybeServiceManager))("postinstall.cjs", () => {
     const { installScript, binary, launcher } = install({ ...PLAIN, completionCommands: ["demo"], daemons: ["demo-daemon"] });
     const { env, calls, records } = scratchHome();
     expect(run({ ...HERE, cmd: ["node", installScript], env }).status).toBe(0);
-    expect(records()).toHaveLength(1);
+    const record = readRecord(only(records()));
+    writeFileSync(record.logPath, "active\n");
+    writeFileSync(`${record.logPath}.1`, "rotated\n");
 
     const repair = run({ ...HERE, cmd: ["node", installScript, REPAIR_ONLY_FLAG], env });
     expect(repair.status).toBe(0);
     expect(repair.stdout).toContain(`${REPAIR_ONLY_FLAG} was passed: not registering demo-daemon`);
     expect(records()).toEqual([]);
+    expect(existsSync(record.logPath)).toBe(false);
+    expect(existsSync(`${record.logPath}.1`)).toBe(false);
     expect(sameFile(launcher("demo"), binary(reported))).toBe(true);
     // Completion was set up by the first run only.
     expect(calls()).toEqual([`demo ${SET_UP_MISSING_COMPLETION_FLAG}`]);
@@ -637,6 +643,119 @@ describe.skipIf(process.platform === "win32").each([
     expect(machine.serviceManagerCalls().length).toBeGreaterThan(callsBefore);
     expect(machine.events()).toEqual([`start ${record.unit}`]);
   }, 60_000);
+
+  test("removes a daemon's log and rotated logs when the daemon is removed or a previous copy's directory is gone, without touching active or other packages' logs", () => {
+    const { pkg, machine, runInstall, record } = installed();
+    const logDirectory = join(machine.home, DAEMON_HOME_DIR, DAEMON_LOG_SUBDIR);
+    const registryDirectory = join(machine.home, DAEMON_HOME_DIR, DAEMON_REGISTRY_SUBDIR);
+    mkdirSync(join(logDirectory, "upgrades"), { recursive: true });
+    const replacedId = `${DAEMON_ID_PREFIX}.test.demo.demo-daemon.aaaaaaaaaa`;
+    const orphanedId = `${DAEMON_ID_PREFIX}.test.demo.demo-daemon.ee153f0f71`;
+    const otherPkgId = `${DAEMON_ID_PREFIX}.test.other.other-daemon.1111111111`;
+    const deletedPackageDir = join(machine.home, "deleted-copy");
+    const replacedLog = join(logDirectory, `${replacedId}.log`);
+    writeFileSync(
+      join(registryDirectory, `${replacedId}.json`),
+      JSON.stringify({
+        ...record,
+        id: replacedId,
+        packageDir: deletedPackageDir,
+        logPath: replacedLog,
+        files: [join(registryDirectory, `${replacedId}.json`)],
+        unregister: [],
+      }),
+    );
+
+    const activeLog = record.logPath;
+    for (const file of [
+      activeLog,
+      `${activeLog}.1`,
+      replacedLog,
+      `${replacedLog}.1`,
+      `${replacedLog}.2`,
+      join(logDirectory, `${orphanedId}.log`),
+      join(logDirectory, `${orphanedId}.log.1`),
+      join(logDirectory, `${otherPkgId}.log`),
+      join(logDirectory, "jive-daemon.restart-20261210.log"),
+    ]) {
+      writeFileSync(file, "log-data\n");
+    }
+
+    // Reinstall prunes both the deleted copy's registration+logs and the already-orphaned logs for this package.
+    expect(runInstall()).toMatchObject({ status: 0, stderr: "" });
+    expect(readdirSync(logDirectory).sort()).toEqual([
+      "jive-daemon.restart-20261210.log",
+      `${record.id}.log`,
+      `${record.id}.log.1`,
+      `${otherPkgId}.log`,
+      "upgrades",
+    ]);
+
+    // Removing the daemon from the package deletes its log and rotated backups, leaving other packages' logs untouched.
+    const manifestPath = join(pkg.base, "package.json");
+    const manifest = Schema.decodeUnknownSync(PublishedManifest)(readFileSync(manifestPath, "utf8"));
+    writeFileSync(manifestPath, JSON.stringify({ ...manifest, jive: { daemons: [], completionCommands: [] } }));
+    expect(runInstall()).toMatchObject({ status: 0, stderr: "" });
+    expect(readdirSync(logDirectory).sort()).toEqual(["jive-daemon.restart-20261210.log", `${otherPkgId}.log`, "upgrades"]);
+  });
+
+  test("rotates an oversized daemon log in place during install while preserving the canonical path", () => {
+    const { runInstall, record } = installed();
+    writeFileSync(record.logPath, Buffer.alloc(DAEMON_LOG_MAX_BYTES + 128, "a"));
+    const inodeBefore = statSync(record.logPath).ino;
+
+    const second = runInstall();
+    expect({ status: second.status, stderr: second.stderr }).toEqual({ status: 0, stderr: "" });
+    expect(statSync(record.logPath).ino).toBe(inodeBefore);
+    expect(statSync(record.logPath).size).toBe(0);
+    expect(statSync(`${record.logPath}.1`).size).toBe(DAEMON_LOG_MAX_BYTES);
+  });
+});
+
+describe.skipIf(process.platform === "win32")("postinstall.cjs log rotation helper parity and behavior", () => {
+  const runHelper = (script: string) => {
+    const postinstallPath = join(import.meta.dir, "postinstall.cjs");
+    return run({
+      ...HERE,
+      cmd: ["node", "-e", `const postinstall = require(${JSON.stringify(postinstallPath)});\n${script}`],
+    });
+  };
+
+  test("shares the same log rotation constants as constants.ts", () => {
+    const result = runHelper("console.log(JSON.stringify({ maxBytes: postinstall.DAEMON_LOG_MAX_BYTES, maxFiles: postinstall.DAEMON_LOG_MAX_FILES }));");
+    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: "" });
+    expect(Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Struct({ maxBytes: Schema.Number, maxFiles: Schema.Number })))(result.stdout)).toEqual({
+      maxBytes: DAEMON_LOG_MAX_BYTES,
+      maxFiles: DAEMON_LOG_MAX_FILES,
+    });
+  });
+
+  test("rotates bounded generations and fails non-fatally when the log directory is read-only", () => {
+    const dir = mkdtempSync(join(scratch, "postinstall-rotate-"));
+    const logPath = join(dir, "demo.log");
+    writeFileSync(logPath, "x".repeat(128));
+    chmodSync(logPath, 0o600);
+
+    const rotated = runHelper(`console.log(JSON.stringify(postinstall.rotateLogFile({ logPath: ${JSON.stringify(logPath)}, maxBytes: 64, maxFiles: 2 })));`);
+    expect({ status: rotated.status, stderr: rotated.stderr, out: rotated.stdout.trim() }).toEqual({ status: 0, stderr: "", out: "true" });
+    expect(statSync(logPath).size).toBe(0);
+    expect(statSync(logPath).mode & 0o777).toBe(0o600);
+    expect(statSync(`${logPath}.1`).size).toBe(64);
+    expect(statSync(`${logPath}.1`).mode & 0o777).toBe(0o600);
+
+    if (!Option.exists(Option.fromUndefinedOr(process.getuid), (getuid) => getuid() === 0)) {
+      writeFileSync(logPath, "y".repeat(128));
+      chmodSync(dir, 0o555);
+      try {
+        const failed = runHelper(`console.log(JSON.stringify(postinstall.rotateLogFile({ logPath: ${JSON.stringify(logPath)}, maxBytes: 64, maxFiles: 2 })));`);
+        expect(failed.status).toBe(0);
+        expect(failed.stdout.trim()).toBe("false");
+        expect(failed.stderr).toContain(`Could not rotate daemon log ${logPath}`);
+      } finally {
+        chmodSync(dir, 0o755);
+      }
+    }
+  });
 });
 
 test.skipIf(process.platform === "win32")("says why systemd could not reload its units", () => {

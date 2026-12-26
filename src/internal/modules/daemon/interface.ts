@@ -89,8 +89,13 @@ export interface IDaemon {
    */
   status(registration: DaemonRegistration): EffectGen<DaemonStatus, string>;
   /**
-   * Undoes a registration using the record's own instructions, so a daemon whose package has been
-   * uninstalled stops being started at login instead of failing at every login forever.
+   * Undoes a registration using the record's own instructions and deletes its log files, so a daemon whose package
+   * has been uninstalled stops being started at login and leaves no stale logs behind.
    */
   deregister(registration: DaemonRegistration): EffectGen<void, string>;
+  /**
+   * Rotates a daemon's log file in place (copy-truncate) when it reaches the size cap, keeping bounded rotated
+   * generations beside `registration.logPath`. Returns whether rotation occurred.
+   */
+  rotateLog(registration: DaemonRegistration): EffectGen<boolean, string>;
 }

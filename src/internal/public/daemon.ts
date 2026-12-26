@@ -1,11 +1,11 @@
-import { Effect, FileSystem, Layer, Logger, Option, pipe } from "effect";
+import { type Duration, Effect, FileSystem, Layer, Logger, Option, Result, pipe } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { effunct, type EffectGen } from "effective-modules";
 import { stderrLogger } from "../common/logger";
 import type { LibraryModules } from "../modules";
 import { libraryModules } from "../modules";
 import { DaemonImpl } from "../modules/daemon/impl";
-import type { DaemonStatus } from "../modules/daemon/interface";
+import type { DaemonRegistration, DaemonStatus, IDaemon } from "../modules/daemon/interface";
 import { OSPlatformImpl } from "../modules/os-platform/impl";
 
 /**
@@ -27,20 +27,21 @@ const layer = pipe(DaemonImpl.Layer, Layer.provideMerge(OSPlatformImpl.Layer), L
  * Nothing else can do this. `npm uninstall` deletes the package directory; it knows nothing about the
  * launchd agent, systemd unit or scheduled task that points into it, so without this the operating system
  * goes on trying to start a missing executable at every login, forever. The daemon is the last thing in a
- * position to notice, so noticing is part of being one.
+ * position to notice, so noticing is part of being one. While running, it also rotates the daemon's own log file
+ * in place so long-running and restarting daemons stay within bounded disk usage.
  *
  * Fire and forget: it returns immediately, and does nothing at all unless this process was started from a
  * registration. A daemon run by hand has none, and one appearing later would mean a reinstall, which
  * restarts the process anyway — so the check at startup is enough to decide.
  */
 
-/** How often a supervised daemon checks that it still has a reason to exist. */
-const CHECK_INTERVAL = "60 seconds";
+/** How often a supervised daemon checks that it still has a reason to exist and whether its log needs rotation. */
+const CHECK_INTERVAL: Duration.Input = "60 seconds";
 
 export function exitWhenUninstalled(): void {
   Effect.runFork(
     pipe(
-      effunct(supervise)(),
+      effunct(supervise)({ checkInterval: CHECK_INTERVAL, exitProcess: () => process.exit(0) }),
       Effect.provide(layer),
       Effect.provide(Logger.layer([stderrLogger])),
       // A daemon must not die because its own housekeeping failed; its job is whatever else it was started for.
@@ -49,25 +50,42 @@ export function exitWhenUninstalled(): void {
   );
 }
 
-function* supervise(): EffectGen<void, string, LibraryModules.Daemon | FileSystem.FileSystem> {
+/** Runs startup log rotation, then periodically checks executable existence and log rotation. Exported for testing. */
+export function* supervise(input: {
+  readonly checkInterval: Duration.Input;
+  readonly exitProcess: () => void;
+}): EffectGen<void, string, LibraryModules.Daemon | FileSystem.FileSystem> {
   const daemon = yield* libraryModules.Daemon;
   const fs = yield* FileSystem.FileSystem;
-  if (Option.isNone(yield* daemon.currentRegistration())) return;
+  const maybeInitial = yield* daemon.currentRegistration();
+  if (Option.isNone(maybeInitial)) return;
+
+  yield* rotateLogQuietly(daemon, maybeInitial.value);
 
   yield* Effect.forever(
     Effect.gen(function* () {
-      yield* Effect.sleep(CHECK_INTERVAL);
+      yield* Effect.sleep(input.checkInterval);
       const maybeRegistration = yield* daemon.currentRegistration();
       if (Option.isNone(maybeRegistration)) return;
 
-      const executable = maybeRegistration.value.executable;
-      if (yield* Effect.orDie(fs.exists(executable))) return;
+      const registration = maybeRegistration.value;
+      if (!(yield* Effect.orDie(fs.exists(registration.executable)))) {
+        yield* Effect.log(`${registration.executable} no longer exists — removing this daemon's registration`);
+        yield* daemon.deregister(registration);
+        yield* Effect.sync(input.exitProcess);
+        return;
+      }
 
-      yield* Effect.log(`${executable} no longer exists — removing this daemon's registration`);
-      yield* daemon.deregister(maybeRegistration.value);
-      yield* Effect.sync(() => process.exit(0));
+      yield* rotateLogQuietly(daemon, registration);
     }),
   );
+}
+
+function* rotateLogQuietly(daemon: IDaemon, registration: DaemonRegistration): EffectGen<void> {
+  const rotated = yield* Effect.result(effunct(daemon.rotateLog.bind(daemon))(registration));
+  if (Result.isFailure(rotated)) {
+    yield* Effect.logWarning(`Could not rotate daemon log ${registration.logPath}: ${rotated.failure}`);
+  }
 }
 
 /**
@@ -82,7 +100,8 @@ export const daemonStatuses: Effect.Effect<ReadonlyArray<DaemonStatus>, string> 
 
 /**
  * Deletes the broken records `daemonStatuses` would skip (`IDaemon.repairBrokenRecords`), warning through the caller's
- * logger, for each one whose package is still installed, that the package it names must be reinstalled.
+ * logger, for each one whose package is still installed, that the package it names must be reinstalled, and removes
+ * orphaned daemon log files under `~/.jive/logs/` whose daemon id has no active registration.
  *
  * For a person's listing command to run before `daemonStatuses`, so they see the warning, never for a daemon: a daemon
  * calling it would delete records other packages' installs may be writing.

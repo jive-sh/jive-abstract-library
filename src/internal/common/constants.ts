@@ -18,6 +18,10 @@ export const DAEMON_ID_PREFIX = "jive-daemon";
 export const DAEMON_HOME_DIR = ".jive";
 export const DAEMON_REGISTRY_SUBDIR = "daemons";
 export const DAEMON_LOG_SUBDIR = "logs";
+/** Maximum size of a daemon's active log file before copy-truncate rotation (10 MiB). */
+export const DAEMON_LOG_MAX_BYTES = 10 * 1024 * 1024;
+/** Number of rotated generations kept beside `<id>.log` (`<id>.log.1` .. `<id>.log.N`). */
+export const DAEMON_LOG_MAX_FILES = 3;
 /** Under the log directory: one directory per install a daemon keeps upgraded, holding its installs' output. */
 export const UPGRADE_LOG_SUBDIR = "upgrades";
 /**

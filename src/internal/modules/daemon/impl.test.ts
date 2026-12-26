@@ -240,31 +240,57 @@ describe("removing a registration", () => {
       answer,
       executablePath: "/nowhere/self",
       *use(daemon) {
-        const file = join(mkdtempSync(join(scratch, "unit-")), "demo.service");
-        writeFileSync(file, "");
-        yield* daemon.deregister({ ...COMPLETE, files: [file], unregister });
-        return existsSync(file);
+        const dir = mkdtempSync(join(scratch, "unit-"));
+        const file = join(dir, "demo.service");
+        const logPath = join(dir, `${COMPLETE.id}.log`);
+        const rotated = `${logPath}.1`;
+        const otherLog = join(dir, "jive-daemon.test.demo.other.9999999999.log");
+        for (const path of [file, logPath, rotated, otherLog]) writeFileSync(path, "data");
+        yield* daemon.deregister({ ...COMPLETE, files: [file], logPath, unregister });
+        return {
+          fileLeft: existsSync(file),
+          logLeft: existsSync(logPath),
+          rotatedLeft: existsSync(rotated),
+          otherLogKept: existsSync(otherLog),
+        };
       },
     });
   const removed = { level: "Info", message: `Removed daemon ${COMPLETE.id}` };
 
-  test("deletes its files, then runs its own command", async () => {
+  test("deletes its files and logs, then runs its own command, leaving other daemons' logs alone", async () => {
     const { result, calls, logs } = await deregister(RUNNING, COMPLETE.unregister);
-    expect({ fileLeft: result, calls, logs }).toEqual({ fileLeft: false, calls: [COMPLETE.unregister.join(" ")], logs: [removed] });
+    expect({ ...result, calls, logs }).toEqual({
+      fileLeft: false,
+      logLeft: false,
+      rotatedLeft: false,
+      otherLogKept: true,
+      calls: [COMPLETE.unregister.join(" ")],
+      logs: [removed],
+    });
   });
 
   test("runs nothing when its platform needs no command", async () => {
     const { result, calls, logs } = await deregister(RUNNING, []);
-    expect({ fileLeft: result, calls, logs }).toEqual({ fileLeft: false, calls: [], logs: [removed] });
+    expect({ ...result, calls, logs }).toEqual({
+      fileLeft: false,
+      logLeft: false,
+      rotatedLeft: false,
+      otherLogKept: true,
+      calls: [],
+      logs: [removed],
+    });
   });
 
   test.each([
     { name: "that fails", answer: Result.succeed({ exitCode: 5, stdout: "", stderr: "" }), why: "it exited with code 5" },
     { name: "that can't be started", answer: Result.fail("Failed to run systemctl: not found"), why: "Failed to run systemctl: not found" },
-  ])("says why a command $name did, with its files deleted all the same", async ({ answer, why }) => {
+  ])("says why a command $name did, with its files and logs deleted all the same", async ({ answer, why }) => {
     const { result, logs } = await deregister(answer, COMPLETE.unregister);
-    expect({ fileLeft: result, logs }).toEqual({
+    expect({ ...result, logs }).toEqual({
       fileLeft: false,
+      logLeft: false,
+      rotatedLeft: false,
+      otherLogKept: true,
       logs: [removed, { level: "Info", message: `Could not run ${COMPLETE.unregister.join(" ")} while removing ${COMPLETE.id}: ${why}` }],
     });
   });
@@ -324,5 +350,51 @@ describe("repairing broken daemon records", () => {
         message: `Removed ${join(registry, "a.json")}: it was not a daemon registration Jive could read, so the package that wrote it is unknown. Reinstall that package to register its daemon again.`,
       },
     ]);
+  });
+
+  test("prunes stale daemon logs for unregistered daemon ids while keeping active daemon logs and unrelated files", async () => {
+    const staleId = "jive-daemon.jive-sh.skill-sync.skill-sync-daemon.ee153f0f71";
+    const { home, logs } = await onRegistry({
+      records: (home) => {
+        const logDir = join(home, ".jive", "logs");
+        mkdirSync(join(logDir, "upgrades"), { recursive: true });
+        for (const file of [`${COMPLETE.id}.log`, `${COMPLETE.id}.log.1`, `${staleId}.log`, `${staleId}.log.1`, "jive-daemon.restart-20261210.log"]) {
+          writeFileSync(join(logDir, file), "log-line\n");
+        }
+        return {
+          [`${COMPLETE.id}.json`]: JSON.stringify({ ...COMPLETE, logPath: join(logDir, `${COMPLETE.id}.log`) }),
+        };
+      },
+      answer: RUNNING,
+      executablePath: "/nowhere/self",
+      *use(daemon) {
+        yield* daemon.repairBrokenRecords();
+      },
+    });
+
+    const logDir = join(home, ".jive", "logs");
+    expect(readdirSync(logDir).sort()).toEqual(["jive-daemon.restart-20261210.log", `${COMPLETE.id}.log`, `${COMPLETE.id}.log.1`, "upgrades"]);
+    expect(logs).toEqual([
+      { level: "Info", message: `Removed stale daemon log ${join(logDir, `${staleId}.log`)}` },
+      { level: "Info", message: `Removed stale daemon log ${join(logDir, `${staleId}.log.1`)}` },
+    ]);
+  });
+});
+
+describe("rotating a daemon's log", () => {
+  test("leaves a log below the size threshold untouched", async () => {
+    const { result } = await onRegistry({
+      records: () => ({}),
+      answer: RUNNING,
+      executablePath: "/nowhere/self",
+      *use(daemon) {
+        const dir = mkdtempSync(join(scratch, "rotate-"));
+        const logPath = join(dir, `${COMPLETE.id}.log`);
+        writeFileSync(logPath, "small log\n");
+        return yield* daemon.rotateLog({ ...COMPLETE, logPath });
+      },
+    });
+
+    expect(result).toBe(false);
   });
 });

@@ -895,6 +895,38 @@ test("the shipped settings change a file's layout and leave its strings, keys, i
   }
 });
 
+/** Text whose spaces the formatter would merge is on lines 1 to 4, and what only lays text out, or keeps every space, after it. */
+const SPACED_TEXT = `export const between = <Text>a  b</Text>;
+export const before = <Text>  a</Text>;
+export const after = <Text>a  </Text>;
+export const beside = <Text>a  <Bold>b</Bold></Text>;
+export const kept = <Text>{"a  b"}</Text>;
+export const single = <Text>a b</Text>;
+export const laidOut = (
+  <Text>
+    a longer text
+      <Bold>b</Bold>
+  </Text>
+);
+`;
+
+test("refuses repeated spaces in JSX text, which the formatter would merge, and no other text", () => {
+  const file = join(mkdtempSync(join(tmpdir(), "spaced-text-")), "sample.tsx");
+  writeFileSync(file, SPACED_TEXT);
+  try {
+    const { exitCode, output } = run({
+      cmd: [process.execPath, `--config=${join(root, "bunfig.toml")}`, "lint", "--no-script", "--no-type-aware", "--all"],
+      cwd: dirname(file),
+    });
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    const lines = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].filter((line) => output.includes(`sample.tsx:${line}:`));
+    expect({ lines, output }).toMatchObject({ lines: [1, 2, 3, 4] });
+    expect(output).toContain("The formatter merges repeated spaces in JSX text");
+  } finally {
+    rmSync(dirname(file), { recursive: true });
+  }
+});
+
 const RULE_OFF = JSON.stringify({ rules: { "no-restricted-syntax": "off" } });
 const DELETE_IT = "delete it";
 const FROM_ABOVE = "bun lint reads it from a folder above the package, so delete it";

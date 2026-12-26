@@ -50,6 +50,8 @@ maxWarnings = 0 # a warning fails the audit too
   { selector = "TSTypeLiteral[members.length=0]:not(TSIntersectionType > TSTypeLiteral):not(TSTypeReference:matches([typeName.name='TaggedEnum'], [typeName.right.name='TaggedEnum']) > TSTypeParameterInstantiation > TSTypeLiteral > TSPropertySignature > TSTypeAnnotation > TSTypeLiteral)", message = "{} accepts every value but null and undefined: name the properties, or use Record<string, never> for none." },
   { selector = "BinaryExpression[left.operator='typeof'][right.value='undefined']", message = "Comparing with undefined is banned: use Option.isNone." },
   { selector = "BinaryExpression[right.operator='typeof'][left.value='undefined']", message = "Comparing with undefined is banned: use Option.isNone." },
+  # Not about null: `bun fmt` merges these spaces, which changes what is shown, and no setting stops it.
+  { selector = 'JSXText[raw=/(^|\S)[ \t]{2,}(\S|$)/]', message = "The formatter merges repeated spaces in JSX text: write the text as a string, as in {\"a  b\"}, or leave one space." },
 ]
 
 # bun:test types expect.objectContaining(…) and the other matchers any, so a test may pass one on. Reading from an any or calling

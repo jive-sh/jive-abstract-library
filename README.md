@@ -353,7 +353,8 @@ GraphQL, CSS, HTML and Markdown inside template literals, which changes the stri
 that off. A key keeps the quotes it was written with, and imports, class names and comments keep their order and text. The
 exceptions have no setting that stops them:
 
-- **Spaces in JSX text**: `<Text>a  b</Text>` becomes `<Text>a b</Text>`. Write `<Text>{"a  b"}</Text>` to keep both.
+- **Spaces in JSX text**: `<Text>a  b</Text>` becomes `<Text>a b</Text>`. The lint refuses such text, so that it is noticed
+  before it changes. Write `<Text>{"a  b"}</Text>` to keep both spaces.
 - **The table of a `` test.each`…` ``**: its columns are aligned. The test runner gets the same rows.
 - **A line break inside a JSX attribute's quotes**, in a file with Windows line endings: it becomes `\n`, as every line
   ending does.

@@ -2,13 +2,14 @@ import { Effect, type FileSystem } from "effect";
 import type { EffectGen } from "effective-modules";
 import type { LibraryModules } from "../index";
 import { noInferredNullish } from "./inferred-nullish";
+import { noNullableObject } from "./nullable-objects";
 import { maybePrefix } from "./option-names";
 import type { PackageFiles } from "./package-files";
 import { withCheckedFiles } from "./type-checker";
 import type { Finding, TypedRule } from "./typed-rule";
 
 /** The rules `bun lint` can't express, because they read more of a type than Bun gives a rule of ours. */
-const TYPED_RULES: ReadonlyArray<TypedRule> = [noInferredNullish, maybePrefix];
+const TYPED_RULES: ReadonlyArray<TypedRule> = [noInferredNullish, noNullableObject, maybePrefix];
 
 /** Everything the rules find in `files`, file by file. */
 export function* findTypedProblems(input: PackageFiles): EffectGen<ReadonlyArray<Finding>, string, FileSystem.FileSystem | LibraryModules.OSPlatform> {

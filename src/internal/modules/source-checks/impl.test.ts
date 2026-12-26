@@ -32,6 +32,8 @@ const AUDIT_TIMEOUT_MS = 60_000;
 /** Made by beforeAll, so that a run that skips every test here leaves nothing behind. */
 const scratch = join(tmpdir(), `source-checks-${Bun.randomUUIDv7()}`);
 const installed = join(scratch, "install", "node_modules");
+/** This library's own folder in the store of Bun's isolated install, with links beside it to only what it depends on. */
+const isolated = join(scratch, "store", "node_modules", ".bun", `${LIBRARY}@1.0.0`, "node_modules");
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 /** Without this process's CI variables, which would send the audit to GitHub for its run history. */
@@ -45,13 +47,15 @@ function run(input: { readonly cmd: ReadonlyArray<string>; readonly cwd: string 
 beforeAll(() => {
   if (Option.isNone(maybeBuiltPlatform)) return;
   mkdirSync(env.HOME, { recursive: true });
-  mkdirSync(installed, { recursive: true });
-  cpSync(join(root, "dist", "base"), join(installed, LIBRARY), { recursive: true });
-  symlinkSync(maybeBuiltPlatform.value.dir, join(installed, `${LIBRARY}-${maybeBuiltPlatform.value.id}`));
-  // What an install puts beside it: TypeScript 7.1's API and its compiler for this machine.
-  for (const dependency of ["typescript7", "@typescript"]) symlinkSync(join(root, "node_modules", dependency), join(installed, dependency));
-  // The first run replaces the launcher with the compiled command.
-  expect(run({ cmd: [join(installed, LIBRARY, "bin", CLI_CMD_NAME), "--version"], cwd: scratch })).toMatchObject({ exitCode: 0 });
+  for (const nodeModules of [installed, isolated]) {
+    mkdirSync(nodeModules, { recursive: true });
+    cpSync(join(root, "dist", "base"), join(nodeModules, LIBRARY), { recursive: true });
+    symlinkSync(maybeBuiltPlatform.value.dir, join(nodeModules, `${LIBRARY}-${maybeBuiltPlatform.value.id}`));
+    // What an install puts beside it: TypeScript 7.1's API and its compiler for this machine, and its peer, TypeScript.
+    for (const dependency of ["typescript7", "@typescript", "typescript"]) symlinkSync(join(root, "node_modules", dependency), join(nodeModules, dependency));
+    // The first run replaces the launcher with the compiled command.
+    expect(run({ cmd: [join(nodeModules, LIBRARY, "bin", CLI_CMD_NAME), "--version"], cwd: scratch })).toMatchObject({ exitCode: 0 });
+  }
 });
 
 const MANIFEST = { name: "consumer", type: "module", scripts: { "jive:cicd:audit": `${CLI_CMD_NAME} cicd audit` } };
@@ -81,12 +85,24 @@ function makePackage(files: Readonly<Record<string, string>>): string {
   mkdirSync(join(dir, "node_modules", ".bin"), { recursive: true });
   symlinkSync(join(installed, LIBRARY), join(dir, "node_modules", LIBRARY));
   symlinkSync(join(installed, LIBRARY, "bin", CLI_CMD_NAME), join(dir, "node_modules", ".bin", CLI_CMD_NAME));
-  symlinkSync(join(root, "node_modules", ".bin", "tsc"), join(dir, "node_modules", ".bin", "tsc"));
-  for (const dependency of ["effect", "@types", "bun-types"]) symlinkSync(join(root, "node_modules", dependency), join(dir, "node_modules", dependency));
+  for (const dependency of ["effect", "@types", "bun-types", "typescript"])
+    symlinkSync(join(root, "node_modules", dependency), join(dir, "node_modules", dependency));
   // Forced, as a package that tracks a file its .gitignore lists did.
   const tracked = Object.keys(all).filter((path) => !path.startsWith("../") && !path.includes("node_modules/third-party/"));
   expect(run({ cmd: ["git", "init", "--quiet"], cwd: dir })).toMatchObject({ exitCode: 0 });
   expect(run({ cmd: ["git", "add", "--force", ...tracked], cwd: dir })).toMatchObject({ exitCode: 0 });
+  return dir;
+}
+
+/**
+ * The same package as Bun's isolated install lays it out in a workspace, where it gets this library through another
+ * abstract: it has no TypeScript of its own, and only the store leads to the library's.
+ */
+function makeIsolatedPackage(files: Readonly<Record<string, string>>): string {
+  const dir = makePackage(files);
+  for (const link of [LIBRARY, join(".bin", CLI_CMD_NAME), "typescript"]) unlinkSync(join(dir, "node_modules", link));
+  symlinkSync(join(isolated, LIBRARY), join(dir, "node_modules", LIBRARY));
+  symlinkSync(join(isolated, LIBRARY, "bin", CLI_CMD_NAME), join(dir, "node_modules", ".bin", CLI_CMD_NAME));
   return dir;
 }
 
@@ -263,7 +279,9 @@ testBuilt(
     const { exitCode, output } = audit(makePackage(Object.fromEntries(BANNED.map(({ form, code }) => [`src/${form}.ts`, `${code}\n`]))));
     maybeLintOutput = Option.some(output);
     expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
-    expect(output).toContain("✗ bun lint failed: fix each finding above: it names the file, the line, the rule and what to use instead");
+    expect(output).toContain("✗ bun lint failed: fix each finding above: it names the file, the line, the rule and what is wrong, and for a banned form");
+    // Bun's own message for these says only that a value is any.
+    expect(output).toContain("For a no-unsafe rule, the value is any: decode it with Effect's Schema, or declare its type where it comes from");
   },
   AUDIT_TIMEOUT_MS,
 );
@@ -471,6 +489,60 @@ testBuilt(
   AUDIT_TIMEOUT_MS,
 );
 
+const KEEP_SET = "and it is passed on whole: keep those that are set with Record.getSomes(Record.map(object,";
+const WHOLE_CASES = `${HEAD}
+declare const rooms: { [name: string]: string | null };
+declare const either: Record<string, string | null | undefined>;
+declare const names2: { names: Record<string, string | undefined> };
+export const copied = { ...process.env, CI: "1" };
+export const given = Bun.spawnSync(["true"], { env: { ...process.env } });
+export const property = [{ env: process.env }];
+export const listed = JSON.stringify({ rooms });
+export const both = [{ ...either }];
+export const later = { ...names2.names };
+`;
+/**
+ * Objects whose own known properties can be undefined, which libraries take and give whole, a library's own options given
+ * back to it, arrays, JSON, where null is data, and an object made of only what is set.
+ */
+const WHOLE_KEPT = `${HEAD}import { Record, type Schema } from "effect";
+import * as ts from "typescript";
+
+declare const key: JsonWebKey;
+declare const options: ts.CompilerOptions;
+declare const list: ReadonlyArray<string | undefined>;
+declare const json: Schema.JsonObject;
+export const environment = { ...Record.getSomes(Record.map(process.env, Option.fromUndefinedOr)), CI: "1" };
+export const signing = JSON.stringify({ ...key, kid: "1" });
+export const host = (): ts.System => ({ ...ts.sys, newLine: "" });
+export const compiler = (): ts.CompilerOptions => ({ ...options, strict: true });
+export const all = [{ list }, { length: list.length, ages }, { ...json }, { json }];
+`;
+
+testBuilt(
+  "reports an object passed on whole when a property under any name can be null or undefined, and no other object",
+  () => {
+    const { exitCode, output } = audit(makePackage({ ...THIRD_PARTY, "src/whole.ts": WHOLE_CASES, "src/kept.ts": WHOLE_KEPT }));
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    const found = [...output.matchAll(/^error: (Any property of this object .*)\n +at (.*)$/gm)].map(([finding]) => finding.replace(/\n +at /, " "));
+    const expected = [
+      { place: "11:28", can: "undefined", converter: "fromUndefinedOr" },
+      { place: "12:58", can: "undefined", converter: "fromUndefinedOr" },
+      { place: "13:33", can: "undefined", converter: "fromUndefinedOr" },
+      { place: "14:40", can: "null", converter: "fromNullOr" },
+      { place: "15:27", can: "null or undefined", converter: "fromNullishOr" },
+      { place: "16:27", can: "undefined", converter: "fromUndefinedOr" },
+    ];
+    expect(found).toEqual(
+      expected.map(
+        ({ place, can, converter }) =>
+          `error: Any property of this object can be ${can}, ${KEEP_SET} Option.${converter})).  no-nullable-object src/whole.ts:${place}`,
+      ),
+    );
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
 const PREFIX_CASES = `import { Option } from "effect";
 declare const maybeName: Option.Option<string>;
 export const chosen = maybeName;
@@ -544,6 +616,23 @@ testBuilt(
   AUDIT_TIMEOUT_MS,
 );
 
+testBuilt(
+  "lints and formats a package whose every file has types that can't be known, without the rules that need them",
+  () => {
+    const manifest = JSON.stringify({ ...MANIFEST, dependencies: { "third-party": "1.0.0" } });
+    const only = `import "third-party";\nexport const parsed: string = JSON.parse("1");\n`;
+    const dir = makePackage({ "lib/package.json": manifest, "lib/index.ts": only });
+    for (const file of ["src/greeting.ts", "src/greeting.test.ts"]) unlinkSync(join(dir, file));
+    writeFileSync(join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions: { noEmit: true, types: [] }, files: ["lib/index.ts"] }));
+    const { output } = audit(dir);
+    expect(output).toContain(`${LEFT_OUT} 1 of the 1 files in lib`);
+    expect(output).toContain("No problems in 1 file");
+    expect(output).not.toContain("✗ bun lint failed");
+    expect(output).toContain("Nothing for these rules to check: no TypeScript file whose types are known");
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
 testBuilt.each([{ where: "test/fixture/node_modules" }, { where: "node_modules" }])(
   "checks the types of a fixture whose dependencies are in $where",
   ({ where }) => {
@@ -597,6 +686,33 @@ testBuilt(
 );
 
 testBuilt(
+  "finds tsc, the settings and TypeScript 7.1 for a package that Bun's isolated install gives this library through another abstract",
+  () => {
+    expect(audit(makeIsolatedPackage({}))).toMatchObject({ exitCode: 0 });
+    const refused = audit(makeIsolatedPackage({ ...THIRD_PARTY, "src/first.ts": `${HEAD}export const a = names[0];\n` }));
+    expect(refused).toMatchObject({ exitCode: 1 });
+    expect(refused.output).toContain(`Type-checking with ${join(realpathSync(isolated), "typescript", "bin", "tsc")} --noEmit`);
+    expect(refused.output).toContain(FROM_UNDEFINED);
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+testBuilt(
+  "says to follow links when the shared tsconfig.json meets Bun's isolated install, and passes once the package does",
+  () => {
+    const extending = (compilerOptions: Readonly<Record<string, boolean>>) => ({
+      "tsconfig.json": JSON.stringify({ extends: `${LIBRARY}/tsconfig.json`, compilerOptions }),
+    });
+    const { exitCode, output } = audit(makeIsolatedPackage(extending({})));
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    expect(output).toContain(`Turn that on in tsconfig.json: "compilerOptions": { "preserveSymlinks": false }`);
+    expect(audit(makeIsolatedPackage(extending({ preserveSymlinks: false })))).toMatchObject({ exitCode: 0 });
+    expect(audit(makePackage(extending({})))).toMatchObject({ exitCode: 0 });
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+testBuilt(
   "fails, saying what is missing, when TypeScript 7.1 is not installed, and still runs the other checks",
   () => {
     const dir = makePackage({});
@@ -606,7 +722,7 @@ testBuilt(
       const { exitCode, output } = audit(dir);
       expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
       expect(output).toContain(
-        `✗ type-aware rules failed: TypeScript 7.1's compiler for ${process.platform}-${process.arch} is not installed with ${LIBRARY}: `,
+        `✗ type-aware rules failed: TypeScript 7.1's compiler, @typescript/typescript-${process.platform}-${process.arch}, is not installed with ${LIBRARY}, in `,
       );
     } finally {
       symlinkSync(join(root, "node_modules", "typescript7"), api);
@@ -711,6 +827,18 @@ testBuilt.each([...WEAKENED])(
     const { exitCode, output } = audit(makePackage({ "src/bad.ts": "export const a = null;\n", ...files }));
     expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
     expect(output).toContain(refusal);
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+testBuilt(
+  "refuses a package's own settings and still reports what the checks find",
+  () => {
+    const { exitCode, output } = audit(makePackage({ ".prettierrc": "{}", "src/bad.ts": "export const a = null\n" }));
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    expect(output).toContain(`.prettierrc: ${DELETE_IT}`);
+    expect(output).toContain(NULL);
+    expect(output).toContain("✗ bun fmt failed");
   },
   AUDIT_TIMEOUT_MS,
 );

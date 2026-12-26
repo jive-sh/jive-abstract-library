@@ -43,6 +43,10 @@ export class GitImpl extends implementing(libraryModules.Git).uses(libraryModule
     return splitPaths(yield* this.git(["ls-files", "-z"]));
   }
 
+  *listFiles(): EffectGen<ReadonlyArray<string>, string> {
+    return splitPaths(yield* this.git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]));
+  }
+
   *listFilesChangedSince(commit: string): EffectGen<ChangesSince, string> {
     const present = yield* this.dependencies.OSPlatform.spawnProcess({
       ...SPAWN_PROCESS_DEFAULTS,

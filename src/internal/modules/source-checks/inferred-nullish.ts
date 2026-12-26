@@ -3,13 +3,13 @@ import type { EffectGen } from "effective-modules";
 import type { ArrowFunction, FunctionExpression, Identifier } from "typescript7/ast";
 import { type Checker, SymbolFlags, TypeFlags } from "typescript7/async";
 import { type CheckedFile, ask } from "./type-checker";
-import { type Finding, type TypedRule, answerPerType, findingAt, hasPart, isEffects, partsOf } from "./typed-rule";
+import { type Absence, type Finding, type TypedRule, answerPerType, findingAt, hasPart, isEffects, messageOf, partsOf } from "./typed-rule";
 import { type CallbackUse, type ValueRead, callbackUse, valueReads } from "./value-reads";
 
 /*
  * Finds the values that can be null or undefined with neither word written: `ages.get("ann")`, `names[0]`, what a library
  * returns. `bun lint` can't: Bun 1.5 tells a rule of ours a type's flags but not what a union is made of. Once it gives a
- * rule `type.types` and a type's alias, make this and option-names.ts rules in bunfig.toml and delete both, value-reads.ts,
+ * rule `type.types` and a type's alias, make this, nullable-objects.ts and option-names.ts rules in bunfig.toml and delete them, value-reads.ts,
  * typed-rule.ts, typed-rules.ts, type-checker.ts and the typescript7 dependency. Two open pull requests each add them:
  * https://github.com/oven-sh/bun/pull/51475 and https://github.com/oven-sh/bun/pull/51462.
  */
@@ -20,10 +20,6 @@ const CONVERTERS: ReadonlyArray<string> = ["fromNullishOr", "fromUndefinedOr", "
 const RESULT_CONVERTERS: ReadonlyArray<string> = ["liftNullishOr", "flatMapNullishOr"];
 /** Effect's functions whose result is what the function they are given returns. */
 const RUNNERS: ReadonlyArray<string> = ["sync", "try", "promise", "tryPromise"];
-interface Absence {
-  readonly isNull: boolean;
-  readonly isUndefined: boolean;
-}
 
 interface AbsentRead extends Absence {
   readonly read: ValueRead;
@@ -80,11 +76,6 @@ function* isResultDropped(input: { readonly checker: Checker; readonly callback:
   );
 }
 
-const messageFor = ({ isNull, isUndefined }: Absence): string => {
-  if (isNull && isUndefined) return "This can be null or undefined: pass it to Option.fromNullishOr right here.";
-  return isNull ? "This can be null: pass it to Option.fromNullOr right here." : "This can be undefined: pass it to Option.fromUndefinedOr right here.";
-};
-
 const checkFile = (file: CheckedFile): Effect.Effect<ReadonlyArray<Finding>, string> =>
   Effect.gen(function* () {
     const { source, checker } = file;
@@ -108,7 +99,10 @@ const checkFile = (file: CheckedFile): Effect.Effect<ReadonlyArray<Finding>, str
         return isConvertedOrDropped || (yield* isResultDropped({ checker, callback }));
       });
     const unhandled = yield* Effect.filter(absent, (each) => Effect.map(isHandled(each), (handled) => !handled), { concurrency: "unbounded" });
-    return unhandled.map((each) => findingAt({ rule: "no-inferred-nullish", file, node: each.read.node, message: messageFor(each) }));
+    return unhandled.map((each) => {
+      const { can, converter } = messageOf(each);
+      return findingAt({ rule: "no-inferred-nullish", file, node: each.read.node, message: `This ${can}: pass it to ${converter} right here.` });
+    });
   });
 
 export const noInferredNullish: TypedRule = { name: "no-inferred-nullish", check: checkFile };

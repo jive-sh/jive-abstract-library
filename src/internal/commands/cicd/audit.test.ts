@@ -1,7 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { Array as Arr, Option, pipe } from "effect";
 import { BIN_DIR, BUNFIG_FILE, CLI_CMD_NAME, NODE_MODULES_DIR, OUTDIR } from "../../common/constants";
 import { currentEnvironment } from "../../common/environment";
@@ -142,14 +142,75 @@ test("runs every test when no run has passed on the branch", async () => {
   expect(output).toContain("Ran 2 tests across 2 files.");
 }, 60_000);
 
-test("passes a package that has no test files on its type check alone", async () => {
+test("passes a package that has no test files, saying so and printing no error", async () => {
   const { dir } = makePackage();
   maybeLastPassedCommit = Option.none();
   rmSync(join(dir, "src", "a.test.ts"));
   rmSync(join(dir, "src", "b.test.ts"));
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
-  expect(output).toContain("Running every test file");
+  expect(output).toContain("Nothing to test: the package has no test file");
+  expect(output).not.toContain("error:");
+}, 60_000);
+
+/** A package that git tracks, holding only `files`, by path. */
+function makePackageOf(files: Readonly<Record<string, string>>): string {
+  const dir = mkdtempSync(join(tmpdir(), "audit-test-"));
+  packageDirs.push(dir);
+  symlinkSync(NODE_MODULES, join(dir, "node_modules"));
+  for (const [path, text] of Object.entries({ ".gitignore": "node_modules\n", ...files })) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), text);
+  }
+  git({ cwd: dir, args: ["init", "--quiet"] });
+  git({ cwd: dir, args: ["add", "."] });
+  return dir;
+}
+const COVERS_SRC = JSON.stringify({ compilerOptions: { noEmit: true, types: [] }, include: ["src"] });
+
+test.each([
+  { holding: "no code at all", files: { "README.md": "# Text\n" }, said: ["Nothing to lint or format: the package has no JavaScript or TypeScript file"] },
+  { holding: "no code and a tsconfig.json", files: { "tsconfig.json": COVERS_SRC }, said: ["Nothing to lint or format"] },
+  {
+    holding: "only JavaScript",
+    files: { "tsconfig.json": COVERS_SRC, "src/index.js": "export const answer = 42;\n" },
+    said: ["No problems in 1 file", "Nothing for these rules to check: no TypeScript file whose types are known"],
+  },
+])(
+  "passes a package with $holding, saying what there was nothing to check",
+  async ({ files, said }) => {
+    const { output, exitCode } = await audit({ dir: makePackageOf(files), launch: FROM_SOURCE });
+    expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+    for (const text of ["Nothing to type-check: the package has no TypeScript file", "Nothing to test: the package has no test file", ...said]) {
+      expect(output).toContain(text);
+    }
+    expect(output).not.toContain("error");
+  },
+  60_000,
+);
+
+test.each([
+  { way: "covers none of it", files: { "tsconfig.json": COVERS_SRC }, said: "TS18003" },
+  { way: "isn't there", files: {}, said: "TS5058" },
+])(
+  "fails a package with TypeScript when its tsconfig.json $way",
+  async ({ files, said }) => {
+    const { output, exitCode } = await audit({ dir: makePackageOf({ ...files, "lib/index.ts": "export const answer = 42;\n" }), launch: FROM_SOURCE });
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    expect(output).toContain(said);
+    expect(output).toMatch(/✗ tsc exited \d/);
+  },
+  60_000,
+);
+
+test("type-checks JavaScript that the tsconfig.json asks for", async () => {
+  const tsconfig = JSON.stringify({ compilerOptions: { noEmit: true, types: [], checkJs: true }, include: ["src"] });
+  const { output, exitCode } = await audit({
+    dir: makePackageOf({ "tsconfig.json": tsconfig, "src/index.js": "export const answer = 42 * {};\n" }),
+    launch: FROM_SOURCE,
+  });
+  expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+  expect(output).toContain("✗ tsc exited 2");
 }, 60_000);
 
 test("runs the tests without the token it reads the run history with", async () => {
@@ -171,14 +232,22 @@ test("fails when every test runs and one fails", async () => {
   expect(output).toContain("✗ bun test exited 1");
 }, 60_000);
 
-test("fails on a type error before running any test", async () => {
+test("runs every check when each finds something, and lists the failures together at the end", async () => {
   const { dir, firstCommit } = makePackage();
   maybeLastPassedCommit = Option.some(firstCommit);
-  writeFileSync(join(dir, "src", "b.ts"), 'export const b: number = "two";\n');
+  writeFileSync(join(dir, "src", "a.ts"), "export const a: number = -1;\n");
+  writeFileSync(join(dir, "src", "b.ts"), "export const b: number = \"two\";\nexport const c = null\nexport const d = [['a'][0]];\n");
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
-  expect(output).toContain("✗ tsc exited");
-  expect(output).not.toContain("Running");
+  expect(output).toContain("TS2322");
+  expect(output).toContain("(fail) a is positive");
+  expect(output).toContain("null is banned");
+  expect(output).toContain("no-inferred-nullish");
+  const failures = output
+    .split("\n")
+    .filter((line) => line.startsWith("✗ "))
+    .map((line) => line.replace(/:.*/, ""));
+  expect(failures).toEqual(["✗ tsc exited 2", "✗ bun test exited 1", "✗ bun lint failed", "✗ type-aware rules failed", "✗ bun fmt failed"]);
 }, 60_000);
 
 test("fails when a selected test fails", async () => {

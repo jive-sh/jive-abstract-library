@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Schema } from "effect";
 import { DeployPlan } from "../../public/deploy-plan";
+import { currentEnvironment } from "../../common/environment";
 import { PIPELINE_CONTEXT_EXAMPLE } from "../../common/pipeline-context";
 
 const ENTRYPOINT = resolve(import.meta.dir, "../../../entrypoints/jive-library.ts");
@@ -45,7 +46,7 @@ async function deployPlan(version: string) {
   const child = Bun.spawn(["bun", ENTRYPOINT, "cicd", "deploy-plan"], {
     cwd: dir,
     // npm keeps a compile cache in the temporary folder.
-    env: { ...process.env, TMPDIR: scratch, JIVE_DEPLOY_ENVIRONMENT: "latest", JIVE_PIPELINE_CONTEXT: JSON.stringify(PIPELINE_CONTEXT_EXAMPLE) },
+    env: { ...currentEnvironment(), TMPDIR: scratch, JIVE_DEPLOY_ENVIRONMENT: "latest", JIVE_PIPELINE_CONTEXT: JSON.stringify(PIPELINE_CONTEXT_EXAMPLE) },
     stdout: "pipe",
     stderr: "pipe",
   });

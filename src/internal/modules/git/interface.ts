@@ -25,6 +25,8 @@ export interface IGit {
   getRemoteOrigin(): EffectGen<Option.Option<Remote>, string>;
   /** The files git tracks under the current directory, as `/`-separated paths from it. */
   listTrackedFiles(): EffectGen<ReadonlyArray<string>, string>;
+  /** The files under the current directory that git tracks or `git add .` would, as `/`-separated paths from it. */
+  listFiles(): EffectGen<ReadonlyArray<string>, string>;
   /**
    * The files under the current directory that differ between `commit` and HEAD. A clone that lacks `commit` (a shallow CI
    * checkout) fetches it from origin first.

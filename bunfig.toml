@@ -15,6 +15,7 @@ maxWarnings = 0 # a warning fails the audit too
 "@typescript-eslint/ban-ts-comment" = "off" # the @ts- pattern below also refuses one that gives a reason
 "@typescript-eslint/no-empty-object-type" = ["error", { allowInterfaces = "with-single-extends", allowObjectTypes = "always" }] # {} is refused below
 # Null and undefined can hide behind any, which a type check reads as every type. These need types, which Bun works out itself.
+# What to do about them is in the audit's closing line, since Bun's messages don't say.
 # no-unsafe-return is off: it reports `Effect.gen(() => generator)`, since an Effect generator takes any back from its yields.
 "@typescript-eslint/no-unsafe-argument" = "error"
 "@typescript-eslint/no-unsafe-assignment" = "error"

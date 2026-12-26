@@ -26,7 +26,7 @@
   },
   "scripts": {
     "jive:cicd:get-config": "bun src/entrypoints/jive-library.ts cicd get-config",
-    "jive:cicd:build": "bun src/entrypoints/jive-library.ts cicd build && jive-abstraction build-template",
+    "jive:cicd:build": "bun src/entrypoints/jive-library.ts cicd build && jive-abstraction build-template && bun scripts/pin-template-version.ts",
     "jive:cicd:audit": "bun src/entrypoints/jive-library.ts cicd audit",
     "jive:cicd:deploy:plan": "jive-library cicd deploy-plan",
     "jive:cicd:upload-artifacts": "jive-library cicd upload-artifacts",

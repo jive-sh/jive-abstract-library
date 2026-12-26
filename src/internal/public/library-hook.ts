@@ -1,7 +1,11 @@
+import { BunFileSystem } from "@effect/platform-bun";
 import { Effect, Option, pipe } from "effect";
 import { effunct } from "effective-modules";
+import { dirname, join } from "node:path";
+import { name as PACKAGE_NAME } from "../../../package.json";
 import type { cicd } from "../commands/cicd";
-import { CLI_CMD_NAME } from "../common/constants";
+import { BIN_DIR, CLI_CMD_NAME } from "../common/constants";
+import { findPackage } from "../common/find-package";
 import { libraryModules } from "../modules";
 import { OSPlatformImpl } from "../modules/os-platform/impl";
 import { SPAWN_PROCESS_DEFAULTS } from "../modules/os-platform/interface";
@@ -11,26 +15,33 @@ export type LibraryHook = keyof typeof cicd;
 
 /**
  * Runs one of this package's hooks on the package in the working directory, for an abstract whose own hook does what
- * this package's does, alone or among other steps. The hook runs as the installed `jive-library` CLI, found on PATH, with
- * this process's environment, input and output: `get-config` and `deploy-plan` print their answer on this process's
- * stdout, which the pipeline parses, so the calling hook prints nothing there itself. Fails when the hook exits nonzero.
+ * this package's does, alone or among other steps. The hook runs as the `jive-library` CLI of the jive-abstract-library
+ * the calling abstract depends on, found as Node.js finds a package from the abstract's own folder (then from the package's,
+ * for an abstract that leaves the dependency to it), with this process's environment, input and output: `get-config` and
+ * `deploy-plan` print their answer on this process's stdout, which the pipeline parses, so the calling hook prints nothing
+ * there itself. Fails when the hook exits nonzero.
  */
 export function runLibraryHook(hook: LibraryHook): Effect.Effect<void, string> {
   return pipe(
     effunct(function* () {
       const osPlatform = yield* libraryModules.OSPlatform;
-      const maybeCli = yield* osPlatform.findExecutable(CLI_CMD_NAME);
-      if (Option.isNone(maybeCli)) {
+      // This code is bundled into an abstract's compiled command, which is in the abstract's package. Otherwise it is in this one.
+      const callerDir = Bun.isStandaloneExecutable ? dirname(yield* osPlatform.getExecutablePath()) : import.meta.dir;
+      const folders = [callerDir, yield* osPlatform.getCurrentDirectory()];
+      const maybePackageDir = yield* findPackage({ name: PACKAGE_NAME, folders });
+      if (Option.isNone(maybePackageDir)) {
         return yield* Effect.fail(
-          `${CLI_CMD_NAME} is not on PATH, so its ${hook} hook can't run. Run the calling hook as \`bun run jive:cicd:<hook>\`,` +
-            ` which puts node_modules/.bin on PATH, in a package that has jive-abstract-library installed`,
+          `${PACKAGE_NAME} is not installed for ${folders.join(" or ")}, so its ${hook} hook can't run:` +
+            ` the abstract whose hook this is must have it in its "dependencies"`,
         );
       }
-      yield* Effect.log(`Running jive-abstract-library's ${hook} hook: ${maybeCli.value} cicd ${hook}`);
+      const cli = join(maybePackageDir.value, BIN_DIR, CLI_CMD_NAME);
+      yield* Effect.log(`Running ${PACKAGE_NAME}'s ${hook} hook: ${cli} cicd ${hook}`);
+      const { os } = yield* osPlatform.getCurrentPlatform();
       const { exitCode } = yield* osPlatform.spawnProcess({
         ...SPAWN_PROCESS_DEFAULTS,
-        command: maybeCli.value,
-        args: ["cicd", hook],
+        // On Windows the file is always the launcher, a script that Node.js runs.
+        ...(os === "win32" ? { command: "node", args: [cli, "cicd", hook] } : { command: cli, args: ["cicd", hook] }),
         stdin: "inherit",
         stdout: "inherit",
         stderr: "inherit",
@@ -38,5 +49,6 @@ export function runLibraryHook(hook: LibraryHook): Effect.Effect<void, string> {
       if (exitCode !== 0) return yield* Effect.fail(`${CLI_CMD_NAME} cicd ${hook} exited ${exitCode}`);
     })(),
     Effect.provide(OSPlatformImpl.Layer),
+    Effect.provide(BunFileSystem.layer),
   );
 }

@@ -2,7 +2,8 @@ import { Array as Arr, Effect, FileSystem, Option, Schema, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
 import { isBuiltin } from "node:module";
 import { dirname, extname, relative, resolve } from "node:path";
-import { NODE_MODULES_DIR, PACKAGE_JSON_FILE } from "../../common/constants";
+import { PACKAGE_JSON_FILE } from "../../common/constants";
+import { findPackage } from "../../common/find-package";
 import { errorMessage } from "../../common/json";
 import { readManifestFile } from "../../common/manifest-file";
 import { type PackageFiles, foldersOf } from "./package-files";
@@ -37,19 +38,6 @@ function staticImports(input: { readonly path: string; readonly text: string }):
 
 /** The file an import names. Bun says the same of one that isn't there and one it may not read, so both are none. */
 const resolveImport = Option.liftThrowable(Bun.resolveSync);
-
-/** Whether a package is in the folder's node_modules or in one above it, where Node.js and Bun look. */
-function* isInstalled(input: { readonly name: string; readonly folder: string }): EffectGen<boolean, string, FileSystem.FileSystem> {
-  const fs = yield* FileSystem.FileSystem;
-  for (let folder = input.folder; ; folder = dirname(folder)) {
-    const exists = yield* pipe(
-      fs.exists(resolve(folder, NODE_MODULES_DIR, input.name)),
-      Effect.mapError((e) => e.message),
-    );
-    if (exists) return true;
-    if (folder === dirname(folder)) return false;
-  }
-}
 
 /** The packages a manifest declares. */
 function* declaredPackages(folder: string): EffectGen<ReadonlyArray<string>, string, FileSystem.FileSystem> {
@@ -90,7 +78,7 @@ function* missingImports(input: {
         continue;
       }
       for (const name of declared.filter((each) => specifier === each || specifier.startsWith(`${each}/`))) {
-        if (!(yield* isInstalled({ name, folder: dirname(path) }))) missing.add(name);
+        if (Option.isNone(yield* findPackage({ name, folders: [dirname(path)] }))) missing.add(name);
       }
     }
   }

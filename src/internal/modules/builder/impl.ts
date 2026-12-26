@@ -17,7 +17,7 @@ import {
 } from "../../common/constants";
 import { jsonFileText } from "../../common/json";
 import { COMMAND_LAUNCHER_SOURCE, POSTINSTALL_SOURCE } from "../../common/postinstall-script";
-import { typeScriptCompilerPath } from "../../common/typescript";
+import { typeScriptCompiler } from "../../common/typescript";
 import { COMPLETION_PROTOCOL, COMPLETION_PROTOCOL_FLAG } from "../../public/cli/parse";
 import { libraryModules } from "../index";
 import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";
@@ -250,16 +250,17 @@ export class BuilderImpl
   private *transpileLibrarySource(context: BuildContext, packageDir: string): EffectGen<void, string> {
     const tsconfigPath = resolve(context.rootDir, "tsconfig.json");
 
-    const { os } = yield* this.dependencies.OSPlatform.getCurrentPlatform();
-    const tscPath = typeScriptCompilerPath({ rootDir: context.rootDir, os });
-    if (!(yield* this.exists(tscPath))) {
-      return yield* Effect.fail("TypeScript is required to emit library source. Install typescript as a devDependency.");
-    }
+    const tsc = yield* pipe(
+      Effect.gen(() => typeScriptCompiler(context.rootDir)),
+      Effect.provideService(libraryModules.OSPlatform, this.dependencies.OSPlatform),
+      Effect.provideService(FileSystem.FileSystem, this.getDependency(FileSystem.FileSystem)),
+    );
 
     const result = yield* this.dependencies.OSPlatform.spawnProcess({
       ...SPAWN_PROCESS_DEFAULTS,
-      command: tscPath,
+      command: tsc.command,
       args: [
+        ...tsc.args,
         "--project",
         tsconfigPath,
         "--rootDir",

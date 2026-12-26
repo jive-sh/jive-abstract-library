@@ -5,6 +5,7 @@ import { name as PACKAGE_NAME } from "../../../../package.json";
 import { BUNFIG_FILE, PACKAGE_JSON_FILE } from "../../common/constants";
 import { errorMessage } from "../../common/json";
 import { readManifestFile } from "../../common/manifest-file";
+import { runEvery } from "../../common/run-every";
 import { libraryModules, type LibraryModules } from "../index";
 import { SOURCE_CHECKS } from "./checks";
 import type { ISourceChecks } from "./interface";
@@ -17,6 +18,11 @@ import { requireLintingBun, runBunTool, shippedSettingsPath, type BunToolInput }
 const SOURCE_FILE = /\.(?:[cm]?[jt]s|[jt]sx)$/;
 
 const PatchedDependencies = Schema.Struct({ patchedDependencies: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.Unknown)) });
+
+const refuse = (refusals: ReadonlyArray<string>): Effect.Effect<void, string> =>
+  refusals.length === 0
+    ? Effect.void
+    : Effect.fail(`Every package is linted and formatted with ${PACKAGE_NAME}'s settings alone, so the audit refuses:\n  ${refusals.join("\n  ")}`);
 
 export class SourceChecksImpl
   extends implementing(libraryModules.SourceChecks).uses(libraryModules.OSPlatform, libraryModules.Git, FileSystem.FileSystem)
@@ -31,10 +37,26 @@ export class SourceChecksImpl
 
     const rootDir = yield* this.dependencies.OSPlatform.getCurrentDirectory();
     const trackedFiles = yield* this.dependencies.Git.listTrackedFiles();
-    yield* this.refuse(yield* this.findOwnSettings({ rootDir, settingsPath, trackedFiles }));
-    // Only now: this runs `bun lint`, which would read those settings and can fail on them first.
+    // The settings come first: `bun lint` can read them and fail on them, and what it then says makes sense only after this.
+    yield* runEvery([
+      Effect.flatMap(this.provided(this.findOwnSettings({ rootDir, settingsPath, trackedFiles })), refuse),
+      this.provided(this.checkFiles({ rootDir, settingsPath, trackedFiles })),
+    ]);
+  }
+
+  /** Runs every check on the files `bun lint` reads, and fails on those it wrongly leaves out. */
+  private *checkFiles(input: {
+    readonly rootDir: string;
+    readonly settingsPath: string;
+    readonly trackedFiles: ReadonlyArray<string>;
+  }): EffectGen<void, string> {
+    const { rootDir, settingsPath, trackedFiles } = input;
     const files = yield* this.listFiles({ rootDir, tool: "lint", args: [] });
-    yield* this.refuse(yield* this.findHiddenFiles({ rootDir, trackedFiles, files }));
+    const refuseHidden = Effect.flatMap(this.provided(this.findHiddenFiles({ rootDir, trackedFiles, files })), refuse);
+    if (files.length === 0) {
+      yield* Effect.log("Nothing to lint or format: the package has no JavaScript or TypeScript file");
+      return yield* refuseHidden;
+    }
 
     yield* Effect.log(`Checking ${files.length} files with the settings in ${settingsPath}`);
     const untypedFolders = yield* this.provided(findUntypedFolders({ rootDir, files }));
@@ -44,22 +66,14 @@ export class SourceChecksImpl
       );
     }
     const untyped = untypedFolders.flatMap((each) => each.files);
-    const failures: Array<string> = [];
-    for (const check of SOURCE_CHECKS) {
-      yield* Effect.log(`Running ${check.name}`);
-      const maybeFailure = yield* pipe(
-        this.provided(check.run({ rootDir, files, untyped })),
-        // A check that can't run fails the audit as one that finds something does, and the others still run.
-        Effect.catch((reason: string) => Effect.succeed(Option.some(reason))),
-      );
-      if (Option.isSome(maybeFailure)) failures.push(`${check.name} failed: ${maybeFailure.value}`);
-    }
-    if (failures.length > 0) return yield* Effect.fail(failures.join("\n✗ "));
-  }
-
-  private *refuse(refusals: ReadonlyArray<string>): EffectGen<void, string> {
-    if (refusals.length === 0) return;
-    return yield* Effect.fail(`Every package is linted and formatted with ${PACKAGE_NAME}'s settings alone, so the audit refuses:\n  ${refusals.join("\n  ")}`);
+    const checks = SOURCE_CHECKS.map((check) =>
+      pipe(
+        Effect.log(`Running ${check.name}`),
+        Effect.andThen(this.provided(check.run({ rootDir, files, untyped }))),
+        Effect.mapError((reason) => `${check.name} failed: ${reason}`),
+      ),
+    );
+    yield* runEvery([refuseHidden, ...checks]);
   }
 
   /** Each file or manifest key of the package that sets up linting or formatting, with what to do about it. */

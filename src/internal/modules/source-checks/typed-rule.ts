@@ -31,6 +31,18 @@ export function findingAt(input: { readonly rule: string; readonly file: Checked
 /** Whether a part of the syntax tree that may not be there is `node` itself. */
 export const isNode = (maybePart: Option.Option<Node>, node: Node): boolean => Option.exists(maybePart, (part) => part === node);
 
+/** Which of the two a value can be. */
+export interface Absence {
+  readonly isNull: boolean;
+  readonly isUndefined: boolean;
+}
+
+/** The words of a finding about one, and Effect's function that makes the value an Option. */
+export function messageOf({ isNull, isUndefined }: Absence): { readonly can: string; readonly converter: string } {
+  if (isNull && isUndefined) return { can: "can be null or undefined", converter: "Option.fromNullishOr" };
+  return isNull ? { can: "can be null", converter: "Option.fromNullOr" } : { can: "can be undefined", converter: "Option.fromUndefinedOr" };
+}
+
 /** The types a union is made of, or the type itself. */
 export const partsOf = (type: Type): Effect.Effect<ReadonlyArray<Type>, string> => (type.isUnionType() ? ask(() => type.getTypes()) : Effect.succeed([type]));
 

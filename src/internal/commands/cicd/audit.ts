@@ -1,35 +1,64 @@
-import { Effect, Option } from "effect";
+import { BunFileSystem } from "@effect/platform-bun";
+import { Effect, Option, type FileSystem, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
 import { checkEnvironment } from "../../common/environment";
-import { typeScriptCompilerPath } from "../../common/typescript";
+import { runEvery } from "../../common/run-every";
+import { isInstalledIsolated } from "../../common/shipped-package";
+import { TSCONFIG_FILE, TYPESCRIPT_FILE, readTsconfig, typeScriptCompiler } from "../../common/typescript";
 import { makeCicdCommand } from "../../common/command";
 import { libraryModules, type LibraryModules } from "../../modules";
 import { SPAWN_PROCESS_DEFAULTS } from "../../modules/os-platform/interface";
 import { TestSelection } from "../../modules/test-selection/interface";
+import { hasTestFile } from "../../modules/test-selection/test-files";
 
-type AuditModules = LibraryModules.OSPlatform | LibraryModules.Git | LibraryModules.PipelineHistory | LibraryModules.TestSelection;
+type AuditModules = LibraryModules.OSPlatform | LibraryModules.Git | LibraryModules.PipelineHistory | LibraryModules.TestSelection | FileSystem.FileSystem;
 
-/** Type-checks the whole package, then runs the test files that depend on what changed since the branch last passed. */
-export function* typeCheckAndTestChanges(): EffectGen<void, string, AuditModules> {
-  const osPlatform = yield* libraryModules.OSPlatform;
-  const rootDir = yield* osPlatform.getCurrentDirectory();
-  const { os } = yield* osPlatform.getCurrentPlatform();
-  const checkSettings = {
+/** Runs one check's program in the package's folder, and says how it exited. */
+function* runCheck(input: { readonly command: string; readonly args: ReadonlyArray<string> }): EffectGen<number, string, LibraryModules.OSPlatform> {
+  const { exitCode } = yield* (yield* libraryModules.OSPlatform).spawnProcess({
     ...SPAWN_PROCESS_DEFAULTS,
+    ...input,
     maybeEnv: Option.some(yield* Effect.sync(checkEnvironment)),
     stdout: "inherit",
     stderr: "inherit",
-  } as const;
-
-  const tscPath = typeScriptCompilerPath({ rootDir, os });
-  yield* Effect.log(`Type-checking with ${tscPath} --noEmit -p tsconfig.json`);
-  const typeCheck = yield* osPlatform.spawnProcess({
-    ...checkSettings,
-    command: tscPath,
-    args: ["--noEmit", "-p", "tsconfig.json"],
   });
-  if (typeCheck.exitCode !== 0) return yield* Effect.fail(`tsc exited ${typeCheck.exitCode}`);
+  return exitCode;
+}
 
+/**
+ * Type-checks the whole package. tsc fails when it finds nothing to check, which is right for a tsconfig.json that misses
+ * the package's TypeScript and wrong for a package that has none, so only the second is passed over.
+ */
+function* typeCheck(): EffectGen<void, string, AuditModules> {
+  const rootDir = yield* (yield* libraryModules.OSPlatform).getCurrentDirectory();
+  const files = yield* (yield* libraryModules.Git).listFiles();
+  const maybeTsconfig = yield* readTsconfig(rootDir);
+  // A tsconfig.json can name files git leaves out, or JavaScript.
+  if (!files.some((file) => TYPESCRIPT_FILE.test(file)) && !Option.exists(maybeTsconfig, ({ fileNames }) => fileNames.length > 0)) {
+    yield* Effect.log("Nothing to type-check: the package has no TypeScript file");
+    return;
+  }
+  const maybePreservesLinks = Option.flatMapNullishOr(maybeTsconfig, ({ options }) => options.preserveSymlinks);
+  if (Option.contains(maybePreservesLinks, true) && (yield* isInstalledIsolated())) {
+    return yield* Effect.fail(
+      `Bun's isolated install links each dependency to a store, and TypeScript finds what a dependency itself depends on only by following` +
+        ` the link. Turn that on in ${TSCONFIG_FILE}: "compilerOptions": { "preserveSymlinks": false }`,
+    );
+  }
+  const { command, args } = yield* typeScriptCompiler(rootDir);
+  const typeChecking = [...args, "--noEmit", "-p", TSCONFIG_FILE];
+  yield* Effect.log(`Type-checking with ${typeChecking.join(" ")}`);
+  const exitCode = yield* runCheck({ command, args: typeChecking });
+  if (exitCode !== 0) return yield* Effect.fail(`tsc exited ${exitCode}`);
+}
+
+/** Runs the test files that depend on what changed since the branch last passed. */
+function* testChanges(): EffectGen<void, string, AuditModules> {
+  const rootDir = yield* (yield* libraryModules.OSPlatform).getCurrentDirectory();
+  if (!(yield* hasTestFile(rootDir))) {
+    yield* Effect.log("Nothing to test: the package has no test file");
+    return;
+  }
   const selection = yield* selectTests();
   if (selection._tag === "Affected" && selection.testFiles.length === 0) {
     yield* Effect.log(`None of the ${selection.total} test files depends on a changed file, so no test runs`);
@@ -40,15 +69,12 @@ export function* typeCheckAndTestChanges(): EffectGen<void, string, AuditModules
       ? `Running every test file: ${selection.reason}`
       : `Running the ${selection.testFiles.length} of ${selection.total} test files that depend on a changed file:\n  ${selection.testFiles.join("\n  ")}`,
   );
-  const tests = yield* osPlatform.spawnProcess({
-    ...checkSettings,
+  // `bun test` takes an argument starting with ./ as a path, and any other as a filter on paths.
+  const exitCode = yield* runCheck({
     command: "bun",
-    // Every test file of a package may be none, which `bun test` fails by default. The files a change selects exist, so
-    // running none of those stays a failure. `bun test` takes an argument starting with ./ as a path, and any other as a
-    // filter on paths.
-    args: ["test", ...(selection._tag === "Everything" ? ["--pass-with-no-tests"] : selection.testFiles.map((file) => `./${file}`))],
+    args: ["test", ...(selection._tag === "Everything" ? [] : selection.testFiles.map((file) => `./${file}`))],
   });
-  if (tests.exitCode !== 0) return yield* Effect.fail(`bun test exited ${tests.exitCode}`);
+  if (exitCode !== 0) return yield* Effect.fail(`bun test exited ${exitCode}`);
 }
 
 /** The tests the files changed since this branch's last passed pipeline run need, or every test when there is none. */
@@ -73,9 +99,9 @@ function* selectTests(): EffectGen<TestSelection, string, AuditModules> {
 
 export const audit = makeCicdCommand(
   "audit",
-  "type-check the package, run the test files that depend on a file changed since the branch's last passed pipeline run, then lint it and check its formatting",
+  "type-check the package, run the test files that depend on a file changed since the branch's last passed pipeline run, lint it and check its formatting: every check runs, and the failures are listed at the end",
   function* () {
-    yield* typeCheckAndTestChanges();
-    yield* (yield* libraryModules.SourceChecks).checkSource();
+    const sourceChecks = yield* libraryModules.SourceChecks;
+    yield* pipe(runEvery([Effect.gen(typeCheck), Effect.gen(testChanges), Effect.gen(() => sourceChecks.checkSource())]), Effect.provide(BunFileSystem.layer));
   },
 );

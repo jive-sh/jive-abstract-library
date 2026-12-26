@@ -1,14 +1,15 @@
 import { Array as Arr, Effect, FileSystem, Option, Record, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
-import { dirname, relative, resolve, sep } from "node:path";
+import { relative, resolve, sep } from "node:path";
 import type { SourceFile } from "typescript7/ast";
 import { API, type Checker, type Program } from "typescript7/async";
+import { findPackage } from "../../common/find-package";
 import { errorMessage } from "../../common/json";
+import { shippedPackageDir } from "../../common/shipped-package";
+import { TSCONFIG_FILE } from "../../common/typescript";
 import type { LibraryModules } from "../index";
 import { type PackageFiles, foldersOf } from "./package-files";
-import { shippedPackageDir } from "./shipped-bun";
 
-const TSCONFIG_FILE = "tsconfig.json";
 /** A file that only declares types for others: it is loaded, and has no values to check. */
 const DECLARATION_FILE = /\.d\.[cm]?ts$/;
 
@@ -27,17 +28,16 @@ export const ask = <A>(question: () => Promise<A>): Effect.Effect<A, string> =>
  * The compiler TypeScript 7.1 installs for this machine. Its API looks for it beside its own files, which are inside the
  * executable once `jive-library` is compiled, so it is found from this library's installed package instead.
  */
-function* compilerPath(): EffectGen<string, string, LibraryModules.OSPlatform> {
+function* compilerPath(): EffectGen<string, string, LibraryModules.OSPlatform | FileSystem.FileSystem> {
   const packageDir = yield* shippedPackageDir();
   const { platform, arch } = process;
-  return yield* Effect.try({
-    try: () => {
-      const api = dirname(Bun.resolveSync("typescript7/package.json", packageDir));
-      const compiler = dirname(Bun.resolveSync(`@typescript/typescript-${platform}-${arch}/package.json`, api));
-      return resolve(compiler, "lib", platform === "win32" ? "tsc.exe" : "tsc");
-    },
-    catch: (e) => `TypeScript 7.1's compiler for ${platform}-${arch} is not installed with jive-abstract-library: ${String(e)}`,
-  });
+  const compiler = `@typescript/typescript-${platform}-${arch}`;
+  // The API's package depends on the compiler's, so that one is found from it.
+  const maybeApi = yield* findPackage({ name: "typescript7", folders: [packageDir] });
+  const maybeCompiler = Option.isSome(maybeApi) ? yield* findPackage({ name: compiler, folders: [maybeApi.value] }) : maybeApi;
+  return Option.isSome(maybeCompiler)
+    ? resolve(maybeCompiler.value, "lib", platform === "win32" ? "tsc.exe" : "tsc")
+    : yield* Effect.fail(`TypeScript 7.1's compiler, ${compiler}, is not installed with jive-abstract-library, in ${packageDir}`);
 }
 
 /** The files under each tsconfig.json, by its path: a file belongs to the nearest one above it. */

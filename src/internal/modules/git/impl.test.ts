@@ -114,6 +114,15 @@ test("lists the files git tracks under the current directory, from it", async ()
   expect(await withGit({ cwd: packageDir, use: (git) => git.listTrackedFiles() })).toEqual(["src/a.ts", "src/c.ts", "src/renamed b.ts"]);
 });
 
+test("lists the files git would track too, but not those .gitignore names", async () => {
+  const { packageDir } = makeRepository();
+  writeFileSync(join(packageDir, ".gitignore"), "built.ts\n");
+  writeFileSync(join(packageDir, "built.ts"), "");
+  writeFileSync(join(packageDir, "new.ts"), "");
+  const files = await withGit({ cwd: packageDir, use: (git) => git.listFiles() });
+  expect(files.toSorted()).toEqual([".gitignore", "new.ts", "src/a.ts", "src/c.ts", "src/renamed b.ts"]);
+});
+
 const CHANGED = ChangesSince.Listed({ files: ["src/a.ts", "src/b.ts", "src/renamed b.ts"] });
 
 test("lists the files under the current directory that a commit changed since, a rename as both its paths", async () => {

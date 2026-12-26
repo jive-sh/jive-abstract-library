@@ -2,11 +2,11 @@ import { Array as Arr, Effect, FileSystem, Option, pipe } from "effect";
 import { implementing, type EffectGen } from "effective-modules";
 import { posix, relative, resolve, sep } from "node:path";
 import * as ts from "typescript";
+import { readTsconfig } from "../../common/typescript";
 import { libraryModules } from "../index";
 import { TestSelection, type ITestSelection } from "./interface";
+import { TEST_FILE } from "./test-files";
 
-/** The file names `bun test` runs (https://bun.com/docs/test/discovery). */
-const TEST_FILE = /[._](?:test|spec)\.[jt]sx?$/;
 /** The files TypeScript can read imports from. */
 const MODULE_FILE = /\.(?:[cm]?[jt]s|[jt]sx)$/;
 /** Files that decide how every test is installed, compiled or run, by name. */
@@ -152,27 +152,12 @@ function dependentsOf(input: {
  * the bundler's resolution; one whose tsconfig.json TypeScript can't read fails.
  */
 function* readCompilerOptions(rootDir: string): EffectGen<ts.CompilerOptions, string> {
-  const alsoJavaScript = { allowJs: true, resolveJsonModule: true };
-  const configPath = resolve(rootDir, "tsconfig.json");
-  if (!ts.sys.fileExists(configPath)) {
-    return { module: ts.ModuleKind.Preserve, moduleResolution: ts.ModuleResolutionKind.Bundler, allowImportingTsExtensions: true, ...alsoJavaScript };
-  }
-  const problems: Array<string> = [];
-  const maybeParsed = Option.fromUndefinedOr(
-    ts.getParsedCommandLineOfConfigFile(
-      configPath,
-      {},
-      {
-        ...ts.sys,
-        onUnRecoverableConfigFileDiagnostic: ({ messageText }) => {
-          problems.push(ts.flattenDiagnosticMessageText(messageText, "\n"));
-        },
-      },
-    ),
-  );
-  return Option.isSome(maybeParsed)
-    ? { ...maybeParsed.value.options, ...alsoJavaScript }
-    : yield* Effect.fail(`Cannot read ${configPath}: ${problems.join("\n")}`);
+  const maybeTsconfig = yield* readTsconfig(rootDir);
+  const options = Option.match(maybeTsconfig, {
+    onNone: () => ({ module: ts.ModuleKind.Preserve, moduleResolution: ts.ModuleResolutionKind.Bundler, allowImportingTsExtensions: true }),
+    onSome: (tsconfig): ts.CompilerOptions => tsconfig.options,
+  });
+  return { ...options, allowJs: true, resolveJsonModule: true };
 }
 
 function readReferences(input: { readonly fileName: string; readonly text: string }): FileReferences {

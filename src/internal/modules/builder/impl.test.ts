@@ -133,6 +133,9 @@ const buildWith = (input: { readonly root: string; readonly manifest: PackageJso
                 *getCurrentPlatform() {
                   return { os: "linux", cpu: "x64" };
                 },
+                *getExecutablePath() {
+                  return process.execPath;
+                },
                 *spawnProcess() {
                   return { exitCode: 0, stdout: "not the protocol", stderr: "" };
                 },
@@ -340,14 +343,14 @@ describe("copying jive.library.copy into the base package", () => {
     expect(existsSync(join(root, "dist"))).toBe(false);
   });
 
-  // The emit step is where an earlier builder wrote include and exclude into tsconfig.json; with no tsc installed here it
-  // fails right after, which is enough to see the file untouched.
+  // The emit step is where an earlier builder wrote include and exclude into tsconfig.json. Here tsc is a fake that emits nothing,
+  // so the build fails right after it, on the folder that tsc would have written.
   test("leaves the package's tsconfig.json as it was", async () => {
     const root = makePackage();
     writeFileSync(join(root, "tsconfig.json"), `{ "extends": "jive-abstract-library/tsconfig.json" }\n`);
     mkdirSync(join(root, "src"), { recursive: true });
     writeFileSync(join(root, "src", "index.ts"), "export const answer = 42;\n");
-    expect(await build(root, [])).toEqual(Result.fail("TypeScript is required to emit library source. Install typescript as a devDependency."));
+    expect(Option.getOrThrow(Result.getFailure(await build(root, [])))).toContain(join(root, "dist", "base", "dist"));
     expect(existsSync(join(root, "dist", "build-temp"))).toBe(false);
     expect(readFileSync(join(root, "tsconfig.json"), "utf8")).toBe(`{ "extends": "jive-abstract-library/tsconfig.json" }\n`);
   });

@@ -1,8 +1,9 @@
 import { Effect, Option, Record } from "effect";
 import type { EffectGen } from "effective-modules";
-import { dirname, relative, resolve } from "node:path";
+import { relative, resolve } from "node:path";
 import { BUNFIG_FILE } from "../../common/constants";
 import { checkEnvironment } from "../../common/environment";
+import { shippedPackageDir } from "../../common/shipped-package";
 import { libraryModules, type LibraryModules } from "../index";
 import { SPAWN_PROCESS_DEFAULTS, type ProcessResult, type ProcessStdio } from "../os-platform/interface";
 
@@ -24,16 +25,7 @@ export function* requireLintingBun(version: string): EffectGen<void, string> {
   );
 }
 
-/**
- * The package of the jive-library that is running: a compiled command is in its `bin`, and from source this file is in its
- * `src`.
- */
-export function* shippedPackageDir(): EffectGen<string, never, LibraryModules.OSPlatform> {
-  const executable = yield* (yield* libraryModules.OSPlatform).getExecutablePath();
-  return Bun.isStandaloneExecutable ? resolve(dirname(executable), "..") : resolve(import.meta.dir, "../../../..");
-}
-
-/** The lint and format settings in that package. */
+/** The lint and format settings in this library's own package. */
 export function* shippedSettingsPath(): EffectGen<string, never, LibraryModules.OSPlatform> {
   return resolve(yield* shippedPackageDir(), BUNFIG_FILE);
 }

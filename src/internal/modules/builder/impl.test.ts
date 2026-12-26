@@ -1,9 +1,9 @@
 import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { BunFileSystem } from "@effect/platform-bun";
-import { Effect, Layer, Option, Result, Schema, pipe } from "effect";
+import { Array as Arr, Effect, Layer, Option, Result, Schema, pipe } from "effect";
 import { effunct } from "effective-modules";
 import { libraryModules } from "../index";
 import { DaemonImpl } from "../daemon/impl";
@@ -11,7 +11,7 @@ import { GitImpl } from "../git/impl";
 import type { Remote } from "../git/interface";
 import { OSPlatformImpl } from "../os-platform/impl";
 import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";
-import type { CompileExecutableInput } from "../os-platform/interface";
+import type { CompileExecutableInput, SpawnProcessInput } from "../os-platform/interface";
 import { PackageImpl } from "../package/impl";
 import { BuilderImpl } from "./impl";
 import { PackageJsonSchema, REQUIRED_SCRIPTS, type PackageJson } from "../../public/manifest";
@@ -136,7 +136,18 @@ const buildWith = (input: { readonly root: string; readonly manifest: PackageJso
                 *getExecutablePath() {
                   return process.execPath;
                 },
-                *spawnProcess() {
+                *spawnProcess({ args }: SpawnProcessInput) {
+                  // As tsc, whose output folder follows --outDir, emits a source file and its tests, one of each extension.
+                  const maybeOutDir = Arr.get(args, args.indexOf("--outDir") + 1);
+                  if (args.includes("--outDir") && Option.isSome(maybeOutDir)) {
+                    mkdirSync(maybeOutDir.value, { recursive: true });
+                    for (const file of [
+                      "index.js",
+                      ...["js", "mjs", "cjs", "jsx"].flatMap((extension) => [`a.test.${extension}`, `a.test.${extension}.map`]),
+                    ]) {
+                      writeFileSync(join(maybeOutDir.value, file), "");
+                    }
+                  }
                   return { exitCode: 0, stdout: "not the protocol", stderr: "" };
                 },
                 *compileExecutable({ entrypoint, outfile }: CompileExecutableInput) {
@@ -343,15 +354,24 @@ describe("copying jive.library.copy into the base package", () => {
     expect(existsSync(join(root, "dist"))).toBe(false);
   });
 
-  // The emit step is where an earlier builder wrote include and exclude into tsconfig.json. Here tsc is a fake that emits nothing,
-  // so the build fails right after it, on the folder that tsc would have written.
+  // The emit step is where an earlier builder wrote include and exclude into tsconfig.json. Here tsc is a fake.
   test("leaves the package's tsconfig.json as it was", async () => {
     const root = makePackage();
     writeFileSync(join(root, "tsconfig.json"), `{ "extends": "jive-abstract-library/tsconfig.json" }\n`);
     mkdirSync(join(root, "src"), { recursive: true });
     writeFileSync(join(root, "src", "index.ts"), "export const answer = 42;\n");
-    expect(Option.getOrThrow(Result.getFailure(await build(root, [])))).toContain(join(root, "dist", "base", "dist"));
+    expect(Result.isSuccess(await build(root, []))).toBe(true);
     expect(existsSync(join(root, "dist", "build-temp"))).toBe(false);
     expect(readFileSync(join(root, "tsconfig.json"), "utf8")).toBe(`{ "extends": "jive-abstract-library/tsconfig.json" }\n`);
+  });
+
+  test("ships no test, as source, emitted or as a source map, whatever TypeScript extension it has", async () => {
+    const root = makePackage();
+    mkdirSync(join(root, "src"), { recursive: true });
+    const extensions = ["ts", "tsx", "mts", "cts"];
+    for (const file of ["index.ts", "tests.ts", ...extensions.map((extension) => `a.test.${extension}`)]) writeFileSync(join(root, "src", file), "");
+    expect(Result.isSuccess(await build(root, []))).toBe(true);
+    expect(readdirSync(join(root, "dist", "base", "src")).toSorted()).toEqual(["index.ts", "tests.ts"]);
+    expect(readdirSync(join(root, "dist", "base", "dist"))).toEqual(["index.js"]);
   });
 });

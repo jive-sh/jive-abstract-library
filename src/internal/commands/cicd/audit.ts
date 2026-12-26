@@ -3,8 +3,7 @@ import { Effect, Option, type FileSystem, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
 import { checkEnvironment } from "../../common/environment";
 import { runEvery } from "../../common/run-every";
-import { isInstalledIsolated } from "../../common/shipped-package";
-import { TSCONFIG_FILE, TYPESCRIPT_FILE, readTsconfig, typeScriptCompiler } from "../../common/typescript";
+import { TSCONFIG_FILE, TYPESCRIPT_FILE, cannotFollowLinks, readTsconfig, typeScriptCompiler } from "../../common/typescript";
 import { makeCicdCommand } from "../../common/command";
 import { libraryModules, type LibraryModules } from "../../modules";
 import { SPAWN_PROCESS_DEFAULTS } from "../../modules/os-platform/interface";
@@ -38,8 +37,7 @@ function* typeCheck(): EffectGen<void, string, AuditModules> {
     yield* Effect.log("Nothing to type-check: the package has no TypeScript file");
     return;
   }
-  const maybePreservesLinks = Option.flatMapNullishOr(maybeTsconfig, ({ options }) => options.preserveSymlinks);
-  if (Option.contains(maybePreservesLinks, true) && (yield* isInstalledIsolated())) {
+  if (yield* cannotFollowLinks(rootDir)) {
     return yield* Effect.fail(
       `Bun's isolated install links each dependency to a store, and TypeScript finds what a dependency itself depends on only by following` +
         ` the link. Turn that on in ${TSCONFIG_FILE}: "compilerOptions": { "preserveSymlinks": false }`,

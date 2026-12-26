@@ -42,7 +42,8 @@ const SOURCE_ENTRYPOINT = "src/index.ts";
 const EMITTED_ENTRYPOINT = "index.js";
 const SOURCE_SUFFIX = ".ts";
 const COMPLETION_PROBE_TIMEOUT_MS = 30_000;
-const TEST_SUFFIXES = [".test.ts", ".test.js", ".test.js.map"] as const;
+/** A test beside the source it tests, as written, as emitted and its source map. None ships. */
+const TEST_FILE = /\.test\.(?:[cm]?[jt]s|[jt]sx)(?:\.map)?$/;
 /** What tsc compiles, declaration files included; every other file under src is copied into the emitted JS unchanged. */
 const TYPESCRIPT_SUFFIXES = [".ts", ".tsx", ".mts", ".cts"] as const;
 
@@ -345,7 +346,7 @@ export class BuilderImpl
       const path = resolve(dir, child);
       if ((yield* this.fsOp(fs.stat(path))).type === "Directory") {
         yield* this.removeTests(path);
-      } else if (TEST_SUFFIXES.some((suffix) => child.endsWith(suffix))) {
+      } else if (TEST_FILE.test(child)) {
         yield* this.fsOp(fs.remove(path));
       }
     }

@@ -32,7 +32,8 @@ const FORMAT_ARGS = ["--no-config", "--no-editorconfig"] as const;
  */
 const FIX_LINT_FINDINGS =
   "fix each finding above: it names the file, the line, the rule and what is wrong, and for a banned form what to use instead." +
-  " For a no-unsafe rule, the value is any: decode it with Effect's Schema, or declare its type where it comes from";
+  " For a no-unsafe rule, the value is any: decode it with Effect's Schema, or declare its type where it comes from." +
+  " Where the type can't be resolved, nothing declares it: install the package that does, or add its library, such as DOM, to lib in tsconfig.json";
 const FIX_TYPED_FINDINGS = "fix each finding above: it names the file, the line, the rule and what to use instead";
 
 /** As arguments that are paths, whatever character they begin with. */

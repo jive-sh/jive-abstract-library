@@ -1,4 +1,4 @@
-import { Effect, FileSystem, Option, Schema, pipe } from "effect";
+import { Array as Arr, Effect, FileSystem, Option, Schema, pipe } from "effect";
 import { implementing, type EffectGen } from "effective-modules";
 import { dirname, relative, resolve, sep } from "node:path";
 import { name as PACKAGE_NAME } from "../../../../package.json";
@@ -10,9 +10,9 @@ import { libraryModules, type LibraryModules } from "../index";
 import { SOURCE_CHECKS } from "./checks";
 import type { ISourceChecks } from "./interface";
 import { ESLINT_FILES, isSettingsFile, settingsInBunfig, settingsInPackageJson } from "./package-settings";
-import { findUntypedFolders } from "./nested-packages";
 import type { PackageFiles } from "./package-files";
 import { requireLintingBun, runBunTool, shippedSettingsPath, type BunToolInput } from "./shipped-bun";
+import { findUntypedFiles } from "./untyped-files";
 
 /** The files `bun lint` and `bun fmt` check. */
 const SOURCE_FILE = /\.(?:[cm]?[jt]s|[jt]sx)$/;
@@ -59,13 +59,9 @@ export class SourceChecksImpl
     }
 
     yield* Effect.log(`Checking ${files.length} files with the settings in ${settingsPath}`);
-    const untypedFolders = yield* this.provided(findUntypedFolders({ rootDir, files }));
-    for (const { folder, files: untyped, total, missing } of untypedFolders) {
-      yield* Effect.log(
-        `The rules that need types leave out ${untyped.length} of the ${total} files in ${folder}: they import what isn't there (${missing.join(", ")})`,
-      );
-    }
-    const untyped = untypedFolders.flatMap((each) => each.files);
+    const leftOut = yield* this.provided(findUntypedFiles({ rootDir, files }));
+    for (const { description } of leftOut) yield* Effect.log(`The rules that need types leave out ${description}`);
+    const untyped = Arr.dedupe(leftOut.flatMap((each) => each.files));
     const checks = SOURCE_CHECKS.map((check) =>
       pipe(
         Effect.log(`Running ${check.name}`),

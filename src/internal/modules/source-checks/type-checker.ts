@@ -1,4 +1,4 @@
-import { Array as Arr, Effect, FileSystem, Option, Record, pipe } from "effect";
+import { Array as Arr, Effect, type FileSystem, Option, Record, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
 import { relative, resolve, sep } from "node:path";
 import type { SourceFile } from "typescript7/ast";
@@ -8,7 +8,7 @@ import { errorMessage } from "../../common/json";
 import { shippedPackageDir } from "../../common/shipped-package";
 import { TSCONFIG_FILE } from "../../common/typescript";
 import type { LibraryModules } from "../index";
-import { type PackageFiles, foldersOf } from "./package-files";
+import { type PackageFiles, findTsconfigs } from "./package-files";
 
 /** A file that only declares types for others: it is loaded, and has no values to check. */
 const DECLARATION_FILE = /\.d\.[cm]?ts$/;
@@ -42,22 +42,11 @@ function* compilerPath(): EffectGen<string, string, LibraryModules.OSPlatform | 
 
 /** The files under each tsconfig.json, by its path: a file belongs to the nearest one above it. */
 function* groupByTsconfig(input: PackageFiles): EffectGen<Record<string, ReadonlyArray<string>>, string, FileSystem.FileSystem> {
-  const { rootDir, files } = input;
-  const fs = yield* FileSystem.FileSystem;
-  const folders = Arr.dedupe(files.flatMap((file) => foldersOf({ rootDir, file })));
-  const configured = yield* pipe(
-    Effect.filter(folders, (folder) => fs.exists(resolve(folder, TSCONFIG_FILE)), { concurrency: "unbounded" }),
-    Effect.mapError((e) => e.message),
-  );
-  const grouped = yield* Effect.forEach(files, (file) =>
-    pipe(
-      foldersOf({ rootDir, file }),
-      Arr.findFirst((folder) => configured.includes(folder)),
-      Option.match({
-        onNone: () => Effect.fail(`no ${TSCONFIG_FILE} is above ${file}, so its types can't be checked`),
-        onSome: (folder) => Effect.succeed({ file, tsconfig: resolve(folder, TSCONFIG_FILE) }),
-      }),
-    ),
+  const grouped = yield* Effect.forEach(yield* findTsconfigs(input), ({ file, maybeTsconfig }) =>
+    Option.match(maybeTsconfig, {
+      onNone: () => Effect.fail(`no ${TSCONFIG_FILE} is above ${file}, so its types can't be checked`),
+      onSome: (tsconfig) => Effect.succeed({ file, tsconfig }),
+    }),
   );
   return pipe(
     Arr.groupBy(grouped, ({ tsconfig }) => tsconfig),

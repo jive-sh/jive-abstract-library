@@ -6,7 +6,7 @@ import type { LibraryModules } from "../modules";
 import { PACKAGE_JSON_FILE } from "./constants";
 import { findPackage } from "./find-package";
 import { readManifestFile } from "./manifest-file";
-import { shippedPackageDir } from "./shipped-package";
+import { isInstalledIsolated, shippedPackageDir } from "./shipped-package";
 
 export const TSCONFIG_FILE = "tsconfig.json";
 
@@ -55,4 +55,13 @@ export function* readTsconfig(rootDir: string): EffectGen<Option.Option<ts.Parse
     ),
   );
   return Option.isSome(maybeParsed) ? maybeParsed : yield* Effect.fail(`Cannot read ${path}: ${problems.join("\n")}`);
+}
+
+/**
+ * Whether TypeScript can't find the types a dependency itself depends on: Bun's isolated install links each dependency to a
+ * store, where only following the link leads to them, and the package's tsconfig.json keeps TypeScript from following.
+ */
+export function* cannotFollowLinks(rootDir: string): EffectGen<boolean, string, LibraryModules.OSPlatform | FileSystem.FileSystem> {
+  const maybePreserved = Option.flatMapNullishOr(yield* readTsconfig(rootDir), ({ options }) => options.preserveSymlinks);
+  return Option.contains(maybePreserved, true) && (yield* isInstalledIsolated());
 }

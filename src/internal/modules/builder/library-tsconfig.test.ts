@@ -12,6 +12,16 @@ import { currentEnvironment } from "../../common/environment";
  */
 
 const root = join(import.meta.dir, "..", "..", "..", "..");
+const JSX_VIEW = `declare global {
+  namespace JSX {
+    interface IntrinsicElements {
+      readonly br: {};
+    }
+  }
+}
+const h = (tag: string) => tag;
+export const view = <br />;
+`;
 const base = join(root, "dist", "base");
 const built = existsSync(join(base, "tsconfig.json"));
 if (!built && "CI" in process.env) throw new Error(`${base} has no tsconfig.json: CI runs the build before this test`);
@@ -47,6 +57,25 @@ test.skipIf(!built || process.platform === "win32")(
       writeFileSync(join(consumer, "src", "index.ts"), "const names: Array<string> = [];\nexport const first: string = names.join();\n");
       expect(run([tsc, "--noEmit", "-p", "tsconfig.json", "--pretty", "false"], consumer)).toEqual({ exitCode: 0, output: "" });
 
+      // Each on its own, so that one is reached only by the shared include, and beside a .ts file, which is checked too.
+      const wrong = 'export const size: number = "one";\n';
+      for (const [file, text] of Object.entries({ "view.tsx": wrong, "module.mts": wrong, "legacy.cts": 'const size: number = "one";\nexport = size;\n' })) {
+        writeFileSync(join(consumer, "src", file), text);
+        const checked = run([tsc, "--noEmit", "-p", "tsconfig.json", "--pretty", "false"], consumer);
+        expect({ file, ...checked }).toMatchObject({ file, exitCode: 2, output: expect.stringMatching(new RegExp(`^src/${file}\\(1,\\d+\\): error TS2322`)) });
+        rmSync(join(consumer, "src", file));
+      }
+
+      // The package names its own JSX runtime, and the build's tsc emits what nothing imports too.
+      writeFileSync(join(consumer, "src", "view.tsx"), JSX_VIEW);
+      expect(run([tsc, "--noEmit", "-p", "tsconfig.json", "--pretty", "false"], consumer).output).toContain("error TS17004");
+      const own = { extends: "jive-abstract-library/tsconfig.json", compilerOptions: { jsx: "react", jsxFactory: "h" } };
+      writeFileSync(join(consumer, "tsconfig.json"), JSON.stringify(own));
+      const emit = ["--noEmit", "false", "--rewriteRelativeImportExtensions", "--rootDir", "src", "--outDir", "out"];
+      const emitted = run([tsc, "-p", "tsconfig.json", ...emit, "--pretty", "false"], consumer);
+      expect(emitted).toEqual({ exitCode: 0, output: "" });
+      expect(readdirSync(join(consumer, "out")).toSorted()).toEqual(["index.js", "view.js"]);
+
       const ShownConfig = Schema.fromJsonString(
         Schema.Struct({
           include: Schema.Array(Schema.String),
@@ -54,7 +83,7 @@ test.skipIf(!built || process.platform === "win32")(
         }),
       );
       const shown = Schema.decodeUnknownSync(ShownConfig)(run([tsc, "--showConfig", "-p", "tsconfig.json"], consumer).output);
-      expect(shown.include).toEqual([join(consumer, "src", "**", "*.ts")]);
+      expect(shown.include).toEqual(["*.ts", "*.tsx", "*.mts", "*.cts"].map((files) => join(consumer, "src", "**", files)));
       expect(shown.compilerOptions.exactOptionalPropertyTypes).toBe(true);
     } finally {
       rmSync(consumer, { recursive: true, force: true });

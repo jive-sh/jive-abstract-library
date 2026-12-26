@@ -29,6 +29,7 @@
     "allowUnreachableCode": false,
     "allowUnusedLabels": false
   },
-  "include": ["${configDir}/src/**/*.ts"],
+  // Every extension TypeScript reads. A package with .tsx files sets its own "jsx", since only it knows its JSX runtime.
+  "include": ["${configDir}/src/**/*.ts", "${configDir}/src/**/*.tsx", "${configDir}/src/**/*.mts", "${configDir}/src/**/*.cts"],
   "exclude": ["${configDir}/dist", "${configDir}/node_modules"]
 }

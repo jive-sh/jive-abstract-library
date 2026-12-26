@@ -12,23 +12,28 @@ import { type TypedRule, answerPerType, findingAt, hasPart, messageOf, partsOf }
  * undefined doesn't: a library takes and gives those whole (a JSON Web Key, a compiler's host), and there copying one is right.
  */
 
-/** An object that an object literal takes in, as a spread or as a property's value. */
+/** An object that an object literal takes in, as a spread or as a property's value, an array holds or a function returns. */
 interface TakenObject {
   readonly node: Node;
   /** The node to ask the type of: for `{ env }` it is the property. */
   readonly typed: Node;
-  /** The expression whose expected type is where the object goes: the literal for a spread, the value for a property. */
+  /** The expression whose expected type is where the object goes: the literal for a spread, and otherwise the object itself. */
   readonly expected: Expression;
 }
 
 function takenObjects(source: SourceFile): ReadonlyArray<TakenObject> {
   const taken: Array<TakenObject> = [];
+  const take = (node: Expression): void => {
+    // An object written out right here is reported at what it takes in.
+    if (!is.isObjectLiteralExpression(node)) taken.push({ node, typed: node, expected: node });
+  };
   const visit = (node: Node): void => {
     if (is.isSpreadAssignment(node) && is.isObjectLiteralExpression(node.parent))
       taken.push({ node: node.expression, typed: node.expression, expected: node.parent });
-    // An object written out right here is reported at what it takes in.
-    if (is.isPropertyAssignment(node) && !is.isObjectLiteralExpression(node.initializer))
-      taken.push({ node: node.initializer, typed: node.initializer, expected: node.initializer });
+    if (is.isPropertyAssignment(node)) take(node.initializer);
+    if (is.isArrayLiteralExpression(node)) node.elements.filter((element) => !is.isSpreadElement(element)).forEach(take);
+    if (is.isArrowFunction(node) && !is.isBlock(node.body)) take(node.body);
+    if (is.isReturnStatement(node)) Option.map(Option.fromUndefinedOr(node.expression), take);
     if (is.isShorthandPropertyAssignment(node) && is.isIdentifier(node.name)) taken.push({ node: node.name, typed: node, expected: node.name });
     node.forEachChild(visit);
   };

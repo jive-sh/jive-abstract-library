@@ -149,7 +149,20 @@ extends that file, this package included. It sets Bun's bundler-mode TypeScript 
 `noUncheckedSideEffectImports`, with `allowUnreachableCode` and `allowUnusedLabels` off.
 
 - Its `include` and `exclude` use `${configDir}`, so they name the extending package's own `src`, `dist` and
-  `node_modules`, never this package's.
+  `node_modules`, never this package's. Every `.ts`, `.tsx`, `.mts` and `.cts` file under `src` is included, so the audit
+  type-checks it and the build emits it, imported or not. Of two files that differ only in extension, such as `view.ts` and
+  `view.tsx`, TypeScript reads the `.ts` one alone.
+- **A package with `.tsx` files sets its own `jsx`**, since only it knows its JSX runtime, and adds `DOM` to `lib` if it runs
+  in a browser. Without `jsx`, TypeScript refuses the first tag. A published library uses `react-jsx`, which emits `.js`;
+  `preserve` emits `.jsx` files that only a bundler can read:
+
+```json
+{
+  "extends": "jive-abstract-library/tsconfig.json",
+  "compilerOptions": { "lib": ["ESNext", "DOM"], "jsx": "react-jsx", "jsxImportSource": "react" }
+}
+```
+
 - A package also type-checks the `.ts` source its dependencies ship, since `skipLibCheck` skips only `.d.ts` files.
   So a package passes these checks only once every dependency that ships source passes them too.
 - **A package in a Bun workspace turns `preserveSymlinks` off.** Bun installs a workspace's dependencies as links into a
@@ -161,6 +174,8 @@ extends that file, this package included. It sets Bun's bundler-mode TypeScript 
 { "extends": "jive-abstract-library/tsconfig.json", "compilerOptions": { "preserveSymlinks": false } }
 ```
 
+- **A package that gets this library through another abstract extends that abstract's `tsconfig.json`**, not this one, which
+  it can't reach in an isolated install ([for abstracts extending this one](#for-abstracts-extending-this-one)).
 - **A path alias stays in the package's own `tsconfig.json`**, beside the `extends`. Bun resolves an extended file's
   `paths` from that file's folder and doesn't substitute `${configDir}` there, so an alias in the shared file would
   point into `node_modules/jive-abstract-library`:
@@ -215,7 +230,8 @@ where it comes from. A test may assign and pass one, because `bun:test` types it
 
 **An object that holds properties under any name is refused when it is passed on whole** and those can be null or
 undefined, as in `{ ...process.env }` or `{ env: process.env }`: no property is read there, so nothing else would find them.
-`no-nullable-object` asks for an object of only the ones that are set. For the environment that is `currentEnvironment()`,
+An array that holds such an object and a function that returns one are refused too. `no-nullable-object` asks for an object
+of only the ones that are set. For the environment that is `currentEnvironment()`,
 which this package exports:
 
 ```ts
@@ -237,7 +253,8 @@ Five ways past these checks remain:
   libraries take and give such objects: `JSON.stringify({ ...publicKey, kid })` for a `JsonWebKey`, whose every property is
   optional, or `{ ...ts.sys, readFile }`;
 - an object that holds them under any name, passed as an argument by itself (`Object.values(process.env)`), since that is also
-  how one is converted;
+  how one is converted, given a name (`const env = process.env`), since its properties are checked where they are read, or
+  handed to a function that takes any type (`Effect.sync(() => process.env)`);
 - plain JavaScript, which declares no types.
 
 **When a check fails**, the others still run, so one audit reports everything. Each finding shows the line, what is
@@ -259,7 +276,7 @@ error: This can be undefined: pass it to Option.fromUndefinedOr right here.  no-
 
 Running bun fmt
 src/ages.ts
-✗ bun lint failed: fix each finding above: it names the file, the line, the rule and what is wrong, and for a banned form what to use instead. For a no-unsafe rule, the value is any: decode it with Effect's Schema, or declare its type where it comes from
+✗ bun lint failed: fix each finding above: it names the file, the line, the rule and what is wrong, and for a banned form what to use instead. For a no-unsafe rule, the value is any: decode it with Effect's Schema, or declare its type where it comes from. Where the type can't be resolved, nothing declares it: install the package that does, or add its library, such as DOM, to lib in tsconfig.json
 ✗ type-aware rules failed: fix each finding above: it names the file, the line, the rule and what to use instead
 ✗ bun fmt failed: the files listed above aren't formatted. Format them with:
     BUN_BE_BUN=1 node_modules/jive-abstract-library/bin/jive-library --config=node_modules/jive-abstract-library/bunfig.toml fmt --no-script --no-config --no-editorconfig
@@ -278,6 +295,11 @@ then nothing is known of their types. The rules that need types leave out the fi
 a file that isn't there, and the audit names the folder and what is missing. Install its dependencies before the audit to
 have those files checked too. Everything else still applies to them. A file that can run is never left out, so a
 `package.json` can't hide a package's own source. The audit fails, naming the file, on one there that isn't valid code.
+
+Two more cases leave files out of the rules that need types, and the audit says so. Plain JavaScript in a package with no
+`tsconfig.json` is one, since nothing says what types it can use; TypeScript in such a package still fails the type check and
+those rules. The other is a package whose dependencies have no types until it turns `preserveSymlinks` off
+([the shared tsconfig](#the-shared-tsconfig)): the type check fails naming that, and the findings it would cause are left out.
 
 **To format a package**, run this in its folder. The audit prints the command when a file needs it:
 
@@ -337,6 +359,20 @@ It runs the `jive-library` of the `jive-abstract-library` the abstract depends o
 hook's environment, input and output, and fails when that hook fails. It finds it as Node.js finds a package from the
 abstract's own folder, so the abstract has `jive-abstract-library` in its `dependencies`, and a package that uses the
 abstract needs neither it nor TypeScript of its own.
+
+**An abstract publishes a `tsconfig.json` of its own for its packages to extend.** In a workspace that Bun installs the
+isolated way, a package can reach only what it depends on itself, so `"extends": "jive-abstract-library/tsconfig.json"` fails
+with TS6053 in a package that gets this library through the abstract. The abstract's file extends this one, and can add what
+every package of its kind needs:
+
+```json
+{ "extends": "jive-abstract-library/tsconfig.json" }
+```
+
+The abstract lists it in `jive.library.copy`, so that it ships and `exports` names it, and its template's `tsconfig.json` is
+`{ "extends": "jive-abstract-<kind>/tsconfig.json" }`. This is the abstract's own root `tsconfig.json` when that says nothing
+about the abstract alone. One with a `paths` or an `exclude` for the abstract's own source would hand those to every package, so
+the abstract then publishes another file, such as `tsconfig.package.json`.
 
 ## Developing
 

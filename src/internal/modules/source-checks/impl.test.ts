@@ -500,6 +500,12 @@ export const property = [{ env: process.env }];
 export const listed = JSON.stringify({ rooms });
 export const both = [{ ...either }];
 export const later = { ...names2.names };
+export const element = [process.env];
+export const arrow = () => process.env;
+export function returned() {
+  return process.env;
+}
+export const method = { read: () => (flag ? process.env : process.env) };
 `;
 /**
  * Objects whose own known properties can be undefined, which libraries take and give whole, a library's own options given
@@ -516,6 +522,12 @@ export const environment = { ...Record.getSomes(Record.map(process.env, Option.f
 export const signing = JSON.stringify({ ...key, kid: "1" });
 export const host = (): ts.System => ({ ...ts.sys, newLine: "" });
 export const compiler = (): ts.CompilerOptions => ({ ...options, strict: true });
+export const same = (): ts.CompilerOptions => options;
+export const several: ReadonlyArray<ts.CompilerOptions> = [options];
+export function given(): ts.CompilerOptions {
+  return options;
+}
+export const keys = [Object.keys(process.env), Record.map(process.env, Option.fromUndefinedOr)];
 export const all = [{ list }, { length: list.length, ages }, { ...json }, { json }];
 `;
 
@@ -532,6 +544,10 @@ testBuilt(
       { place: "14:40", can: "null", converter: "fromNullOr" },
       { place: "15:27", can: "null or undefined", converter: "fromNullishOr" },
       { place: "16:27", can: "undefined", converter: "fromUndefinedOr" },
+      { place: "17:25", can: "undefined", converter: "fromUndefinedOr" },
+      { place: "18:28", can: "undefined", converter: "fromUndefinedOr" },
+      { place: "20:10", can: "undefined", converter: "fromUndefinedOr" },
+      { place: "22:37", can: "undefined", converter: "fromUndefinedOr" },
     ];
     expect(found).toEqual(
       expected.map(
@@ -706,8 +722,79 @@ testBuilt(
     const { exitCode, output } = audit(makeIsolatedPackage(extending({})));
     expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
     expect(output).toContain(`Turn that on in tsconfig.json: "compilerOptions": { "preserveSymlinks": false }`);
+    // Without its types, bun:test alone gave several no-unsafe findings in every test file.
+    expect(output).toContain(`${LEFT_OUT} every file: no dependency has types until tsconfig.json says "preserveSymlinks": false`);
+    expect(output).toContain("No problems in 2 files");
+    expect(output).toContain("Nothing for these rules to check");
+    expect(output.split("\n").filter((line) => line.startsWith("✗ "))).toHaveLength(1);
+    const banned = audit(makeIsolatedPackage({ ...extending({}), "src/bad.ts": "export const a = null\n" }));
+    expect(banned.output).toContain(NULL);
+    expect(banned.output).toContain("✗ bun fmt failed");
     expect(audit(makeIsolatedPackage(extending({ preserveSymlinks: false })))).toMatchObject({ exitCode: 0 });
     expect(audit(makePackage(extending({})))).toMatchObject({ exitCode: 0 });
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+testBuilt(
+  "checks the types of a package that extends the tsconfig.json its abstract publishes, where this library's own can't be reached",
+  () => {
+    // The abstract in the store, with this library beside it. The package has a link to the abstract alone.
+    const store = join(dirname(isolated), "..", "jive-abstract-sample@1.0.0", "node_modules");
+    mkdirSync(join(store, "jive-abstract-sample"), { recursive: true });
+    writeFileSync(join(store, "jive-abstract-sample", "package.json"), "{}");
+    writeFileSync(join(store, "jive-abstract-sample", "tsconfig.json"), `{ "extends": "${LIBRARY}/tsconfig.json" }`);
+    symlinkSync(join(isolated, LIBRARY), join(store, LIBRARY));
+    const extending = (extended: string) => {
+      const dir = makeIsolatedPackage({
+        "tsconfig.json": JSON.stringify({ extends: `${extended}/tsconfig.json`, compilerOptions: { preserveSymlinks: false } }),
+        "src/first.ts": "export const first = (names: ReadonlyArray<string>): string => names[0];\n",
+      });
+      unlinkSync(join(dir, "node_modules", LIBRARY));
+      symlinkSync(join(store, "jive-abstract-sample"), join(dir, "node_modules", "jive-abstract-sample"));
+      return audit(dir).output;
+    };
+    expect(extending(LIBRARY)).toContain(`error TS6053: File '${LIBRARY}/tsconfig.json' not found`);
+    const reached = extending("jive-abstract-sample");
+    expect(reached).not.toContain("TS6053");
+    // noUncheckedIndexedAccess is this library's setting, and only the type check reads the package's own.
+    expect(reached).toContain("src/first.ts(1,64): error TS2322");
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+testBuilt(
+  "leaves plain JavaScript without a tsconfig.json out of the rules that need types, says so, and checks TypeScript beside it",
+  () => {
+    const page = 'document.title = "Home";\nexport const twice = (value) => value.count * 2;\n';
+    const without = (files: Readonly<Record<string, string>>) => {
+      const dir = makePackage({ "src/page.js": page, ...files });
+      for (const file of ["tsconfig.json", "src/greeting.ts", "src/greeting.test.ts"]) unlinkSync(join(dir, file));
+      expect(run({ cmd: ["git", "add", "--all"], cwd: dir })).toMatchObject({ exitCode: 0 });
+      return audit(dir);
+    };
+    const plain = without({});
+    expect(plain).toMatchObject({ exitCode: 0 });
+    expect(plain.output).toContain(`${LEFT_OUT} 1 JavaScript file(s): no tsconfig.json says what types they can use`);
+    expect(without({ "src/page.js": `${page}export const a = null;\n` }).output).toContain(NULL);
+
+    const beside = without({ "src/parsed.ts": 'export const parsed: string = JSON.parse("1");\n' });
+    expect(beside).toMatchObject({ exitCode: 1 });
+    expect(findingsAt(beside.output, "src/parsed.ts:1").join()).toContain("no-unsafe-assignment");
+    expect(beside.output).toContain("✗ tsc exited");
+    expect(beside.output).toContain("no tsconfig.json is above src/parsed.ts, so its types can't be checked");
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+testBuilt(
+  "says where to find a type that can't be resolved",
+  () => {
+    const { exitCode, output } = audit(makePackage({ "src/page.ts": 'document.title = "Home";\n' }));
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    expect(output).toContain(
+      "Where the type can't be resolved, nothing declares it: install the package that does, or add its library, such as DOM, to lib in tsconfig.json",
+    );
   },
   AUDIT_TIMEOUT_MS,
 );

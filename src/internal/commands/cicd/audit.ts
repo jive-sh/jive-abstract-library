@@ -9,7 +9,7 @@ import { libraryModules, type LibraryModules } from "../../modules";
 import { SPAWN_PROCESS_DEFAULTS } from "../../modules/os-platform/interface";
 import { TestSelection } from "../../modules/test-selection/interface";
 import { hasTestFile } from "../../modules/test-selection/test-files";
-import { listUnreadFiles } from "./unread-files";
+import { checkLeftOutFiles } from "./left-out-files";
 
 type AuditModules = LibraryModules.OSPlatform | LibraryModules.Git | LibraryModules.PipelineHistory | LibraryModules.TestSelection | FileSystem.FileSystem;
 
@@ -26,8 +26,9 @@ function* runCheck(input: { readonly command: string; readonly args: ReadonlyArr
 }
 
 /**
- * Type-checks the whole package. tsc fails when it finds nothing to check, which is right for a tsconfig.json that misses
- * the package's TypeScript and wrong for a package that has none, so only the second is passed over.
+ * Type-checks the whole package: what its tsconfig.json includes, as `tsc` does, then every other TypeScript file git tracks.
+ * tsc fails when it finds nothing to check, which is right for a tsconfig.json that misses the package's TypeScript and wrong
+ * for a package that has none, so only the second is passed over.
  */
 function* typeCheck(): EffectGen<void, string, AuditModules> {
   const rootDir = yield* (yield* libraryModules.OSPlatform).getCurrentDirectory();
@@ -47,8 +48,12 @@ function* typeCheck(): EffectGen<void, string, AuditModules> {
   const { command, args } = yield* typeScriptCompiler(rootDir);
   const typeChecking = [...args, "--noEmit", "-p", TSCONFIG_FILE];
   yield* Effect.log(`Type-checking with ${typeChecking.join(" ")}`);
-  const exitCode = yield* runCheck({ command, args: typeChecking });
-  if (exitCode !== 0) return yield* Effect.fail(`tsc exited ${exitCode}`);
+  const included = Effect.gen(function* () {
+    const exitCode = yield* runCheck({ command, args: typeChecking });
+    if (exitCode !== 0) return yield* Effect.fail(`tsc exited ${exitCode}`);
+  });
+  // Without a tsconfig.json, tsc has said so, and nothing says how to check any file.
+  yield* runEvery([included, ...(Option.isSome(maybeTsconfig) ? [Effect.gen(checkLeftOutFiles)] : [])]);
 }
 
 /** Runs the test files that depend on what changed since the branch last passed. */
@@ -98,12 +103,9 @@ function* selectTests(): EffectGen<TestSelection, string, AuditModules> {
 
 export const audit = makeCicdCommand(
   "audit",
-  "type-check the package, run the test files that depend on a file changed since the branch's last passed pipeline run, lint it and check its formatting: every check runs, and the failures are listed at the end",
+  "type-check every TypeScript file git tracks, run the test files that depend on a file changed since the branch's last passed pipeline run, lint it and check its formatting: every check runs, and the failures are listed at the end",
   function* () {
     const sourceChecks = yield* libraryModules.SourceChecks;
-    yield* pipe(
-      runEvery([Effect.gen(typeCheck), Effect.gen(testChanges), Effect.gen(() => sourceChecks.checkSource()), Effect.gen(listUnreadFiles)]),
-      Effect.provide(BunFileSystem.layer),
-    );
+    yield* pipe(runEvery([Effect.gen(typeCheck), Effect.gen(testChanges), Effect.gen(() => sourceChecks.checkSource())]), Effect.provide(BunFileSystem.layer));
   },
 );

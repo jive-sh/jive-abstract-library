@@ -204,7 +204,7 @@ test.each([
 );
 
 const FIXTURE = '{ "name": "fixture", "dependencies": { "third-party": "1.0.0" } }';
-/** One file that the type check reads, and one or more for each reason it doesn't read others, each clean for the lint. */
+/** One file that tsconfig.json reads, and one or more for each reason it leaves others out, each clean for the lint. */
 const PARTLY_READ = {
   "tsconfig.json": COVERS_SRC,
   "src/index.ts": 'export { helper } from "../lib/imported";\n',
@@ -212,8 +212,7 @@ const PARTLY_READ = {
   "src/view.ts": "export const view = 1;\n",
   "src/view.tsx": "export const view = 1;\n",
   "src/types.d.ts": "declare const VERSION: string;\n",
-  "lib/types.d.ts": "declare const OTHER: string;\n",
-  "test/hooks.ts": "export const hooks = 1;\n",
+  "test/hooks.ts": "export const hooks = [VERSION];\n",
   "test/fakes/api.ts": "export const api = 1;\n",
   "tsconfig.tools.json": '{ "extends": "./tsconfig.json", "include": ["tools"] }',
   "tools/run.ts": "export const run = 1;\n",
@@ -223,47 +222,96 @@ const PARTLY_READ = {
   "fixture/index.ts": 'export { third } from "third-party";\n',
   "fixture/theme.ts": "export const theme = 1;\n",
 };
+const failuresIn = (output: string): ReadonlyArray<string> => output.split("\n").filter((line) => line.startsWith("✗ "));
+const LEFT_OUT = "✗ the type check of files that tsconfig.json leaves out exited 2, with the options of";
 
-test("lists the TypeScript that git tracks and the type check doesn't read, last, and passes", async () => {
+test("type-checks what tsconfig.json leaves out too, and says how much, and what can't be checked", async () => {
   const dir = makePackageOf(PARTLY_READ);
-  writeFileSync(join(dir, "test", "untracked.ts"), "export const untracked = 1;\n");
+  writeFileSync(join(dir, "test", "untracked.ts"), 'export const untracked: number = "one";\n');
+  rmSync(join(dir, "test", "fakes", "api.ts"));
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
-  expect(output.slice(output.indexOf("The type check doesn't read")).trim()).toBe(
-    [
-      "The type check doesn't read 5 of the 10 TypeScript files git tracks, so a type error in one passes. A later version of jive-abstract-library will fail on it:",
-      '  2 in no tsconfig. Add their folders to "include" in tsconfig.json, or take them out of its "exclude":',
-      "    test/: fakes/api.ts, hooks.ts",
-      "  1 only in another tsconfig, which this audit doesn't run. Add them to tsconfig.json as well, or, if they need other options, move that config to tsconfig.json in their folder:",
-      "    tsconfig.tools.json: 1 in tools/",
-      "  1 in a tsconfig.json of their own folder, which that version reads: nothing to set up:",
-      "    design/tsconfig.json: 1 in design/",
-      "  1 skipped, since TypeScript reads one of two files whose names differ only in extension. Rename one:",
-      "    src/view.tsx, beside src/view.ts",
-      "  2 more can't be checked, as the dependencies of fixture aren't installed",
-    ].join("\n"),
-  );
+  expect(output.split("\n").filter((line) => line.includes("TypeScript file(s)"))).toEqual([
+    "2 TypeScript file(s) can't be type-checked, as the dependencies of fixture aren't installed",
+    "Type-checking 1 TypeScript file(s) more with the options of design/tsconfig.json",
+    "Type-checking 3 TypeScript file(s) more with the options of tsconfig.json",
+  ]);
 }, 60_000);
 
-test("keeps the failures after that list, and drops from it what the package then covers", async () => {
-  const dir = makePackageOf({ ...PARTLY_READ, "test/hooks.ts": 'export const hooks: number = "one";\n' });
-  const missed = await audit({ dir, launch: FROM_SOURCE });
-  expect(missed.exitCode).toBe(0);
-  writeFileSync(join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions: { noEmit: true, types: [] }, include: ["src", "test", "tools"] }));
+test.each([
+  { where: "a folder in no tsconfig", file: "test/hooks.ts", tsconfig: "tsconfig.json" },
+  { where: "a folder only another tsconfig names", file: "tools/run.ts", tsconfig: "tsconfig.json" },
+  { where: "a folder with a tsconfig.json of its own", file: "design/page.ts", tsconfig: "design/tsconfig.json" },
+  { where: "a .tsx file beside a .ts file of its name", file: "src/view.tsx", tsconfig: "tsconfig.json" },
+])(
+  "fails on a type error in $where",
+  async ({ file, tsconfig }) => {
+    const dir = makePackageOf({ ...PARTLY_READ, [file]: 'export const wrong: number = "one";\n' });
+    const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    expect(Bun.stripANSI(output)).toContain(`${file}:1:14 - error TS2322`);
+    expect(failuresIn(output)).toEqual([`${LEFT_OUT} ${tsconfig}`]);
+  },
+  60_000,
+);
+
+test("lists the failures of every part of the type check, and an error in a file two of them read once", async () => {
+  const wrong = 'export const wrong: number = "one";\n';
+  const files = { "src/index.ts": wrong, "test/hooks.ts": `export { wrong as other } from "../src/index";\n${wrong}`, "design/page.ts": wrong };
+  const { output, exitCode } = await audit({ dir: makePackageOf({ ...PARTLY_READ, ...files }), launch: FROM_SOURCE });
+  expect(exitCode).toBe(1);
+  expect(failuresIn(output)).toEqual(["✗ tsc exited 2", `${LEFT_OUT} design/tsconfig.json`, `${LEFT_OUT} tsconfig.json`]);
+  expect([...Bun.stripANSI(output).matchAll(/^src\/index\.ts.*TS2322/gm)]).toHaveLength(1);
+}, 60_000);
+
+test("checks each file with the options nearest to it, whatever those say of the output", async () => {
+  const strict = {
+    extends: "../tsconfig.json",
+    compilerOptions: { strict: true, lib: ["ESNext", "DOM"], composite: true, noEmit: false, outDir: "out", rootDir: "src" },
+    include: ["src"],
+  };
+  const files = {
+    ...PARTLY_READ,
+    "design/tsconfig.json": JSON.stringify(strict),
+    "design/page.ts": "export const page = [document.title];\nexport const first = (names: ReadonlyArray<string>) => names;\n",
+  };
+  expect(await audit({ dir: makePackageOf(files), launch: FROM_SOURCE })).toMatchObject({ exitCode: 0 });
+  const loose = "export const loose = (name) => [typeof name];\n";
+  const { output, exitCode } = await audit({ dir: makePackageOf({ ...files, "design/page.ts": loose, "test/hooks.ts": loose }), launch: FROM_SOURCE });
+  expect(exitCode).toBe(1);
+  // Only design's options ask for a type here.
+  expect(failuresIn(output)).toEqual([`${LEFT_OUT} design/tsconfig.json`]);
+  expect(output).toContain("TS7006");
+}, 60_000);
+
+test("finds the package's own name where the build left the package, by what that exports", async () => {
+  const built = {
+    "package.json": '{ "name": "acme-widgets" }',
+    ".gitignore": "node_modules\ndist\n",
+    "dist/notes.txt": "kept by a build",
+    "dist/linux-x64/package.json": '{ "name": "acme-widgets-linux-x64" }',
+    "dist/published/package.json": '{ "name": "acme-widgets", "exports": { "./config.js": { "types": "./src/config.ts" } } }',
+    "dist/published/src/config.ts": "export type Size = number;\n",
+    "example/tsconfig.json": '{ "compilerOptions": { "types": [], "module": "preserve", "strict": true }, "include": ["."] }',
+  };
+  const using = (path: string, value: string) => ({
+    ...PARTLY_READ,
+    ...built,
+    "example/app.ts": `import type { Size } from "acme-widgets/${path}";\nexport const own: Size = ${value};\n`,
+  });
+  expect(await audit({ dir: makePackageOf(using("config.js", "1")), launch: FROM_SOURCE })).toMatchObject({ exitCode: 0 });
+  const mistyped = await audit({ dir: makePackageOf(using("config.js", '"one"')), launch: FROM_SOURCE });
+  expect(Bun.stripANSI(mistyped.output)).toContain("example/app.ts:2:14 - error TS2322");
+  const unexported = await audit({ dir: makePackageOf(using("other.js", "1")), launch: FROM_SOURCE });
+  expect(Bun.stripANSI(unexported.output)).toContain("example/app.ts:1:27 - error TS2307");
+}, 120_000);
+
+test("fails on a tsconfig.json of a folder that can't be read", async () => {
+  const dir = makePackageOf({ ...PARTLY_READ, "design/tsconfig.json": '{ "extends": "./gone.json" }' });
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
-  expect(output).toContain("test/hooks.ts(1,14): error TS2322");
-  expect(output).toContain("The type check doesn't read 2 of the 10 TypeScript files git tracks");
-  expect(output.trim()).toEndWith("\n✗ tsc exited 2");
-}, 60_000);
-
-test("prints no such list when the type check reads everything, or reads nothing and fails", async () => {
-  const whole = await audit({ dir: makePackageOf({ "tsconfig.json": COVERS_SRC, "src/index.ts": "export const answer = 42;\n" }), launch: FROM_SOURCE });
-  expect(whole).toMatchObject({ exitCode: 0 });
-  expect(whole.output).not.toContain("doesn't read");
-  const nothing = await audit({ dir: makePackageOf({ "tsconfig.json": COVERS_SRC, "lib/index.ts": "export const answer = 42;\n" }), launch: FROM_SOURCE });
-  expect(nothing).toMatchObject({ exitCode: 1 });
-  expect(nothing.output).not.toContain("doesn't read");
+  expect(output).toContain("gone.json");
+  expect(failuresIn(output)).toContain(`${LEFT_OUT} design/tsconfig.json`);
 }, 60_000);
 
 test("type-checks JavaScript that the tsconfig.json asks for", async () => {

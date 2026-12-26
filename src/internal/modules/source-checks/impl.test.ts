@@ -71,7 +71,7 @@ function makePackage(files: Readonly<Record<string, string>>): string {
     "package.json": JSON.stringify(MANIFEST),
     ".gitignore": "node_modules\n",
     "tsconfig.json": JSON.stringify({
-      compilerOptions: { noEmit: true, types: ["bun"], lib: ["esnext"], skipLibCheck: true, module: "preserve" },
+      compilerOptions: { noEmit: true, types: ["bun"], target: "esnext", lib: ["esnext"], skipLibCheck: true, module: "preserve" },
       files: ["src/greeting.ts"],
     }),
     "src/greeting.ts": CLEAN,

@@ -48,7 +48,9 @@
       },
       "runsOnPullRequests": true,
       "runsOn": "ubuntu-latest",
-      "requiredSecrets": []
+      "requiredSecrets": [
+        "NPM_TOKEN"
+      ]
     },
     "library": {
       "daemons": [],
@@ -57,9 +59,7 @@
         "bunfig.toml",
         "tsconfig.json"
       ],
-      "provisionWithJive": {
-        "serverUrl": "https://api.jive.sh"
-      }
+      "provisionWithJive": null
     },
     "abstract": {
       "replacements": {

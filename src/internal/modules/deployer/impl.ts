@@ -1,12 +1,11 @@
 import { Array as Arr, Clock, Effect, FileSystem, Option, Schema, pipe } from "effect";
 import { effunct, implementing, type EffectGen } from "effective-modules";
 import { resolve } from "node:path";
-import { isEnvironment, LOCAL_ENVIRONMENT, type ProvisionWithJive } from "../../public/manifest";
+import { isEnvironment, LOCAL_ENVIRONMENT } from "../../public/manifest";
 import { LOCAL_ALIAS_SUFFIX, OUTDIR, POSTINSTALL_SCRIPT, REPAIR_ONLY_FLAG } from "../../common/constants";
 import { readManifestFile, updateManifestFile } from "../../common/manifest-file";
 import type { DeployPlan } from "../../public/deploy-plan";
 import { libraryModules } from "../index";
-import { organizationNpmOptIn } from "../jive-server/impl";
 import { BASE_PACKAGE_DIR, PLATFORMS } from "../builder/interface";
 import type { PackedTarball } from "../npm/interface";
 import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";
@@ -49,7 +48,7 @@ interface StampedBuild {
 }
 
 export class DeployerImpl
-  extends implementing(libraryModules.Deployer).uses(libraryModules.OSPlatform, libraryModules.Npm, libraryModules.JiveServer, FileSystem.FileSystem)
+  extends implementing(libraryModules.Deployer).uses(libraryModules.OSPlatform, libraryModules.Npm, FileSystem.FileSystem)
   implements IDeployer
 {
   *plan({ environment, sourceCommitSha }: PlanInput): EffectGen<DeployPlan, string> {
@@ -61,7 +60,7 @@ export class DeployerImpl
     return yield* this.dependencies.Npm.planRelease({ name, version: stampedBase, registry: maybeRegistry });
   }
 
-  *deploy({ environment, sourceCommitSha, maybeJobSummaryPath, provisionWithJive }: DeployInput): EffectGen<void, string> {
+  *deploy({ environment, sourceCommitSha, maybeJobSummaryPath }: DeployInput): EffectGen<void, string> {
     const maybePrerelease = prereleaseOf(environment, sourceCommitSha);
     const commit = sourceCommitSha.slice(0, 8);
     if (isEnvironment(environment, LOCAL_ENVIRONMENT)) return yield* this.install({ maybePrerelease, commit });
@@ -79,7 +78,7 @@ export class DeployerImpl
       yield* Effect.log(`  - ${platformPackage.platform}: ${platformPackage.version} (tag ${platformPackage.distTag})`);
     }
     yield* Effect.log(`Installing npm ${yield* this.dependencies.Npm.ensureAvailable()}`);
-    yield* this.publishRelease({ build, baseTag, maybeJobSummaryPath, provisionWithJive });
+    yield* this.publishRelease({ build, baseTag, maybeJobSummaryPath });
   }
 
   *installLocally(): EffectGen<void, string> {
@@ -112,8 +111,7 @@ export class DeployerImpl
    * dependencies name their exact versions, so none of them may be missing once the base is
    * installable. npm accepts a publish minutes before it serves it, and serves a small base package
    * sooner than large platform packages, so the base is published only once every platform package
-   * downloads. Packing has no such ordering, so all of it happens at once. When the package provisions
-   * with Jive, that comes after packing and before the first publish, so a refusal leaves nothing published.
+   * downloads. Packing has no such ordering, so all of it happens at once.
    *
    * A release can be run again after an earlier run of it stopped partway (cancelled by a newer push, or
    * failed): the base package already listed means that run finished, and platform packages already listed
@@ -123,9 +121,8 @@ export class DeployerImpl
     readonly build: StampedBuild;
     readonly baseTag: string;
     readonly maybeJobSummaryPath: Option.Option<string>;
-    readonly provisionWithJive: Option.Option<ProvisionWithJive>;
   }): EffectGen<void, string> {
-    const { baseTag, maybeJobSummaryPath, provisionWithJive } = input;
+    const { baseTag, maybeJobSummaryPath } = input;
     const { outDir, name, stampedBase, platformPackages } = input.build;
 
     const baseDir = resolve(outDir, BASE_PACKAGE_DIR);
@@ -164,10 +161,6 @@ export class DeployerImpl
     );
 
     const unpublished = yield* this.platformPackagesToPublish({ name, registry: maybeRegistry, platformPackages: packed.platformPackages });
-
-    if (Option.isSome(provisionWithJive) || organizationNpmOptIn()) {
-      yield* this.dependencies.JiveServer.provisionPackage({ packageName: name });
-    }
 
     // Platform packages publish under the base package's own name, told apart by version. The first
     // publish of a new name is a create, and the registry refuses concurrent creates of one name
@@ -208,7 +201,7 @@ export class DeployerImpl
    * published by an earlier run of this release that stopped before the base package, and npm refuses to publish
    * over it. It is skipped when its `dist.integrity` matches the tarball this run packed: the same bytes, so that
    * run's publish stands in for this one's. Any other integrity means that version holds a different build, and
-   * the release fails here, before anything is provisioned or published, since only a new version can release
+   * the release fails here, before anything is published, since only a new version can release
    * this build.
    */
   private *platformPackagesToPublish(input: {

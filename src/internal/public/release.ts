@@ -1,13 +1,11 @@
-import { Effect, Layer, Option, Schema, pipe } from "effect";
+import { Effect, Layer, Option, pipe } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { FetchHttpClient } from "effect/http";
 import { effunct } from "effective-modules";
 import type { DeployPlan } from "./deploy-plan";
-import type { ProvisionWithJive } from "./manifest";
 import { resolve } from "node:path";
 import { updateManifestFile } from "../common/manifest-file";
 import { libraryModules } from "../modules";
-import { JiveCliProvisioningImpl, organizationNpmOptIn } from "../modules/jive-server/impl";
 import { NpmImpl } from "../modules/npm/impl";
 import { OSPlatformImpl } from "../modules/os-platform/impl";
 import { baseDistTag, baseVersion, prereleaseOf } from "../modules/deployer/versions";
@@ -19,14 +17,11 @@ import { baseDistTag, baseVersion, prereleaseOf } from "../modules/deployer/vers
  */
 
 const layer = pipe(
-  JiveCliProvisioningImpl.Layer,
-  Layer.provideMerge(NpmImpl.Layer),
+  NpmImpl.Layer,
   Layer.provideMerge(OSPlatformImpl.Layer),
   Layer.provideMerge(BunFileSystem.layer),
   Layer.provideMerge(FetchHttpClient.layer),
 ) satisfies Layer.Layer<never, unknown, never>;
-
-const NamedManifest = Schema.Struct({ name: Schema.String });
 
 export interface ReleaseTarget {
   /** Directory holding the package to publish, containing its package.json. */
@@ -37,12 +32,6 @@ export interface ReleaseTarget {
   readonly version: string;
   /** npm dist-tag to publish under, usually from {@link releaseDistTag}. */
   readonly distTag: string;
-  /**
-   * The Jive server to provision the package with right before it is published, as a package's
-   * `jive.library.provisionWithJive` gives it, or none to publish without asking Jive. Required, so each
-   * abstract publishing through this function decides it.
-   */
-  readonly provisionWithJive: Option.Option<ProvisionWithJive>;
 }
 
 /** The version a package takes for this environment: bare on `latest`, prereleased otherwise. */
@@ -84,8 +73,7 @@ export function planNpmRelease(input: {
 }
 
 /**
- * Stamps the package's version into its manifest, packs it, asks Jive to provision it when the target says
- * so, and publishes it under its dist-tag. A refusal from Jive fails before anything is published.
+ * Stamps the package's version into its manifest, packs it, and publishes it under its dist-tag.
  */
 export function publishPackage(target: ReleaseTarget): Effect.Effect<void, string> {
   return pipe(
@@ -93,15 +81,7 @@ export function publishPackage(target: ReleaseTarget): Effect.Effect<void, strin
       const npm = yield* libraryModules.Npm;
       const manifestPath = resolve(target.packageDir, "package.json");
 
-      const manifest = yield* updateManifestFile(manifestPath, { version: target.version });
-      const { name } = yield* pipe(
-        Schema.decodeUnknownEffect(NamedManifest)(manifest),
-        Effect.mapError(() => `${manifestPath} has no name`),
-      );
-
-      if (Option.isSome(target.provisionWithJive) || organizationNpmOptIn()) {
-        yield* (yield* libraryModules.JiveServer).provisionPackage({ packageName: name });
-      }
+      yield* updateManifestFile(manifestPath, { version: target.version });
       yield* Effect.log(`Packing ${target.version}`);
       const tarball = yield* npm.pack(target.packageDir, target.outDir);
       yield* Effect.log(`Publishing ${target.version} under ${target.distTag}`);

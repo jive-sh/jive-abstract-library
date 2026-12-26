@@ -90,7 +90,7 @@ const manifestWith = (input: {
     ...input.fields,
     jive: {
       cicd: { deploy: { verb: "Publish", branches: {}, previews: false, sequentially: true }, runsOnPullRequests: false, runsOn: "ubuntu-latest" },
-      library: { ...input.library, provisionWithJive: { serverUrl: "https://api.jive.sh" } },
+      library: input.library,
     },
   });
 

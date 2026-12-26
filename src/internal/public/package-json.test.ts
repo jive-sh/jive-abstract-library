@@ -4,7 +4,7 @@ import { BunFileSystem } from "@effect/platform-bun";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { makeJivePackageJsonSchema } from "./manifest";
+import { makeJivePackageJsonSchema, PackageJsonSchema } from "./manifest";
 import { loadPackageJson } from "./package-json";
 
 const OtherAbstractSchema = makeJivePackageJsonSchema({
@@ -38,15 +38,15 @@ const manifest = {
 const scratch = mkdtempSync(join(tmpdir(), "jive-package-json-"));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
-function loadFrom(contents: string) {
+function loadWith<A, I>(schema: Schema.Codec<A, I, never, never>, contents: string) {
   const rootDir = mkdtempSync(join(scratch, "package-"));
   writeFileSync(join(rootDir, "package.json"), contents);
   const previous = process.cwd();
   process.chdir(rootDir);
-  return Effect.runPromise(Effect.result(loadPackageJson(OtherAbstractSchema).pipe(Effect.provide(BunFileSystem.layer)))).finally(() =>
-    process.chdir(previous),
-  );
+  return Effect.runPromise(Effect.result(loadPackageJson(schema).pipe(Effect.provide(BunFileSystem.layer)))).finally(() => process.chdir(previous));
 }
+
+const loadFrom = (contents: string) => loadWith(OtherAbstractSchema, contents);
 
 test("another abstract's block decodes beside cicd", async () => {
   const result = await loadFrom(JSON.stringify(manifest));
@@ -70,4 +70,20 @@ test("a reserved environment name is rejected for every abstract, not only the l
     jive: { ...manifest.jive, cicd: { ...manifest.jive.cicd, deploy: { ...manifest.jive.cicd.deploy, branches: { main: ["local"] } } } },
   };
   expect(() => Schema.decodeUnknownSync(OtherAbstractSchema)(withLocal)).toThrow(/reserved/);
+});
+
+test("a legacy library package.json with an excess provisionWithJive key still decodes cleanly", async () => {
+  const legacyLibraryManifest = JSON.stringify({
+    $schema: manifest.$schema,
+    name: manifest.name,
+    version: manifest.version,
+    license: manifest.license,
+    scripts: manifest.scripts,
+    jive: {
+      cicd: manifest.jive.cicd,
+      library: { daemons: [], copy: ["README.md"] },
+    },
+  }).replace('"copy":["README.md"]', '"copy":["README.md"],"provisionWithJive":null');
+  const result = await loadWith(PackageJsonSchema, legacyLibraryManifest);
+  expect(Result.isSuccess(result) && result.success.jive.library).toEqual({ daemons: [], copy: ["README.md"] });
 });

@@ -40,7 +40,7 @@ configuration of its own:
       "runsOn": "ubuntu-latest",
       "requiredSecrets": ["NPM_TOKEN"]
     },
-    "library": { "daemons": [], "copy": ["README.md"], "provisionWithJive": null }
+    "library": { "daemons": [], "copy": ["README.md"] }
   }
 }
 ```
@@ -71,10 +71,12 @@ Jive's reusable pipeline runs each `jive:cicd:*` script with no arguments
 | `audit` | Runs the package's own `tsc --noEmit -p tsconfig.json`, `bun test` on the test files that depend on a file changed since the branch last passed ([below](#which-tests-the-audit-runs)), and `bun lint` and `bun fmt` on all of its code ([below](#the-shared-lint-and-format-settings)). Each runs whatever the others find, and the audit ends by listing every one that failed. One with nothing to check, such as tests in a package that has none, says so and passes |
 | `deploy-plan` | Prints `{"deploy":false}` when npm already lists the environment's version, else `{"deploy":true,"url":"<its npm page>"}` |
 | `upload-artifacts` | Nothing; publishing happens in `deploy`, per environment |
-| `deploy` | Stamps the packages with the environment's version (bare on `latest`, a prerelease elsewhere), provisions the package with Jive when `provisionWithJive` says so, and publishes them under the environment's dist-tag |
+| `deploy` | Stamps the packages with the environment's version (bare on `latest`, a prerelease elsewhere) and publishes them under the environment's dist-tag |
 
-A push without a version bump publishes nothing: `deploy-plan` finds the version on npm. `jive-library dev` keeps
-`package.schema.json` current while `package.json` and `src` change.
+A push without a version bump publishes nothing: `deploy-plan` finds the version on npm. Package creation and
+trusted-publisher configuration happen at organization deploy time rather than during library CI; `deploy` only stamps,
+packs, and publishes the package. `jive-library dev` keeps `package.schema.json` current while `package.json` and `src`
+change.
 
 ## Which tests the audit runs
 
@@ -143,10 +145,6 @@ Every field is required: the schema is how an author finds out what can be confi
   `template`). The generated `package.schema.json` offers exactly the package's other files and folders, and the
   build fails, naming each entry, on one that is reserved, doesn't exist, isn't written from the package root, or is
   listed twice.
-- **`provisionWithJive`**: `null` to publish to npm directly, or `{"serverUrl": "https://api.jive.sh"}` to have each
-  deploy provision the package through its organization's signed GitHub Actions gate before publishing. A refusal
-  stops the release. A publishing wrapper that supplies no provisioning configuration can opt in on its deploy
-  hook with `JIVE_PROVISION_NPM=organization`.
 
 `files`, `exports` and `repository` are refused in a source `package.json`: the build writes them.
 

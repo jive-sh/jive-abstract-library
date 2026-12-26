@@ -1,11 +1,11 @@
-import { afterAll, describe, expect, test } from "bun:test";
-import { Effect, JsonSchema, Option, Result, Schema } from "effect";
+import { afterAll, expect, test } from "bun:test";
+import { Effect, JsonSchema, Schema } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discoverDaemonNames } from "./daemons";
-import { makePackageJsonSchema, PackageJsonSchema, ProvisionWithJiveSchema, type LibrarySchemaInput } from "./manifest";
+import { makePackageJsonSchema, PackageJsonSchema, type LibrarySchemaInput } from "./manifest";
 
 /** The part of the generated JSON Schema that describes the `library` block. */
 const objectWith = <Fields extends Schema.Struct.Fields>(properties: Fields) => Schema.Struct({ properties: Schema.Struct(properties) });
@@ -14,7 +14,6 @@ const LibraryNode = Schema.Struct({
   properties: Schema.Struct({
     daemons: Schema.Struct({ allOf: Schema.Tuple([Schema.Unknown]) }),
     copy: Schema.Struct({ description: Schema.String, allOf: Schema.Tuple([Schema.Unknown]) }),
-    provisionWithJive: Schema.Unknown,
   }),
 });
 const readDocument = Schema.decodeUnknownSync(objectWith({ jive: objectWith({ library: LibraryNode }) }));
@@ -42,8 +41,6 @@ test("the generated schema offers exactly the copyable paths for copy, each once
 test("a package with no daemons gets a schema that accepts only an empty list", () => {
   expect(libraryNode({ daemonNames: [], copyablePaths: [] }).properties.daemons.allOf).toEqual([expect.objectContaining({ minItems: 0, maxItems: 0 })]);
 });
-
-const SERVER = { serverUrl: "https://api.jive.sh" };
 
 /**
  * The pinning is for the editor alone. The decoder runs in CI and inside a published binary, where
@@ -76,7 +73,7 @@ function manifestWith(library: object) {
 }
 
 test("pinning the schema does not narrow what it decodes", () => {
-  const manifest = manifestWith({ daemons: ["unlisted"], copy: ["not-on-disk.md"], provisionWithJive: SERVER });
+  const manifest = manifestWith({ daemons: ["unlisted"], copy: ["not-on-disk.md"] });
   for (const schema of [PackageJsonSchema, makePackageJsonSchema({ daemonNames: ["alpha"], copyablePaths: ["README.md"] })]) {
     expect(Schema.decodeUnknownSync(schema)(manifest).jive.library.daemons).toEqual(["unlisted"]);
     expect(Schema.decodeUnknownSync(schema)(manifest).jive.library.copy).toEqual(["not-on-disk.md"]);
@@ -101,48 +98,4 @@ test("a package without src/daemons has no daemons rather than failing", async (
   const rootDir = mkdtempSync(join(scratch, "package-"));
   const names = await Effect.runPromise(discoverDaemonNames(rootDir).pipe(Effect.provide(BunFileSystem.layer)));
   expect(names).toEqual([]);
-});
-
-describe("provisionWithJive", () => {
-  const inPackageJson = Schema.decodeUnknownResult(PackageJsonSchema);
-  const provisioning = (library: object) =>
-    Result.map(inPackageJson(manifestWith({ daemons: [], copy: [], ...library })), ({ jive }) => jive.library.provisionWithJive);
-
-  test("null decodes to none and encodes back to null, as package.json holds it", () => {
-    const Block = Schema.fromJsonString(Schema.Struct({ provisionWithJive: ProvisionWithJiveSchema }));
-    const text = '{"provisionWithJive":null}';
-    const decoded = Schema.decodeUnknownSync(Block)(text);
-    expect(decoded).toEqual({ provisionWithJive: Option.none() });
-    expect(Schema.encodeSync(Block)(decoded)).toBe(text);
-  });
-
-  test("a server decodes to some, over https or plain http to this machine", () => {
-    for (const serverUrl of ["https://api.jive.sh", "http://127.0.0.1:3210", "http://localhost:3210"]) {
-      expect(provisioning({ provisionWithJive: { serverUrl } })).toEqual(Result.succeed(Option.some({ serverUrl })));
-    }
-  });
-
-  test.each([
-    { name: "leaving it out", library: {}, why: "Missing key" },
-    { name: "a relative URL", library: { provisionWithJive: { serverUrl: "api.jive.sh" } }, why: '"api.jive.sh" is not an absolute URL' },
-    {
-      name: "plain http elsewhere",
-      library: { provisionWithJive: { serverUrl: "http://api.jive.sh" } },
-      why: '"http://api.jive.sh" must use https (plain http only to localhost or 127.0.0.1)',
-    },
-  ])("refuses $name, saying why", ({ library, why }) => {
-    expect(Result.mapError(provisioning(library), ({ message }) => message)).toEqual(
-      expect.objectContaining({ _tag: "Failure", failure: expect.stringContaining(why) }),
-    );
-  });
-
-  test("the generated schema describes it, so an author can discover it", () => {
-    const {
-      required,
-      properties: { provisionWithJive },
-    } = libraryNode({ daemonNames: [], copyablePaths: [] });
-    expect(required).toContain("provisionWithJive");
-    expect(JSON.stringify(provisionWithJive)).toContain("its organization server with GitHub OIDC");
-    expect(JSON.stringify(provisionWithJive)).toContain("The Jive server deployment's URL");
-  });
 });

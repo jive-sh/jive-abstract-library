@@ -11,8 +11,6 @@ import { NpmImpl } from "../npm/impl";
 import { Availability } from "../npm/interface";
 import { OSPlatformImpl } from "../os-platform/impl";
 import type { SpawnProcessInput } from "../os-platform/interface";
-import { JiveCliProvisioningImpl } from "../jive-server/impl";
-import type { ProvisionPackageInput } from "../jive-server/interface";
 import { DeployerImpl } from "./impl";
 import { parseReleaseDownloadTimes } from "./download-times";
 
@@ -36,8 +34,6 @@ interface Release {
   readonly build: string;
   /** A package (`base` or a platform) whose publish fails, as a run cancelled or failing there would stop. */
   readonly maybeFailingPublish: Option.Option<string>;
-  /** Jive's answer when asked to provision. */
-  readonly provisioned: Result.Result<string, string>;
 }
 const AT_ONCE = { "darwin-arm64": 0, "linux-x64": 0 };
 const built = (): Release => ({
@@ -46,7 +42,6 @@ const built = (): Release => ({
   registry: new Map(),
   build: "a",
   maybeFailingPublish: Option.none(),
-  provisioned: Result.succeed("provisioned"),
 });
 /** A registry that already lists the specs, with contents from another build. */
 const registryListing = (...specs: ReadonlyArray<string>) => new Map(specs.map((spec) => [spec, "sha512-another-build"]));
@@ -120,24 +115,12 @@ function release(input: Release) {
       return dir;
     },
   });
-  const jiveServer = JiveCliProvisioningImpl.mockLayer({
-    *provisionPackage({ packageName }: ProvisionPackageInput) {
-      events.push(`provision ${packageName}`);
-      yield* Effect.fromResult(input.provisioned);
-    },
-  });
   return {
     dir,
     events,
     registries,
     listed,
-    layer: pipe(
-      DeployerImpl.Layer,
-      Layer.provideMerge(npm),
-      Layer.provideMerge(jiveServer),
-      Layer.provideMerge(osPlatform),
-      Layer.provideMerge(BunFileSystem.layer),
-    ),
+    layer: pipe(DeployerImpl.Layer, Layer.provideMerge(npm), Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer)),
   };
 }
 
@@ -147,11 +130,7 @@ function release(input: Release) {
  * its length and ends at once: a clock moved from outside would have to guess when the deploy's file work, which takes
  * real time, has reached that sleep, and one moved too early leaves the deploy asleep forever.
  */
-async function deploy(
-  fixture: ReturnType<typeof release>,
-  writeJobSummary = false,
-  maybeProvisionWithJive: Option.Option<{ serverUrl: string }> = Option.none(),
-) {
+async function deploy(fixture: ReturnType<typeof release>, writeJobSummary = false) {
   const jobSummaryPath = join(fixture.dir, "job-summary.md");
   if (writeJobSummary) writeFileSync(jobSummaryPath, "Earlier step's summary\n");
   const logs: string[] = [];
@@ -169,7 +148,6 @@ async function deploy(
                 environment: "latest",
                 sourceCommitSha: "abcdef1234",
                 maybeJobSummaryPath: writeJobSummary ? Option.some(jobSummaryPath) : Option.none(),
-                provisionWithJive: maybeProvisionWithJive,
               });
             })(),
           ),
@@ -291,13 +269,13 @@ describe("running a release again after an earlier run stopped partway", () => {
     expect(rerun.events.filter((event) => event.startsWith("publish"))).toEqual(["publish base"]);
   });
 
-  test("fails before provisioning or publishing anything when a published platform package holds another build", async () => {
+  test("fails before publishing anything when a published platform package holds another build", async () => {
     const registry = new Map<string, string>();
     const first = release({ ...built(), registry, maybeFailingPublish: Option.some("linux-x64") });
     await deploy(first);
 
     const rerun = release({ ...built(), registry, build: "b" });
-    const { result } = await deploy(rerun, false, Option.some({ serverUrl: "https://jive.example" }));
+    const { result } = await deploy(rerun);
     expect(rerun.events).toEqual([]);
     expect(Result.isFailure(result) && result.failure).toBe(
       "npm's registry already lists 1 of this release's platform packages with contents other than this build's, so nothing was published:" +
@@ -312,32 +290,6 @@ describe("running a release again after an earlier run stopped partway", () => {
     expect(Result.isSuccess(result)).toBe(true);
     expect(fixture.events).toEqual([]);
     expect(logs).toContain(`${PKG}@1.0.0 is already on npm's registry, so an earlier run released it and there is nothing to publish`);
-  });
-});
-
-describe("provisioning with Jive", () => {
-  const maybeServer = Option.some({ serverUrl: "https://jive.example" });
-
-  test("asks Jive once, after packing and before any package is published", async () => {
-    const fixture = release(built());
-    const { result } = await deploy(fixture, false, maybeServer);
-    expect(Result.isSuccess(result)).toBe(true);
-    expect(fixture.events.slice(0, 3)).toEqual([`provision ${PKG}`, "publish darwin-arm64", "publish linux-x64"]);
-    expect(fixture.events.filter((event) => event.startsWith("provision"))).toHaveLength(1);
-  });
-
-  test("publishes nothing when Jive refuses", async () => {
-    const fixture = release({ ...built(), provisioned: Result.fail("Jive refused: not registered") });
-    const { result } = await deploy(fixture, false, maybeServer);
-    expect(Result.isFailure(result) && result.failure).toBe("Jive refused: not registered");
-    expect(fixture.events.filter((event) => event.startsWith("publish"))).toEqual([]);
-  });
-
-  test("does not ask Jive when the package has not opted in", async () => {
-    const fixture = release(built());
-    const { result } = await deploy(fixture);
-    expect(Result.isSuccess(result)).toBe(true);
-    expect(fixture.events.filter((event) => event.startsWith("provision"))).toEqual([]);
   });
 });
 
@@ -419,7 +371,6 @@ describe("installing the build on this machine", () => {
           asked.push(`install ${alias} from ${tarballPath}`);
         },
       }),
-      JiveCliProvisioningImpl.mockLayer({}),
     );
     const result = await Effect.runPromise(
       pipe(

@@ -22,7 +22,6 @@ export {
   LibrarySchema,
   PREVIEW_ENVIRONMENT,
   PackageJsonSchema,
-  ProvisionWithJiveSchema,
   REQUIRED_SCRIPTS,
   RESERVED_ENVIRONMENTS,
   isEnvironment,
@@ -33,7 +32,6 @@ export {
   type LibraryConfig,
   type LibrarySchemaInput,
   type PackageJson,
-  type ProvisionWithJive,
 } from "./internal/public/manifest";
 
 export { loadPackageJson } from "./internal/public/package-json";

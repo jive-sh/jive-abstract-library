@@ -1,7 +1,6 @@
 import type { Option } from "effect";
 import type { EffectGen } from "effective-modules";
 import type { DeployPlan } from "../../public/deploy-plan";
-import type { ProvisionWithJive } from "../../public/manifest";
 
 export interface DeployInput {
   /** Target the build is being released to, e.g. "latest" or "preview"; "local" installs it, as `installLocally` does. */
@@ -13,11 +12,6 @@ export interface DeployInput {
    * release appends its platform packages' download times to it; outside CI there is none.
    */
   readonly maybeJobSummaryPath: Option.Option<string>;
-  /**
-   * The package's `jive.library.provisionWithJive`: when set, a release asks that Jive server to provision
-   * the package before publishing anything. The local environment never asks.
-   */
-  readonly provisionWithJive: Option.Option<ProvisionWithJive>;
 }
 
 export interface PlanInput {
@@ -37,8 +31,7 @@ export interface IDeployer {
   plan(input: PlanInput): EffectGen<DeployPlan, string>;
   /**
    * Stamps the built package folders with versions computed for this environment, then distributes
-   * them: every environment but the local one packs, asks Jive to provision the package when `provisionWithJive`
-   * is set, and publishes to npm.
+   * them: every environment but the local one packs and publishes to npm.
    *
    * Running it again after an earlier run stopped partway finishes that release: a listed base package means
    * there is nothing left to publish, and a listed platform package is skipped when its published integrity

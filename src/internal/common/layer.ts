@@ -6,7 +6,6 @@ import { DaemonImpl } from "../modules/daemon/impl";
 import { DeployerImpl } from "../modules/deployer/impl";
 import { GitImpl } from "../modules/git/impl";
 import { InstalledPackageImpl } from "../modules/installed-package/impl";
-import { JiveCliProvisioningImpl } from "../modules/jive-server/impl";
 import { JsonSchemaImpl } from "../modules/json-schema/impl";
 import { NpmImpl } from "../modules/npm/impl";
 import { OSPlatformImpl } from "../modules/os-platform/impl";
@@ -25,7 +24,6 @@ export const layerLive = pipe(
   Layer.provideMerge(SourceChecksImpl.Layer),
   Layer.provideMerge(TestSelectionImpl.Layer),
   Layer.provideMerge(GitHubActionsPipelineHistoryImpl.Layer),
-  Layer.provideMerge(JiveCliProvisioningImpl.Layer),
   Layer.provideMerge(BuilderImpl.Layer),
   Layer.provideMerge(ShellCompletionImpl.Layer),
   Layer.provideMerge(DaemonImpl.Layer),

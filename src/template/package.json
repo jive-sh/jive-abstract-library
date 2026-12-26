@@ -45,8 +45,7 @@
       "daemons": [],
       "copy": [
         "README.md"
-      ],
-      "provisionWithJive": null
+      ]
     }
   }
 }

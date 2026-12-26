@@ -1,4 +1,4 @@
-import { Option, Schema, SchemaTransformation, Struct } from "effect";
+import { Schema, Struct } from "effect";
 import { RESERVED_COPY_PATHS } from "./copy";
 
 /**
@@ -147,44 +147,6 @@ const daemonsDescription =
   'Every `src/daemons/` entry, by file name without its extension, e.g. ["ozy-signing-agent"]. The build fails if this and the files disagree. Each installed copy of the package gets its own registration, so how many daemons run is decided by where the package is installed, not here.';
 
 /**
- * Why a server URL may not be called; none for https anywhere, and for plain http to this machine, where a local Convex
- * backend serves without TLS.
- */
-function serverUrlProblem(url: string): Option.Option<string> {
-  if (!URL.canParse(url)) return Option.some(`"${url}" is not an absolute URL`);
-  const { protocol, hostname } = new URL(url);
-  if (protocol === "https:") return Option.none();
-  if (protocol === "http:" && (hostname === "localhost" || hostname === "127.0.0.1")) return Option.none();
-  return Option.some(`"${url}" must use https (plain http only to localhost or 127.0.0.1)`);
-}
-
-/**
- * Where a package's deploy asks Jive to provision it on npm before publishing, or `null` to publish without
- * asking, as every package did before this existed. The server is reached at its deployment URL; who the
- * deploy job is comes from its GitHub OIDC token, so nothing here is a credential.
- *
- * Exported for other abstracts, whose `publishPackage` callers take the same value.
- */
-const ProvisionWithJive = Schema.Struct({
-  // A description goes on before `check`: one set after it does not reach the generated JSON Schema.
-  serverUrl: Schema.NonEmptyString.annotate({ description: 'The Jive server deployment\'s URL, e.g. "https://api.jive.sh".' }).check(
-    Schema.makeFilter((url) => Option.getOrElse(serverUrlProblem(url), () => true)),
-  ),
-});
-export type ProvisionWithJive = Schema.Schema.Type<typeof ProvisionWithJive>;
-
-/**
- * `Schema.OptionFromNullOr`, spelled out so the description sits on the nullable shape the JSON Schema is
- * generated from; annotating the Option it decodes to never reaches the editor.
- */
-export const ProvisionWithJiveSchema = Schema.NullOr(ProvisionWithJive)
-  .annotate({
-    description:
-      'null to publish to npm without provisioning, or {"serverUrl": …} to enable the publishing job to provision the package on its organization server with GitHub OIDC. A refusal stops the release before publish. Requires id-token: write.',
-  })
-  .pipe(Schema.decodeTo(Schema.Option(Schema.toType(ProvisionWithJive)), SchemaTransformation.optionFromNullOr()));
-
-/**
  * Files and folders copied verbatim into the published package, by path from the package root. Which paths are
  * allowed is decided by the package's files (`listCopyablePaths`), so the decoder takes any list and the build checks
  * it against them, while the generated JSON Schema offers exactly the allowed paths.
@@ -232,14 +194,12 @@ export function makeLibrarySchema(input: LibrarySchemaInput): typeof LibrarySche
         }),
       }),
     ),
-    provisionWithJive: ProvisionWithJiveSchema,
   });
 }
 
 export const LibrarySchema = Schema.Struct({
   daemons: DaemonDeclarations.annotate({ description: daemonsDescription }),
   copy: CopyDeclarations.annotate({ description: copyDescription }),
-  provisionWithJive: ProvisionWithJiveSchema,
 });
 export type LibraryConfig = Schema.Schema.Type<typeof LibrarySchema>;
 

@@ -289,7 +289,9 @@ test("finds the package's own name where the build left the package, by what tha
     "package.json": '{ "name": "acme-widgets" }',
     ".gitignore": "node_modules\ndist\n",
     "dist/notes.txt": "kept by a build",
-    "dist/linux-x64/package.json": '{ "name": "acme-widgets-linux-x64" }',
+    // The program for one platform, which a build names as the package itself.
+    "dist/darwin-arm64/package.json": '{ "name": "acme-widgets", "files": ["multi-call-binary"] }',
+    "dist/demo/package.json": '{ "name": "acme-demo" }',
     "dist/published/package.json": '{ "name": "acme-widgets", "exports": { "./config.js": { "types": "./src/config.ts" } } }',
     "dist/published/src/config.ts": "export type Size = number;\n",
     "example/tsconfig.json": '{ "compilerOptions": { "types": [], "module": "preserve", "strict": true }, "include": ["."] }',
@@ -304,7 +306,34 @@ test("finds the package's own name where the build left the package, by what tha
   expect(Bun.stripANSI(mistyped.output)).toContain("example/app.ts:2:14 - error TS2322");
   const unexported = await audit({ dir: makePackageOf(using("other.js", "1")), launch: FROM_SOURCE });
   expect(Bun.stripANSI(unexported.output)).toContain("example/app.ts:1:27 - error TS2307");
+  expect(failuresIn(unexported.output)).toEqual([`${LEFT_OUT} example/tsconfig.json`]);
 }, 120_000);
+
+test.each([
+  { state: "there is no dist", left: {} },
+  { state: "dist holds the program for one platform alone", left: { "dist/linux-x64/package.json": '{ "name": "acme-widgets" }' } },
+])(
+  "says to build first when a file imports the package by its own name and $state",
+  async ({ left }) => {
+    const files = {
+      ...PARTLY_READ,
+      ...left,
+      "package.json": '{ "name": "acme-widgets" }',
+      ".gitignore": "node_modules\ndist\n",
+      "example/tsconfig.json": '{ "compilerOptions": { "types": [], "module": "preserve", "strict": true }, "include": ["."] }',
+      "example/app.ts": 'import type { Size } from "acme-widgets/config.js";\nexport const own: Size = 1;\n',
+      "design/page.ts": 'export const wrong: number = "one";\n',
+    };
+    const { output, exitCode } = await audit({ dir: makePackageOf(files), launch: FROM_SOURCE });
+    expect(exitCode).toBe(1);
+    // An error that no build would mend is only an error.
+    expect(failuresIn(output)).toEqual([
+      `${LEFT_OUT} design/tsconfig.json`,
+      `${LEFT_OUT.replace("exited 2", "exited 3")} example/tsconfig.json. A file there imports this package by its name, and it isn't built: run the jive:cicd:build hook first`,
+    ]);
+  },
+  60_000,
+);
 
 test("fails on a tsconfig.json of a folder that can't be read", async () => {
   const dir = makePackageOf({ ...PARTLY_READ, "design/tsconfig.json": '{ "extends": "./gone.json" }' });

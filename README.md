@@ -222,7 +222,8 @@ Type-checking 17 TypeScript file(s) more with the options of design/tsconfig.jso
 - **A package of its own whose dependencies aren't installed**, a fixture or a template, is only counted. No type check could say
   anything about it. Install its dependencies before the audit to have it checked.
 - **A file that imports the package by its own name**, as an example of its use does, gets the package as the build
-  left it in `dist`, by its `exports`. So such a file needs the build before the audit, as a pipeline has it.
+  left it in `dist`, by its `exports`. So such a file needs the build before the audit, as a pipeline has it, and the audit
+  says so when there is none.
 - **Declaration files** (`.d.ts`) are left out: with `skipLibCheck`, TypeScript checks none of them.
 
 Including a folder in the package's `tsconfig.json` still helps an editor, and spares the second run.

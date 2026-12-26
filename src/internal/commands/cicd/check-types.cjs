@@ -4,12 +4,13 @@
  * what is wrong as `tsc` does.
  *
  * The audit runs this text as `node -e <text> <what to check, as JSON>`: the folder of the package's TypeScript, the
- * tsconfig.json, the files, and the package as its build left it, in a list that is empty when there is none. TypeScript reads
- * the package's own config, so whatever that says or extends holds, and no other config is written anywhere.
+ * tsconfig.json, the files, and the package's own name with the folder its build left it in, each in a list that is empty when
+ * there is none. TypeScript reads the package's own config, so whatever that says or extends holds, and no other config is
+ * written anywhere. It exits 2 on a type error, as tsc does, and 3 when a file also needs the package built.
  */
 const { join } = require("path");
 
-const { typeScriptDir, tsconfig, files, built } = JSON.parse(process.argv[1]);
+const { typeScriptDir, tsconfig, files, own } = JSON.parse(process.argv[1]);
 const ts = require(typeScriptDir);
 
 const formatHost = {
@@ -23,6 +24,9 @@ const report = (diagnostics) => {
   ts.sys.write(ts.formatDiagnosticsWithColorAndContext(diagnostics, formatHost));
   if (diagnostics.some(({ category }) => category === ts.DiagnosticCategory.Error)) process.exitCode = 2;
 };
+
+/** Whether a file imports the package by its own name, and no build left it anywhere. */
+let needsBuild = false;
 
 /** The config includes no file: it is asked for its options alone. */
 const NO_INPUTS = 18003;
@@ -46,7 +50,7 @@ const OF_OUTPUT = [
  */
 function hostWithOwnPackage(options) {
   const host = ts.createCompilerHost(options);
-  const foldersOf = (specifier) => built.filter(({ name }) => specifier === name || specifier.startsWith(`${name}/`)).map(({ folder }) => folder);
+  const namedBy = (specifier) => own.filter(({ name }) => specifier === name || specifier.startsWith(`${name}/`));
   const cache = ts.createModuleResolutionCache(host.getCurrentDirectory(), host.getCanonicalFileName, options);
   const resolveFrom = (name, containingFile, redirected, literal, source) =>
     ts.resolveModuleName(name, containingFile, options, host, cache, redirected, ts.getModeForUsageLocation(source, literal, options));
@@ -56,7 +60,11 @@ function hostWithOwnPackage(options) {
       literals.map((literal) => {
         const found = resolveFrom(literal.text, containingFile, redirected, literal, source);
         if (found.resolvedModule) return found;
-        const inBuilt = foldersOf(literal.text).map((folder) => resolveFrom(literal.text, join(folder, "index.ts"), redirected, literal, source));
+        const named = namedBy(literal.text);
+        if (named.some(({ folders }) => folders.length === 0)) needsBuild = true;
+        const inBuilt = named
+          .flatMap(({ folders }) => folders)
+          .map((folder) => resolveFrom(literal.text, join(folder, "index.ts"), redirected, literal, source));
         const [resolved = found] = inBuilt.filter(({ resolvedModule }) => resolvedModule);
         return resolved;
       }),
@@ -83,3 +91,4 @@ function checkTypes() {
   report(ts.sortAndDeduplicateDiagnostics(diagnostics));
 }
 checkTypes();
+if (needsBuild && process.exitCode === 2) process.exitCode = 3;

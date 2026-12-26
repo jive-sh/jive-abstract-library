@@ -7,6 +7,7 @@ import { readManifestFile } from "../../common/manifest-file";
 import { runEvery } from "../../common/run-every";
 import { TSCONFIG_FILE, TYPESCRIPT_FILE, filesReadBy, typeScriptDir } from "../../common/typescript";
 import { libraryModules, type LibraryModules } from "../../modules";
+import { PLATFORMS } from "../../modules/builder/interface";
 import { SPAWN_PROCESS_DEFAULTS } from "../../modules/os-platform/interface";
 import { findUntypedFolders } from "../../modules/source-checks/nested-packages";
 import { type PackageFiles, findTsconfigs } from "../../modules/source-checks/package-files";
@@ -16,6 +17,9 @@ type TypeCheckModules = LibraryModules.OSPlatform | LibraryModules.Git | FileSys
 
 /** Embedded as text because the published CLI is a compiled binary with no source files on disk for `node` to run. */
 const CHECK_TYPES = Schema.decodeUnknownSync(Schema.String)(checkTypesText);
+
+/** What check-types.cjs exits with when a file imports the package by its own name and no build left it anywhere. */
+const NEEDS_BUILD = 3;
 
 /** A file that only declares types: with the shared settings TypeScript checks none of these, read or not. */
 const DECLARATION_FILE = /\.d\.(?:[^./]+\.)?[cm]?ts$/;
@@ -58,17 +62,25 @@ function* findPackageName(folder: string): EffectGen<Option.Option<string>, stri
   return name;
 }
 
-/** The package under its own name, as its build left it: each abstract's build has a folder of its own for it in dist. */
-interface BuiltPackage {
+/** The folders of a build that hold a program for one platform, under the package's own name too. */
+const PLATFORM_FOLDERS: ReadonlySet<string> = new Set(PLATFORMS.map(({ id }) => id));
+
+/** The package under its own name. Each abstract's build has a folder of its own for it in dist, and there is none before a build. */
+interface OwnPackage {
   readonly name: string;
-  readonly folder: string;
+  readonly maybeBuiltIn: Option.Option<string>;
 }
-function* findBuiltPackage(rootDir: string): EffectGen<Option.Option<BuiltPackage>, string, FileSystem.FileSystem> {
+function* findOwnPackage(rootDir: string): EffectGen<Option.Option<OwnPackage>, string, FileSystem.FileSystem> {
   const fs = yield* FileSystem.FileSystem;
   const maybeName = yield* findPackageName(rootDir);
   const outDir = resolve(rootDir, OUTDIR);
-  if (Option.isNone(maybeName) || !(yield* Effect.mapError(fs.exists(outDir), (e) => e.message))) return Option.none();
-  const inside = [...(yield* Effect.mapError(fs.readDirectory(outDir), (e) => e.message))].sort().map((each) => resolve(outDir, each));
+  if (Option.isNone(maybeName)) return Option.none();
+  const name = maybeName.value;
+  if (!(yield* Effect.mapError(fs.exists(outDir), (e) => e.message))) return Option.some({ name, maybeBuiltIn: Option.none() });
+  const inside = (yield* Effect.mapError(fs.readDirectory(outDir), (e) => e.message))
+    .filter((each) => !PLATFORM_FOLDERS.has(each))
+    .sort()
+    .map((each) => resolve(outDir, each));
   const folders = yield* Effect.filter(inside, (path) =>
     pipe(
       fs.stat(path),
@@ -82,25 +94,23 @@ function* findBuiltPackage(rootDir: string): EffectGen<Option.Option<BuiltPackag
       (maybeOther) => ({ folder, maybeOther }),
     ),
   );
-  return Option.map(
-    Arr.findFirst(names, ({ maybeOther }) => Equal.equals(maybeOther, maybeName)),
-    ({ folder }) => ({ name: maybeName.value, folder }),
-  );
+  const maybeBuilt = Arr.findFirst(names, ({ maybeOther }) => Equal.equals(maybeOther, maybeName));
+  return Option.some({ name, maybeBuiltIn: Option.map(maybeBuilt, ({ folder }) => folder) });
 }
 
 /** Type-checks files with the options of one tsconfig.json, by its path. */
 function* checkWith(
-  input: PackageFiles & { readonly tsconfig: string; readonly maybeBuilt: Option.Option<BuiltPackage> },
+  input: PackageFiles & { readonly tsconfig: string; readonly maybeOwn: Option.Option<OwnPackage> },
 ): EffectGen<void, string, TypeCheckModules> {
-  const { rootDir, files, maybeBuilt } = input;
+  const { rootDir, files, maybeOwn } = input;
   const tsconfig = relative(rootDir, input.tsconfig).split(sep).join("/");
   yield* Effect.log(`Type-checking ${files.length} TypeScript file(s) more with the options of ${tsconfig}`);
   const checking = {
     typeScriptDir: yield* typeScriptDir(rootDir),
     tsconfig: input.tsconfig,
     files: files.map((file) => resolve(rootDir, file)),
-    // A list, so that the script reads one that isn't there as no entry.
-    built: Option.toArray(maybeBuilt),
+    // Lists, so that the script reads what isn't there as no entry.
+    own: Option.toArray(maybeOwn).map(({ name, maybeBuiltIn }) => ({ name, folders: Option.toArray(maybeBuiltIn) })),
   };
   const { exitCode } = yield* (yield* libraryModules.OSPlatform).spawnProcess({
     ...SPAWN_PROCESS_DEFAULTS,
@@ -110,7 +120,10 @@ function* checkWith(
     stdout: "inherit",
     stderr: "inherit",
   });
-  if (exitCode !== 0) return yield* Effect.fail(`the type check of files that ${TSCONFIG_FILE} leaves out exited ${exitCode}, with the options of ${tsconfig}`);
+  if (exitCode === 0) return;
+  const failure = `the type check of files that ${TSCONFIG_FILE} leaves out exited ${exitCode}, with the options of ${tsconfig}`;
+  if (exitCode !== NEEDS_BUILD) return yield* Effect.fail(failure);
+  return yield* Effect.fail(`${failure}. A file there imports this package by its name, and it isn't built: run the jive:cicd:build hook first`);
 }
 
 /**
@@ -128,8 +141,8 @@ export function* checkLeftOutFiles(): EffectGen<void, string, TypeCheckModules> 
     Arr.flatMap(({ file, maybeTsconfig }) => Option.toArray(Option.map(maybeTsconfig, (tsconfig) => ({ file, tsconfig })))),
     Arr.groupBy(({ tsconfig }) => tsconfig),
   );
-  const maybeBuilt = yield* findBuiltPackage(rootDir);
+  const maybeOwn = yield* findOwnPackage(rootDir);
   yield* runEvery(
-    Object.entries(groups).map(([tsconfig, group]) => Effect.gen(() => checkWith({ rootDir, tsconfig, maybeBuilt, files: group.map(({ file }) => file) }))),
+    Object.entries(groups).map(([tsconfig, group]) => Effect.gen(() => checkWith({ rootDir, tsconfig, maybeOwn, files: group.map(({ file }) => file) }))),
   );
 }

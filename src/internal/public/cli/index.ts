@@ -7,6 +7,9 @@
  * typed after it. `run` reads the arguments and does what they say; the root also answers `--help`, `--version`,
  * `--setup-completion` and `--remove-completion`.
  *
+ * Start each command or choice description with a short summary. Group help and Tab completion show only
+ * the first line. Put examples and instructions on subsequent lines for the command's own `--help`.
+ *
  * Tab completion is set up as one line in the user's shell (bash, zsh, fish or PowerShell) that runs
  * `<cli> --completion <shell>` at each shell start, so the script always comes from the installed version. A
  * package built by jive-abstract-library sets that line up by itself after an install or upgrade, when the copy

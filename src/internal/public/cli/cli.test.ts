@@ -67,9 +67,12 @@ const jive = Cli.make("jive", {
           }),
       }),
   }),
-  provision: {
-    package: Cli.command({ description: "Provision a package\r\nSupply a package name.", flags: {}, *run() {} }),
-  },
+  provision: Cli.withAliases(
+    Cli.group("Manage resources", {
+      package: Cli.command({ description: "Provision a package\r\nSupply a package name.", flags: {}, *run() {} }),
+    }),
+    { legacy: Cli.command({ description: "Old spelling", flags: {}, *run() {} }) },
+  ),
   make: Cli.passThroughCommand({
     description: "Make something of a kind\n\nPass the kind as the first argument.",
     *run() {},
@@ -266,6 +269,13 @@ describe("usage errors", () => {
 });
 
 describe("help and version", () => {
+  test("legacy names remain callable without appearing in menus or shadowing commands", async () => {
+    expect(Exit.isSuccess((await invoke(["provision", "legacy"])).exit)).toBe(true);
+    expect((await invoke(["provision", "--help"])).stdout).not.toContain("legacy");
+    expect((await invoke(["--compgen", "provision", "leg"])).stdout).toBe("");
+    expect(() => Cli.withAliases({ list: {} }, { list: {} })).toThrow("conflicts with a command");
+  });
+
   test("the root lists its commands and the library's own flags", async () => {
     const { stdout, exit } = await invoke(["--help"]);
     expect(Exit.isSuccess(exit)).toBe(true);
@@ -276,7 +286,7 @@ describe("help and version", () => {
         "Commands:",
         "  load        Clone a repo into the workspace",
         "  make        Make something of a kind",
-        "  provision",
+        "  provision   Manage resources",
         "  ssh         Run ssh with these words",
         "",
         "Flags:",
@@ -344,10 +354,10 @@ describe("Tab completion (--compgen)", () => {
     expect((await completes("")).lines).toEqual([
       "load\tClone a repo into the workspace",
       "make\tMake something of a kind",
-      "provision",
+      "provision\tManage resources",
       "ssh\tRun ssh with these words",
     ]);
-    expect((await completes("pro")).lines).toEqual(["provision"]);
+    expect((await completes("pro")).lines).toEqual(["provision\tManage resources"]);
     expect((await completes("provision", "")).lines).toEqual(["package\tProvision a package"]);
   });
 

@@ -40,6 +40,8 @@
  */
 export {
   make,
+  group,
+  withAliases,
   choose,
   command,
   passThroughCommand,

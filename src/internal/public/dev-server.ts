@@ -1,4 +1,4 @@
-import { Effect, FileSystem, Logger, Option, Schema, Stream, pipe } from "effect";
+import { Effect, FileSystem, Logger, Option, Schedule, Schema, Stream, pipe, type PlatformError } from "effect";
 import { effunct, type EffectGen } from "effective-modules";
 import { resolve } from "node:path";
 import { layerLive } from "../common/layer";
@@ -40,13 +40,15 @@ export interface DevServerConfig {
   readonly genPackageJsonSchema: PackageJsonSchemaGenerator;
   /**
    * Paths relative to the package root whose contents, when they change, mean the schema may have changed; none is `src`
-   * and `package.json`. Directories are watched recursively, and a path that does not exist yet is watched once it appears.
+   * and `package.json`. Directories are watched recursively, and a path that does not exist yet is watched once it appears,
+   * which counts as a change.
    */
   readonly maybeWatchPaths: Option.Option<ReadonlyArray<string>>;
 }
 
 const DEFAULT_WATCH_PATHS: ReadonlyArray<string> = [SOURCE_DIR, PACKAGE_JSON_FILE];
 const DEBOUNCE = "250 millis";
+const APPEARANCE_POLL = "500 millis";
 
 /** Where an abstract's generator reads the `library` block's narrowing from. */
 export interface DiscoverLibrarySchemaInput {
@@ -104,7 +106,7 @@ function* devServer(config: DevServerConfig): EffectGen<void, string, LibraryMod
 
   const fs = yield* FileSystem.FileSystem;
   const changes = Stream.mergeAll(
-    watchPaths.map((path) => fs.watch(resolve(rootDir, path), { recursive: true })),
+    watchPaths.map((path) => watchOnceThere(fs, resolve(rootDir, path))),
     { concurrency: "unbounded" },
   );
 
@@ -119,6 +121,22 @@ function* devServer(config: DevServerConfig): EffectGen<void, string, LibraryMod
       ),
     ),
     Effect.mapError((e) => `Stopped watching ${rootDir}: ${e.message}`),
+  );
+}
+
+/** The changes to a path. One that isn't there is waited for, and its appearing is the first change. */
+function watchOnceThere(fs: FileSystem.FileSystem, path: string): Stream.Stream<FileSystem.WatchEvent, PlatformError.PlatformError> {
+  const appearance = pipe(
+    Effect.log(`Waiting for ${path}, which doesn't exist yet`),
+    Effect.andThen(Effect.repeat(fs.exists(path), { until: (exists) => exists, schedule: Schedule.spaced(APPEARANCE_POLL) })),
+    Effect.as<FileSystem.WatchEvent>({ _tag: "Create", path }),
+  );
+  return pipe(
+    fs.watch(path, { recursive: true }),
+    Stream.catchIf(
+      (error) => error.reason._tag === "NotFound",
+      () => Stream.concat(Stream.fromEffect(appearance), watchOnceThere(fs, path)),
+    ),
   );
 }
 

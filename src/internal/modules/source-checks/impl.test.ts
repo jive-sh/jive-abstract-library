@@ -842,6 +842,59 @@ testBuilt(
   AUDIT_TIMEOUT_MS,
 );
 
+/**
+ * Code whose strings, keys, imports and comments hold what the formatter can rewrite, laid out as it lays code out. The
+ * templates are in each language it knows, by each way it finds one.
+ */
+const NOT_LAYOUT = `import { b, a } from "./z";
+import data from "./data.json" with { "type": "json" };
+
+/**
+ * adds two numbers
+ * @returns {number} the sum
+ * @param {number} a first
+ */
+export const add = [a, b, data];
+export const keys = { "quoted": 1, "with-dash": 2, bare: 3 };
+export const graphqlTag = graphql\`query{user{name}}\`;
+export const gqlTag = gql\`query{user{name}}\`;
+export const graphqlCall = graphql(schema, \`query{user{name}}\`);
+export const graphqlComment = /* GraphQL */ \`query{user{name}}\`;
+export const cssTag = css\`a{color:red}\`;
+export const styledTag = styled.a\`color:red;top:0\`;
+export const styledCall = styled(Link)\`color:red;top:0\`;
+export const cssProperty = <a css={\`color:red;top:0\`} />;
+export const styleElement = <style jsx>{\`a{color:red}\`}</style>;
+export const htmlTag = html\`<p><b>x</b></p><p>y</p>\`;
+export const htmlComment = /* HTML */ \`<p><b>x</b></p><p>y</p>\`;
+export const markdownTag = markdown\`
+  *  one
+  *  two
+\`;
+export const mdTag = md\`
+  *  one
+  *  two
+\`;
+
+@Component({ template: \`<p><b>x</b></p><p>y</p>\`, styles: [\`a{color:red}\`] })
+export class Page {}
+`;
+
+test("the shipped settings change a file's layout and leave its strings, keys, imports and comments as they are", () => {
+  const file = join(mkdtempSync(join(tmpdir(), "not-layout-")), "sample.tsx");
+  writeFileSync(file, `${NOT_LAYOUT}export const last   = [ 1,2 ]\n`);
+  try {
+    const formatted = run({
+      cmd: [process.execPath, `--config=${join(root, "bunfig.toml")}`, "fmt", "--no-script", "--no-config", "--no-editorconfig"],
+      cwd: dirname(file),
+    });
+    expect(formatted).toMatchObject({ exitCode: 0 });
+    expect(readFileSync(file, "utf8")).toBe(`${NOT_LAYOUT}export const last = [1, 2];\n`);
+  } finally {
+    rmSync(dirname(file), { recursive: true });
+  }
+});
+
 const RULE_OFF = JSON.stringify({ rules: { "no-restricted-syntax": "off" } });
 const DELETE_IT = "delete it";
 const FROM_ABOVE = "bun lint reads it from a folder above the package, so delete it";

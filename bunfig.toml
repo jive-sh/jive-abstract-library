@@ -58,8 +58,8 @@ maxWarnings = 0 # a warning fails the audit too
 files = ["*.{test,spec}.{ts,tsx,js,jsx}"]
 rules = { "@typescript-eslint/no-unsafe-argument" = "off", "@typescript-eslint/no-unsafe-assignment" = "off" }
 
-# Bun's defaults except the width, which is the one that changes the fewest lines of Jive's own packages. The defaults are
-# written out so that no other settings file can change them.
+# Bun's defaults, written out so that no other settings file can change them, except the width, which is the one that changes
+# the fewest lines of Jive's own packages, and what would change more than a file's layout.
 [fmt]
 ignorePatterns = [
   "*", "!*/", "!*.ts", "!*.tsx", "!*.mts", "!*.cts", "!*.js", "!*.jsx", "!*.mjs", "!*.cjs", # only what `bun lint` reads
@@ -72,3 +72,9 @@ semi = true
 singleQuote = false
 trailingComma = "all"
 endOfLine = "lf"
+embeddedLanguageFormatting = "off" # a template literal's GraphQL, CSS, HTML or Markdown is a string the program reads
+quoteProps = "preserve" # a key keeps the quotes it was written with, or without
+sortImports = false # modules run in the order they are imported
+sortTailwindcss = false # sorts the words of strings, and drops repeated ones
+jsdoc = false # rewrites the text of comments
+insertPragma = false # adds a comment

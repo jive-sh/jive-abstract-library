@@ -346,7 +346,17 @@ BUN_BE_BUN=1 node_modules/.bin/jive-library --config=node_modules/jive-abstract-
 
 `BUN_BE_BUN=1` makes a compiled command act as the `bun` inside it. With `lint --no-script` in place of `fmt` and what
 follows it, the same command runs `bun lint` alone, without this package's own three rules. Lines are up to 160 characters,
-and every other option is Bun's default (2 spaces, double quotes, semicolons).
+and the rest of the layout is Bun's default (2 spaces, double quotes, semicolons).
+
+**Formatting changes a file's layout and leaves its strings alone, with three exceptions.** By default, Bun also formats the
+GraphQL, CSS, HTML and Markdown inside template literals, which changes the strings the program reads. The settings here turn
+that off. A key keeps the quotes it was written with, and imports, class names and comments keep their order and text. The
+exceptions have no setting that stops them:
+
+- **Spaces in JSX text**: `<Text>a  b</Text>` becomes `<Text>a b</Text>`. Write `<Text>{"a  b"}</Text>` to keep both.
+- **The table of a `` test.each`…` ``**: its columns are aligned. The test runner gets the same rows.
+- **A line break inside a JSX attribute's quotes**, in a file with Windows line endings: it becomes `\n`, as every line
+  ending does.
 
 **A package can't change these settings.** The audit fails, naming what to delete beside what the checks find, on:
 

@@ -1,7 +1,7 @@
 import { Effect, Layer, Logger, Schema, pipe } from "effect";
 import { effunct, type EffectGen } from "effective-modules";
 import { CliError } from "../public/cli/run";
-import { command, type Command } from "../public/cli/tree";
+import { command, type Command, type NoFlags } from "../public/cli/tree";
 import { layerLive } from "./layer";
 import { stderrLogger } from "./logger";
 import { readDeployEnvironment, readPipelineContext, type PipelineContext } from "./pipeline-context";
@@ -15,7 +15,7 @@ type DeployAction<R> = (input: DeployInput) => EffectGen<void, string, R>;
 type DeployPlanAction<R> = (input: DeployInput) => EffectGen<DeployPlan, string, R>;
 
 /** A hook as a `Cli` command: it takes no flags, and fails with `CliError` once it has printed why. */
-export type CicdCommand = Command<{}, CliError, never>;
+export type CicdCommand = Command<NoFlags, CliError, never>;
 
 /**
  * Wires the `cicd` subcommands of one abstract's CLI. Every abstract's hooks read the same pipeline inputs
@@ -55,6 +55,7 @@ export function makeCicdCommandFactory<R, E>(layer: Layer.Layer<R, E, never>): C
     );
     return command({
       description,
+      flags: {},
       *run(): Effect.fn.Return<void, CliError> {
         yield* hook;
       },

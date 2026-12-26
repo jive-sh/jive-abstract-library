@@ -1,6 +1,7 @@
 import { Effect, Layer, Logger, Option, pipe } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { effunct, type EffectGen } from "effective-modules";
+import { environmentVariable } from "../common/environment";
 import { stderrLogger } from "../common/logger";
 import { libraryModules, type LibraryModules } from "../modules";
 import { InstalledPackageImpl } from "../modules/installed-package/impl";
@@ -19,8 +20,8 @@ import { OSPlatformImpl } from "../modules/os-platform/impl";
 export interface UpgradeOptions {
   /** The package to upgrade, e.g. `@jive-sh/skill-sync`. */
   readonly packageName: string;
-  /** The running command. Defaults to this process's executable, which is right for a compiled command. */
-  readonly commandPath?: string;
+  /** The running command; none is this process's executable, which is right for a compiled command. */
+  readonly maybeCommandPath: Option.Option<string>;
 }
 
 /** Only what upgrading needs, since this is bundled into every command that offers `upgrade`. */
@@ -28,7 +29,10 @@ export const installedPackageLayer = pipe(
   InstalledPackageImpl.Layer,
   Layer.provideMerge(OSPlatformImpl.Layer),
   Layer.provideMerge(BunFileSystem.layer),
-) satisfies Layer.Layer<any, any, never>;
+) satisfies Layer.Layer<never, unknown, never>;
+
+/** This process's PATH, which finds nothing when it isn't set. */
+export const ownSearchPath: Effect.Effect<string> = Effect.sync(() => Option.getOrElse(environmentVariable("PATH"), () => ""));
 
 export const upgrade = (options: UpgradeOptions): Effect.Effect<void, string> => pipe(
   effunct(upgradeAction)(options),
@@ -39,11 +43,11 @@ export const upgrade = (options: UpgradeOptions): Effect.Effect<void, string> =>
 function* upgradeAction(options: UpgradeOptions): EffectGen<void, string, LibraryModules.OSPlatform | LibraryModules.InstalledPackage> {
   const osPlatform = yield* libraryModules.OSPlatform;
   const installedPackage = yield* libraryModules.InstalledPackage;
-  const commandPath = options.commandPath ?? (yield* osPlatform.getExecutablePath());
+  const commandPath = Option.isSome(options.maybeCommandPath) ? options.maybeCommandPath.value : yield* osPlatform.getExecutablePath();
   const maybeInstall = yield* installedPackage.detect({
     packageName: options.packageName,
     commandPath,
-    searchPath: yield* Effect.sync(() => process.env["PATH"] ?? ""),
+    searchPath: yield* ownSearchPath,
   });
   if (Option.isNone(maybeInstall)) {
     return yield* Effect.fail(

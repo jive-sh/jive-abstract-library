@@ -2,13 +2,13 @@ import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Effect, Layer, Option, pipe } from "effect";
+import { Effect, Layer, Option, Result, pipe } from "effect";
 import { effunct, type EffectGen } from "effective-modules";
 import { libraryModules } from "../index";
 import { OSPlatformImpl } from "../os-platform/impl";
 import type { SpawnProcessInput } from "../os-platform/interface";
 import { GitImpl } from "./impl";
-import type { IGit } from "./interface";
+import { ChangesSince, type IGit } from "./interface";
 
 // Tests here start several processes, which on a busy machine wait for a core longer than Bun's default 5 seconds.
 setDefaultTimeout(60_000);
@@ -30,7 +30,7 @@ function makeRepository(): { readonly root: string; readonly packageDir: string;
   const packageDir = join(root, "package");
   mkdirSync(join(packageDir, "src"), { recursive: true });
   git({ cwd: root, args: ["init", "--quiet"] });
-  for (const file of ["a.ts", "b.ts", "c.ts"]) writeFileSync(join(packageDir, "src", file), `export const ${file[0]} = 1;\n`);
+  for (const file of ["a.ts", "b.ts", "c.ts"]) writeFileSync(join(packageDir, "src", file), `export const ${file.slice(0, 1)} = 1;\n`);
   writeFileSync(join(root, "outside.ts"), "export {};\n");
   git({ cwd: root, args: ["add", "."] });
   git({ cwd: root, args: ["commit", "--quiet", "-m", "first"] });
@@ -46,20 +46,62 @@ function makeRepository(): { readonly root: string; readonly packageDir: string;
 }
 
 /** Runs `use` against the Git module with git run in `cwd`, as the package's own process would be. */
-function withGit<A>(input: { readonly cwd: string; readonly use: (git: IGit) => EffectGen<A, string> }): Promise<A> {
+const withGit = async <A>(input: { readonly cwd: string; readonly use: (git: IGit) => EffectGen<A, string> }): Promise<A> =>
+  Result.getOrThrow(await gitResult(input));
+
+function gitResult<A>(input: { readonly cwd: string; readonly use: (git: IGit) => EffectGen<A, string> }): Promise<Result.Result<A, string>> {
   const real = new OSPlatformImpl();
   const osPlatform = OSPlatformImpl.mockLayer({
     *spawnProcess(spawn: SpawnProcessInput) {
-      return yield* real.spawnProcess({ ...spawn, cwd: input.cwd });
+      return yield* real.spawnProcess({ ...spawn, maybeCwd: Option.some(input.cwd) });
     },
   });
   return Effect.runPromise(pipe(
     effunct(function* () {
       return yield* input.use(yield* libraryModules.Git);
     })(),
+    Effect.result,
     Effect.provide(pipe(GitImpl.Layer, Layer.provideMerge(osPlatform))),
   ));
 }
+
+/** An empty repository whose origin is `url`. */
+function repositoryWithOrigin(url: string): string {
+  const dir = mkdtempSync(join(tmpdir(), "git-impl-origin-"));
+  repositories.push(dir);
+  git({ cwd: dir, args: ["init", "--quiet"] });
+  git({ cwd: dir, args: ["config", "remote.origin.url", url] });
+  return dir;
+}
+
+test.each([
+  { url: "git@github.com:acme/widget.git", packageJsonUrl: "git+https://github.com/acme/widget.git" },
+  { url: "ssh://git@gitlab.example/acme/widget", packageJsonUrl: "git+https://gitlab.example/acme/widget.git" },
+  { url: "https://user:token@github.com/acme/widget.js.git", packageJsonUrl: "git+https://github.com/acme/widget.js.git" },
+])("reads the origin $url without its credentials", async ({ url, packageJsonUrl }) => {
+  const repo = packageJsonUrl.endsWith("widget.js.git") ? "widget.js" : "widget";
+  expect(await withGit({ cwd: repositoryWithOrigin(url), use: (git) => git.getRemoteOrigin() })).toEqual(Option.some({ owner: "acme", repo, packageJsonUrl }));
+});
+
+test("has no origin outside a repository, or in one that sets none", async () => {
+  const outside = mkdtempSync(join(tmpdir(), "git-impl-outside-"));
+  repositories.push(outside);
+  const { root } = makeRepository();
+  for (const cwd of [outside, root]) expect(await withGit({ cwd, use: (git) => git.getRemoteOrigin() })).toEqual(Option.none());
+});
+
+test("fails on an origin that names no owner and repo", async () => {
+  expect(await gitResult({ cwd: repositoryWithOrigin("/srv/git/widget"), use: (git) => git.getRemoteOrigin() }))
+    .toEqual(Result.fail('Cannot parse remote.origin.url "/srv/git/widget" as an owner/repo pair'));
+});
+
+test("fails, with git's reason, on a configuration git can't read, which is not the same as no origin", async () => {
+  const cwd = repositoryWithOrigin("git@github.com:acme/widget.git");
+  writeFileSync(join(cwd, ".git", "config"), "[remote \"origin\n");
+  expect(await gitResult({ cwd, use: (git) => git.getRemoteOrigin() })).toEqual(expect.objectContaining({
+    _tag: "Failure", failure: expect.stringMatching(/^git config --get remote\.origin\.url exited \d+:\n.*bad config line/),
+  }));
+});
 
 test("lists the files git tracks under the current directory, from it", async () => {
   const { packageDir } = makeRepository();
@@ -67,10 +109,11 @@ test("lists the files git tracks under the current directory, from it", async ()
     .toEqual(["src/a.ts", "src/c.ts", "src/renamed b.ts"]);
 });
 
+const CHANGED = ChangesSince.Listed({ files: ["src/a.ts", "src/b.ts", "src/renamed b.ts"] });
+
 test("lists the files under the current directory that a commit changed since, a rename as both its paths", async () => {
   const { packageDir, firstCommit } = makeRepository();
-  expect(await withGit({ cwd: packageDir, use: (git) => git.listFilesChangedSince(firstCommit) }))
-    .toEqual(Option.some(["src/a.ts", "src/b.ts", "src/renamed b.ts"]));
+  expect(await withGit({ cwd: packageDir, use: (git) => git.listFilesChangedSince(firstCommit) })).toEqual(CHANGED);
 });
 
 test("fetches the commit from origin when a shallow clone lacks it", async () => {
@@ -81,12 +124,12 @@ test("fetches the commit from origin when a shallow clone lacks it", async () =>
   git({ cwd: cloneParent, args: ["clone", "--quiet", "--depth=1", `file://${root}`, "clone"] });
   const clonedPackage = join(cloneParent, "clone", "package");
   expect(Bun.spawnSync(["git", "cat-file", "-e", `${firstCommit}^{commit}`], { cwd: clonedPackage }).exitCode).not.toBe(0);
-  expect(await withGit({ cwd: clonedPackage, use: (git) => git.listFilesChangedSince(firstCommit) }))
-    .toEqual(Option.some(["src/a.ts", "src/b.ts", "src/renamed b.ts"]));
+  expect(await withGit({ cwd: clonedPackage, use: (git) => git.listFilesChangedSince(firstCommit) })).toEqual(CHANGED);
 });
 
-test("is none for a commit origin can't supply", async () => {
+test("says a commit origin can't supply is unavailable, with git's reason", async () => {
   const { packageDir } = makeRepository();
-  expect(await withGit({ cwd: packageDir, use: (git) => git.listFilesChangedSince("0123456789abcdef0123456789abcdef01234567") }))
-    .toEqual(Option.none());
+  const gone = "0123456789abcdef0123456789abcdef01234567";
+  expect(await withGit({ cwd: packageDir, use: (git) => git.listFilesChangedSince(gone) }))
+    .toEqual(ChangesSince.CommitUnavailable({ reason: expect.stringMatching(new RegExp(`^git fetch origin ${gone} exited 128:\\n.*'origin'`)) }));
 });

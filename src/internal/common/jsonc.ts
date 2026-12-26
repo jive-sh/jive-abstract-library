@@ -22,9 +22,9 @@ export const JSONC_FORMATTING_OPTIONS = {
 
 export interface JsoncEdit {
   readonly path: ReadonlyArray<string>;
-  readonly value: unknown;
-  /** Where the key goes when it is absent. Omit to append. */
-  readonly insertAt?: (properties: readonly string[]) => number;
+  readonly value: string;
+  /** Where the key goes among the keys already there, when it is not one of them. */
+  readonly insertAt: (properties: ReadonlyArray<string>) => number;
 }
 
 /** Applies every edit in order, failing if any of them would produce something that no longer parses. */
@@ -33,7 +33,7 @@ export function* editJsonc(filePath: string, originalText: string, edits: Readon
   for (const edit of edits) {
     text = applyEdits(text, modify(text, [...edit.path], edit.value, {
       formattingOptions: JSONC_FORMATTING_OPTIONS,
-      ...(edit.insertAt === undefined ? {} : { getInsertionIndex: edit.insertAt }),
+      getInsertionIndex: edit.insertAt,
     }));
   }
   yield* assertValidJsonc(filePath, text);

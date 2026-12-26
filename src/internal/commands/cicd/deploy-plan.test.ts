@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Schema } from "effect";
@@ -22,21 +22,26 @@ const registry = Bun.serve({
     })
     : new Response("{}", { status: 404 }),
 });
-afterAll(() => { registry.stop(true); });
+const scratch = mkdtempSync(join(tmpdir(), "deploy-plan-test-"));
+afterAll(() => {
+  registry.stop(true);
+  rmSync(scratch, { recursive: true, force: true });
+});
 
 /** Runs the `deploy-plan` hook in a workspace whose build stamped `version`, returning its exit code and output. */
 async function deployPlan(version: string) {
-  const dir = mkdtempSync(join(tmpdir(), "deploy-plan-test-"));
+  const dir = mkdtempSync(join(scratch, "package-"));
   mkdirSync(join(dir, "dist", "base"), { recursive: true });
   writeFileSync(join(dir, "dist", "base", "package.json"), JSON.stringify({
     name: NAME,
     version: `${version}-local`,
-    publishConfig: { registry: `http://127.0.0.1:${registry.port}/` },
+    publishConfig: { registry: registry.url.href },
   }));
   // Async spawn: the fake registry is served from this process, so a synchronous spawn would block it.
   const child = Bun.spawn(["bun", ENTRYPOINT, "cicd", "deploy-plan"], {
     cwd: dir,
-    env: { ...process.env, JIVE_DEPLOY_ENVIRONMENT: "latest", JIVE_PIPELINE_CONTEXT: JSON.stringify(PIPELINE_CONTEXT_EXAMPLE) },
+    // npm keeps a compile cache in the temporary folder.
+    env: { ...process.env, TMPDIR: scratch, JIVE_DEPLOY_ENVIRONMENT: "latest", JIVE_PIPELINE_CONTEXT: JSON.stringify(PIPELINE_CONTEXT_EXAMPLE) },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -47,7 +52,7 @@ async function deployPlan(version: string) {
 test("prints only {\"deploy\":false} when the registry already lists this version", async () => {
   const { stdout, stderr, exitCode } = await deployPlan("1.0.0");
   expect({ exitCode, stdout }).toEqual({ exitCode: 0, stdout: '{"deploy":false}\n' });
-  expect(stderr).toContain(`${NAME}@1.0.0 is already on http://127.0.0.1:${registry.port}/`);
+  expect(stderr).toContain(`${NAME}@1.0.0 is already on ${registry.url.href}`);
 }, 60_000);
 
 test("prints only the plan to publish, with the version's npm page, when it does not", async () => {
@@ -56,5 +61,5 @@ test("prints only the plan to publish, with the version's npm page, when it does
     exitCode: 0,
     stdout: `{"deploy":true,"url":"https://www.npmjs.com/package/${NAME}/v/1.0.1"}\n`,
   });
-  expect(Schema.decodeUnknownSync(DeployPlan)(JSON.parse(stdout))).toEqual({ deploy: true, url: `https://www.npmjs.com/package/${NAME}/v/1.0.1` });
+  expect(Schema.decodeUnknownSync(Schema.fromJsonString(DeployPlan))(stdout)).toEqual({ deploy: true, url: `https://www.npmjs.com/package/${NAME}/v/1.0.1` });
 }, 60_000);

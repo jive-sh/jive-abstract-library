@@ -1,4 +1,4 @@
-import { Option } from "effect";
+import { Option, String as Str, pipe } from "effect";
 import { COMPGEN_FLAG, COMPLETION_SCRIPT_FLAG } from "../../public/cli/parse";
 import type { Shell } from "./interface";
 
@@ -131,9 +131,11 @@ export function withoutStartupBlock(content: string, commandName: string): strin
 }
 
 function findStartupBlock(content: string, commandName: string): Option.Option<{ start: number; end: number }> {
-  const start = content.indexOf(blockStart(commandName));
-  if (start === -1) return Option.none();
-  const endMarker = content.indexOf(blockEnd(commandName), start);
-  if (endMarker === -1) return Option.none();
-  return Option.some({ start, end: endMarker + blockEnd(commandName).length });
+  return pipe(
+    Str.indexOf(blockStart(commandName))(content),
+    Option.flatMap((start) => Option.map(
+      Str.indexOf(blockEnd(commandName))(content.slice(start)),
+      (length) => ({ start, end: start + length + blockEnd(commandName).length }),
+    )),
+  );
 }

@@ -1,4 +1,5 @@
-import { Option } from "effect";
+import { Array as Arr, Option, Schema } from "effect";
+import { namedGroups } from "../../common/named-groups";
 import { BASE_PACKAGE_DIR } from "../builder/interface";
 
 /**
@@ -36,9 +37,15 @@ export function platformDownloadedLine(input: PlatformDownloadTime & { tarballUr
 
 // npm package names contain no spaces, which keeps "Publishing base package" and "Publishing 5 platform
 // packages in parallel" from matching.
-const PUBLISHING = /^Publishing (\S+)$/;
-const PUBLISHED_BASE = new RegExp(`^  - ${BASE_PACKAGE_DIR}: (\\S+) \\(tag (\\S+)\\)$`);
-const PLATFORM_DOWNLOADED = /^ {2}- (\S+) downloads after (\d+)s: \S+$/;
+const readPublishing = namedGroups(/^Publishing (?<packageName>\S+)$/, Schema.Struct({ packageName: Schema.String }));
+const readPublishedBase = namedGroups(
+  new RegExp(`^  - ${BASE_PACKAGE_DIR}: (?<version>\\S+) \\(tag (?<distTag>\\S+)\\)$`),
+  Schema.Struct({ version: Schema.String, distTag: Schema.String }),
+);
+const readPlatformDownloaded = namedGroups(
+  /^ {2}- (?<platform>\S+) downloads after (?<seconds>\d+)s: \S+$/,
+  Schema.Struct({ platform: Schema.String, seconds: Schema.NumberFromString }),
+);
 
 /**
  * Reads the releases out of one deploy job's log messages (without any timestamp prefix), in order. A
@@ -46,25 +53,23 @@ const PLATFORM_DOWNLOADED = /^ {2}- (\S+) downloads after (\d+)s: \S+$/;
  * downloaded, is left out.
  */
 export function parseReleaseDownloadTimes(messages: ReadonlyArray<string>): ReadonlyArray<ReleaseDownloadTimes> {
-  const releases: Array<ReleaseDownloadTimes & { downloads: PlatformDownloadTime[] }> = [];
+  const releases: Array<ReleaseDownloadTimes & { readonly downloads: Array<PlatformDownloadTime> }> = [];
   let maybePackageName = Option.none<string>();
   for (const message of messages) {
-    const publishing = PUBLISHING.exec(message);
-    if (publishing !== null) {
-      maybePackageName = Option.some(publishing[1] as string);
+    const maybePublishing = readPublishing(message);
+    if (Option.isSome(maybePublishing)) {
+      maybePackageName = Option.some(maybePublishing.value.packageName);
       continue;
     }
-    const base = PUBLISHED_BASE.exec(message);
-    if (base !== null && Option.isSome(maybePackageName)) {
-      releases.push({ packageName: maybePackageName.value, version: base[1] as string, distTag: base[2] as string, downloads: [] });
+    const maybeBase = readPublishedBase(message);
+    if (Option.isSome(maybeBase) && Option.isSome(maybePackageName)) {
+      releases.push({ packageName: maybePackageName.value, ...maybeBase.value, downloads: [] });
       maybePackageName = Option.none();
       continue;
     }
-    const downloaded = PLATFORM_DOWNLOADED.exec(message);
-    const current = releases[releases.length - 1];
-    if (downloaded !== null && current !== undefined) {
-      current.downloads.push({ platform: downloaded[1] as string, seconds: Number(downloaded[2]) });
-    }
+    const maybeDownloaded = readPlatformDownloaded(message);
+    const maybeCurrent = Arr.last(releases);
+    if (Option.isSome(maybeDownloaded) && Option.isSome(maybeCurrent)) maybeCurrent.value.downloads.push(maybeDownloaded.value);
   }
   return releases.filter((release) => release.downloads.length > 0);
 }

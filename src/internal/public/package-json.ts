@@ -1,4 +1,5 @@
 import { Effect, FileSystem, Schema, SchemaIssue, pipe } from "effect";
+import { parseJson } from "../common/json";
 
 const PACKAGE_JSON_FILE = "package.json";
 
@@ -17,10 +18,7 @@ export function loadPackageJson<A, I>(
       (yield* FileSystem.FileSystem).readFileString(PACKAGE_JSON_FILE),
       Effect.mapError((e) => `Cannot read ${PACKAGE_JSON_FILE}: ${e.message}`),
     );
-    const parsed = yield* Effect.try({
-      try: () => JSON.parse(text) as unknown,
-      catch: (e) => `${PACKAGE_JSON_FILE} is not valid JSON: ${(e as Error).message}`,
-    });
+    const parsed = yield* parseJson({ subject: PACKAGE_JSON_FILE, text });
     return yield* pipe(
       Schema.decodeUnknownEffect(schema, { onExcessProperty: "ignore" })(parsed),
       Effect.catchTag("SchemaError", (e) =>

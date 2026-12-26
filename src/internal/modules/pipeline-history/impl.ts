@@ -1,4 +1,4 @@
-import { Effect, Option, Result, Schema, pipe } from "effect";
+import { Array as Arr, Effect, Option, Result, Schema, String as Str, pipe } from "effect";
 import { HttpClient, HttpClientRequest, HttpIncomingMessage } from "effect/http";
 import { implementing, type EffectGen } from "effective-modules";
 import { libraryModules } from "../index";
@@ -24,7 +24,7 @@ export class GitHubActionsPipelineHistoryImpl extends implementing(libraryModule
   implements IPipelineHistory {
   *findLastPassedRun(): EffectGen<LastPassedRun> {
     const env = (name: string) => this.dependencies.OSPlatform.readEnv(name);
-    if (Option.getOrUndefined(yield* env("GITHUB_ACTIONS")) !== "true") {
+    if (!Option.contains(yield* env("GITHUB_ACTIONS"), "true")) {
       return LastPassedRun.NotFound({ reason: "this is not a GitHub Actions run" });
     }
     const event = Option.getOrElse(yield* env("GITHUB_EVENT_NAME"), () => "unknown");
@@ -44,7 +44,7 @@ export class GitHubActionsPipelineHistoryImpl extends implementing(libraryModule
       return LastPassedRun.NotFound({ reason: "GITHUB_REF_NAME, GITHUB_REPOSITORY or GITHUB_WORKFLOW_REF is not set" });
     }
     const { branch, repository, workflowRef } = maybeRun.value;
-    const workflowFile = workflowRef.split("@")[0]?.split("/").at(-1) ?? workflowRef;
+    const workflowFile = pipe(workflowRef, Str.split("@"), Arr.headNonEmpty, Str.split("/"), Arr.lastNonEmpty);
     const apiUrl = Option.getOrElse(yield* env("GITHUB_API_URL"), () => DEFAULT_API_URL);
     const maybeToken = yield* env("GITHUB_TOKEN");
 
@@ -66,17 +66,20 @@ export class GitHubActionsPipelineHistoryImpl extends implementing(libraryModule
       return LastPassedRun.NotFound({ reason: `GET ${url} failed: ${response.failure.message}` });
     }
     if (response.success.status !== 200) {
-      const body = yield* Effect.orElseSucceed(response.success.text, () => "");
-      return LastPassedRun.NotFound({ reason: `GET ${url} answered ${response.success.status}: ${body.trim().slice(0, 500)}` });
+      const body = Result.match(yield* Effect.result(response.success.text), {
+        onFailure: (e) => ` with a body that can't be read: ${e.message}`,
+        onSuccess: (text) => `: ${text.trim().slice(0, 500)}`,
+      });
+      return LastPassedRun.NotFound({ reason: `GET ${url} answered ${response.success.status}${body}` });
     }
     const runs = yield* Effect.result(HttpIncomingMessage.schemaBodyJson(WorkflowRuns)(response.success));
     if (Result.isFailure(runs)) {
       return LastPassedRun.NotFound({ reason: `GET ${url} answered with an unexpected body: ${runs.failure.message}` });
     }
-    const [last] = runs.success.workflow_runs;
-    if (last === undefined) {
+    const maybeLast = Arr.head(runs.success.workflow_runs);
+    if (Option.isNone(maybeLast)) {
       return LastPassedRun.NotFound({ reason: `no push run of ${workflowFile} has passed on ${branch} in ${repository}` });
     }
-    return LastPassedRun.Found({ commitSha: last.head_sha, url: last.html_url });
+    return LastPassedRun.Found({ commitSha: maybeLast.value.head_sha, url: maybeLast.value.html_url });
   }
 }

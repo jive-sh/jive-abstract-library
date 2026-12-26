@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Effect, Logger, pipe, type Layer } from "effect";
 import { stderrLogger, terminalLogger } from "./logger";
 
@@ -7,15 +7,12 @@ type Written = { readonly stream: "stdout" | "stderr"; readonly text: string };
 /** Runs the effect with the logger under test and returns what it wrote, with the real streams restored after. */
 async function logWith(layer: Layer.Layer<never>, effect: Effect.Effect<void>): Promise<ReadonlyArray<Written>> {
   const written: Array<Written> = [];
-  const originals = { stdout: process.stdout.write, stderr: process.stderr.write };
-  for (const stream of ["stdout", "stderr"] as const) {
-    process[stream].write = ((text: string) => { written.push({ stream, text }); return true; }) as typeof process.stdout.write;
-  }
+  const spies = (["stdout", "stderr"] as const).map((stream) =>
+    spyOn(process[stream], "write").mockImplementation((text) => { written.push({ stream, text: String(text) }); return true; }));
   try {
     await Effect.runPromise(pipe(effect, Effect.provide(layer)));
   } finally {
-    process.stdout.write = originals.stdout;
-    process.stderr.write = originals.stderr;
+    spies.forEach((spy) => spy.mockRestore());
   }
   return written;
 }
@@ -43,6 +40,21 @@ test("the hook logger prints every level's message alone on stderr", async () =>
     { stream: "stderr", text: "building 3\n" },
     { stream: "stderr", text: "broken\n" },
   ]);
+});
+
+test("a logged object is printed whole, however deep it goes, and an error with its stack", async () => {
+  const deep = { a: { b: { c: { d: { e: "bottom" } } } } };
+  const withoutStack = new Error("no stack");
+  Reflect.deleteProperty(withoutStack, "stack");
+  const written = await logWith(Logger.layer([stderrLogger]), Effect.gen(function* () {
+    yield* Effect.log(deep);
+    yield* Effect.log(new Error("with a stack"));
+    yield* Effect.log(withoutStack);
+  }));
+  const [object = "", withStack = "", plain = ""] = written.map(({ text }) => text);
+  expect(object.replace(/\s+/g, " ")).toBe("{ a: { b: { c: { d: { e: 'bottom' } } } } } ");
+  expect(withStack).toMatch(/^Error: with a stack\n\s+at /);
+  expect(plain).toBe("no stack\n");
 });
 
 test("the terminal logger ends quietly when its reader stops early, as in `cli list | head -1`", async () => {

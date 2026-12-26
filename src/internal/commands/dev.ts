@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import { Effect, Option } from "effect";
 import { command } from "../public/cli/tree";
 import { genPackageJsonSchema, runDevServer } from "../public/dev-server";
 
@@ -9,7 +9,8 @@ import { genPackageJsonSchema, runDevServer } from "../public/dev-server";
  */
 export const dev = command({
   description: "watch this package and keep its generated package.schema.json current while you work",
+  flags: {},
   *run() {
-    yield* Effect.promise(() => runDevServer({ genPackageJsonSchema }));
+    yield* Effect.promise(() => runDevServer({ genPackageJsonSchema, maybeWatchPaths: Option.none() }));
   },
 });

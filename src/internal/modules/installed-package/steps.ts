@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { Option } from "effect";
+import { Option, type Array as Arr } from "effect";
 import { POSTINSTALL_SCRIPT } from "../../common/constants";
 import type { Install } from "./interface";
 
@@ -9,7 +9,7 @@ import type { Install } from "./interface";
  */
 
 export interface InstallStep {
-  readonly argv: ReadonlyArray<string>;
+  readonly argv: Arr.NonEmptyReadonlyArray<string>;
   /** Run only if this file exists by the time the step is reached; it may be created by an earlier step. */
   readonly onlyIfExists: Option.Option<string>;
 }
@@ -27,7 +27,7 @@ export function installSteps(input: { readonly packageName: string; readonly ins
   return steps;
 }
 
-function installCommand(install: Install, spec: string): string[] {
+function installCommand(install: Install, spec: string): Arr.NonEmptyReadonlyArray<string> {
   if (install.scope === "global") {
     if (install.packageManager === "bun") return ["bun", "add", "--no-cache", "-g", spec];
     if (install.packageManager === "pnpm") return ["pnpm", "add", "-g", spec];

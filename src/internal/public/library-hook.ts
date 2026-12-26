@@ -4,6 +4,7 @@ import type { cicd } from "../commands/cicd";
 import { CLI_CMD_NAME } from "../common/constants";
 import { libraryModules } from "../modules";
 import { OSPlatformImpl } from "../modules/os-platform/impl";
+import { SPAWN_PROCESS_DEFAULTS } from "../modules/os-platform/interface";
 
 /** A hook of this package's CLI, as `jive-library cicd <hook>` names it. */
 export type LibraryHook = keyof typeof cicd;
@@ -27,6 +28,7 @@ export function runLibraryHook(hook: LibraryHook): Effect.Effect<void, string> {
       }
       yield* Effect.log(`Running jive-abstract-library's ${hook} hook: ${maybeCli.value} cicd ${hook}`);
       const { exitCode } = yield* osPlatform.spawnProcess({
+        ...SPAWN_PROCESS_DEFAULTS,
         command: maybeCli.value,
         args: ["cicd", hook],
         stdin: "inherit",

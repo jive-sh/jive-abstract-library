@@ -50,6 +50,7 @@ export interface DaemonRegistration {
 /** Whether a registered daemon is actually running, as its service manager reports it. */
 export interface DaemonStatus {
   readonly registration: DaemonRegistration;
+  /** Unknown when the service manager couldn't be asked, or answered without saying. */
   readonly state: "running" | "stopped" | "unknown";
   readonly pid: Option.Option<number>;
   /** False when the registration outlived the package it points at — an orphan waiting to be cleaned up. */
@@ -82,7 +83,10 @@ export interface IDaemon {
    * that, but a daemon must not, whether checking its own registration every minute or listing daemons at startup.
    */
   repairBrokenRecords(): EffectGen<void, string>;
-  /** Asks the service manager that holds a registration whether it is running. */
+  /**
+   * Asks the service manager that holds a registration whether it is running. One that can't be asked at all is a warning,
+   * and the state is unknown.
+   */
   status(registration: DaemonRegistration): EffectGen<DaemonStatus, string>;
   /**
    * Undoes a registration using the record's own instructions, so a daemon whose package has been

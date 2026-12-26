@@ -1,5 +1,5 @@
-import { Effect, FileSystem, Option, pipe } from "effect";
-import { implementing, type EffectGen } from "effective-modules";
+import { Array as Arr, Effect, FileSystem, Option, Record, pipe } from "effect";
+import { effunct, implementing, type EffectGen } from "effective-modules";
 import { basename, dirname, relative, resolve } from "node:path";
 import { resolveCopyEntries, type CopyEntry } from "../../public/copy";
 import type { PackageJson } from "../../public/manifest";
@@ -15,10 +15,12 @@ import {
   WINDOWS_EXECUTABLE_SUFFIX,
   WORKDIR,
 } from "../../common/constants";
+import { jsonFileText } from "../../common/json";
 import { COMMAND_LAUNCHER_SOURCE, POSTINSTALL_SOURCE } from "../../common/postinstall-script";
 import { typeScriptCompilerPath } from "../../common/typescript";
 import { COMPLETION_PROTOCOL, COMPLETION_PROTOCOL_FLAG } from "../../public/cli/parse";
 import { libraryModules } from "../index";
+import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";
 import { BASE_PACKAGE_DIR, PLATFORMS, type BuildInput, type BuildResult, type IBuilder, type Platform } from "./interface";
 import { LOCAL_ENVIRONMENT } from "../../public/manifest";
 
@@ -90,24 +92,27 @@ export class BuilderImpl extends implementing(libraryModules.Builder)
     );
 
     yield* this.fsOp(fs.remove(context.outDir, { recursive: true, force: true }));
-    yield* this.fsOp(fs.makeDirectory(context.workDir, { recursive: true }));
+    return yield* Effect.acquireUseRelease(
+      this.fsOp(fs.makeDirectory(context.workDir, { recursive: true })),
+      () => effunct(this.buildPackages.bind(this))(context),
+      () => this.fsOp(fs.remove(context.workDir, { recursive: true, force: true })),
+    );
+  }
 
-    try {
-      if (context.commandSources.length > 0) {
-        yield* this.fsOp(fs.writeFileString(multiCallEntrypointPath(context), generateMultiCallEntrypoint(context)));
-      }
-
-      yield* this.buildBasePackage(context);
-      for (const platform of context.platforms) {
-        yield* this.buildPlatformPackage(context, platform);
-      }
-
-      const platforms = context.platforms.map((platform) => platform.id);
-      yield* Effect.log(`Built ${BASE_PACKAGE_DIR}${platforms.length > 0 ? ` and ${platforms.join(", ")}` : ""}`);
-      return { platforms };
-    } finally {
-      yield* this.fsOp(fs.remove(context.workDir, { recursive: true, force: true }));
+  private *buildPackages(context: BuildContext): EffectGen<BuildResult, string> {
+    const fs = this.getDependency(FileSystem.FileSystem);
+    if (context.commandSources.length > 0) {
+      yield* this.fsOp(fs.writeFileString(multiCallEntrypointPath(context), generateMultiCallEntrypoint(context)));
     }
+
+    yield* this.buildBasePackage(context);
+    for (const platform of context.platforms) {
+      yield* this.buildPlatformPackage(context, platform);
+    }
+
+    const platforms = context.platforms.map((platform) => platform.id);
+    yield* Effect.log(`Built ${BASE_PACKAGE_DIR}${platforms.length > 0 ? ` and ${platforms.join(", ")}` : ""}`);
+    return { platforms };
   }
 
   private *resolveContext(input: BuildInput): EffectGen<BuildContext, string> {
@@ -157,9 +162,9 @@ export class BuilderImpl extends implementing(libraryModules.Builder)
 
         const command = basename(child, SOURCE_SUFFIX);
         const sourcePath = resolve(absoluteDir, child);
-        const existing = commands.get(command);
-        if (existing) {
-          return yield* Effect.fail(`Duplicate command "${command}" in ${existing.sourcePath} and ${sourcePath}`);
+        const maybeExisting = Option.fromUndefinedOr(commands.get(command));
+        if (Option.isSome(maybeExisting)) {
+          return yield* Effect.fail(`Duplicate command "${command}" in ${maybeExisting.value.sourcePath} and ${sourcePath}`);
         }
         commands.set(command, { command, sourcePath });
       }
@@ -174,10 +179,11 @@ export class BuilderImpl extends implementing(libraryModules.Builder)
     for (const { command, sourcePath } of yield* this.collectCommandSources(rootDir)) {
       if (dirname(sourcePath) !== entrypointDir) continue;
       const result = yield* this.dependencies.OSPlatform.spawnProcess({
+        ...SPAWN_PROCESS_DEFAULTS,
         command: "bun",
         args: [sourcePath, COMPLETION_PROTOCOL_FLAG],
-        cwd: rootDir,
-        timeoutMs: COMPLETION_PROBE_TIMEOUT_MS,
+        maybeCwd: Option.some(rootDir),
+        maybeTimeoutMs: Option.some(COMPLETION_PROBE_TIMEOUT_MS),
       });
       if (result.exitCode === 0 && result.stdout.trim() === COMPLETION_PROTOCOL) found.push(command);
     }
@@ -189,9 +195,10 @@ export class BuilderImpl extends implementing(libraryModules.Builder)
 
   private *getLocalPlatform(): EffectGen<Platform, string> {
     const { os, cpu } = yield* this.dependencies.OSPlatform.getCurrentPlatform();
-    const platform = PLATFORMS.find((candidate) => candidate.os === os && candidate.cpu === cpu);
-    if (!platform) return yield* Effect.fail(`No supported build target for local platform ${os}-${cpu}`);
-    return platform;
+    const maybePlatform = Arr.findFirst(PLATFORMS, (candidate) => candidate.os === os && candidate.cpu === cpu);
+    return Option.isSome(maybePlatform)
+      ? maybePlatform.value
+      : yield* Effect.fail(`No supported build target for local platform ${os}-${cpu}`);
   }
 
   private *buildBasePackage(context: BuildContext): EffectGen<void, string> {
@@ -248,6 +255,7 @@ export class BuilderImpl extends implementing(libraryModules.Builder)
     }
 
     const result = yield* this.dependencies.OSPlatform.spawnProcess({
+      ...SPAWN_PROCESS_DEFAULTS,
       command: tscPath,
       args: [
         "--project", tsconfigPath,
@@ -352,7 +360,7 @@ export class BuilderImpl extends implementing(libraryModules.Builder)
 
   private *writePackageJson(packageDir: string, value: Record<string, unknown>): EffectGen<void, string> {
     const fs = this.getDependency(FileSystem.FileSystem);
-    yield* this.fsOp(fs.writeFileString(resolve(packageDir, PACKAGE_JSON_FILE), `${JSON.stringify(value, null, 2)}\n`));
+    yield* this.fsOp(fs.writeFileString(resolve(packageDir, PACKAGE_JSON_FILE), jsonFileText(value)));
   }
 
   private generateBasePackageJson(context: BuildContext): Record<string, unknown> {
@@ -362,14 +370,8 @@ export class BuilderImpl extends implementing(libraryModules.Builder)
       version: localBaseVersion(context),
       license: packageJson.license,
       type: Option.getOrElse(packageJson.type, () => "module" as const),
+      ...describedFields(context),
     };
-
-    const description = Option.getOrUndefined(packageJson.description);
-    if (description !== undefined) generated["description"] = description;
-    const repository = Option.getOrUndefined(context.repositoryUrl);
-    if (repository !== undefined) generated["repository"] = { type: "git", url: repository };
-    const publishConfig = Option.getOrUndefined(packageJson.publishConfig);
-    if (publishConfig !== undefined) generated["publishConfig"] = publishConfig;
 
     if (hasSourceEntrypoint) {
       generated["main"] = `./dist/${EMITTED_ENTRYPOINT}`;
@@ -400,19 +402,13 @@ export class BuilderImpl extends implementing(libraryModules.Builder)
       generated["jive"] = { daemons: context.daemons, completionCommands: context.completionCommands };
     }
 
-    const dependencies = Option.getOrUndefined(packageJson.dependencies);
-    if (dependencies !== undefined) generated["dependencies"] = dependencies;
-    const peerDependencies = Option.getOrUndefined(packageJson.peerDependencies);
-    if (peerDependencies !== undefined) generated["peerDependencies"] = peerDependencies;
-    const peerDependenciesMeta = Option.getOrUndefined(packageJson.peerDependenciesMeta);
-    if (peerDependenciesMeta !== undefined) generated["peerDependenciesMeta"] = peerDependenciesMeta;
-
-    return generated;
+    const { dependencies, peerDependencies, peerDependenciesMeta } = packageJson;
+    return { ...generated, ...Record.getSomes<string, unknown>({ dependencies, peerDependencies, peerDependenciesMeta }) };
   }
 
   private generatePlatformPackageJson(context: BuildContext, platform: Platform): Record<string, unknown> {
     const { packageJson } = context;
-    const generated: Record<string, unknown> = {
+    return {
       name: packageJson.name,
       version: localPlatformVersion(context, platform),
       type: Option.getOrElse(packageJson.type, () => "module" as const),
@@ -420,16 +416,8 @@ export class BuilderImpl extends implementing(libraryModules.Builder)
       os: [platform.os],
       cpu: [platform.cpu],
       files: [platformBinaryFile(platform)],
+      ...describedFields(context),
     };
-
-    const description = Option.getOrUndefined(packageJson.description);
-    if (description !== undefined) generated["description"] = description;
-    const repository = Option.getOrUndefined(context.repositoryUrl);
-    if (repository !== undefined) generated["repository"] = { type: "git", url: repository };
-    const publishConfig = Option.getOrUndefined(packageJson.publishConfig);
-    if (publishConfig !== undefined) generated["publishConfig"] = publishConfig;
-
-    return generated;
   }
 
   private *exists(path: string): EffectGen<boolean, string> {
@@ -441,6 +429,13 @@ export class BuilderImpl extends implementing(libraryModules.Builder)
     return pipe(effect, Effect.mapError((e) => e.message));
   }
 }
+
+/** What every published manifest says of the package, each only when the package's own manifest or checkout says it. */
+const describedFields = ({ packageJson, repositoryUrl }: BuildContext): Record<string, unknown> => Record.getSomes<string, unknown>({
+  description: packageJson.description,
+  repository: Option.map(repositoryUrl, (url) => ({ type: "git", url })),
+  publishConfig: packageJson.publishConfig,
+});
 
 function multiCallEntrypointPath(context: BuildContext): string {
   return resolve(context.workDir, "multi-call.ts");
@@ -464,29 +459,21 @@ export function platformBinaryFile(platform: Platform): string {
 
 function generateMultiCallEntrypoint(context: BuildContext): string {
   const dispatcherDir = dirname(multiCallEntrypointPath(context));
-  const loaders = context.commandSources
-    .map(({ command, sourcePath }) => {
-      const importPath = toImportPath(relative(dispatcherDir, sourcePath));
-      return `  ${JSON.stringify(command)}: () => import(${JSON.stringify(importPath)}),`;
-    })
-    .join("\n");
+  const cases = context.commandSources.map(({ command, sourcePath }) =>
+    `  case ${JSON.stringify(command)}: await import(${JSON.stringify(toImportPath(relative(dispatcherDir, sourcePath)))}); break;`);
+  const commands = context.commandSources.map(({ command }) => command).sort().join(", ");
 
   return `import { basename } from "node:path";
-const commandLoaders: Record<string, () => Promise<unknown>> = {
-${loaders}
-};
 
-const invokedPath = process.argv0 || process.argv[1] || "";
-const invokedName = basename(invokedPath);
+const invokedName = basename(process.argv0);
 const command = process.platform === "win32" ? invokedName.replace(/\\.exe$/i, "") : invokedName;
-const loadCommand = commandLoaders[command];
 
-if (!loadCommand) {
-  console.error(\`Unknown ${context.packageJson.name} command "\${command}". Expected one of: \${Object.keys(commandLoaders).sort().join(", ")}\`);
-  process.exit(1);
+switch (command) {
+${cases.join("\n")}
+  default:
+    console.error(\`Unknown ${context.packageJson.name} command "\${command}". Expected one of: \` + ${JSON.stringify(commands)});
+    process.exit(1);
 }
-
-await loadCommand();
 `;
 }
 

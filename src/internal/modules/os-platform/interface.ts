@@ -1,27 +1,43 @@
-import type { Option } from "effect";
+import { Option } from "effect";
 import type { EffectGen } from "effective-modules";
 
 export type ProcessStdio = "pipe" | "inherit" | "ignore";
 
-export interface SpawnProcessInput {
-  readonly command: string;
-  readonly args?: readonly string[];
-  readonly cwd?: string;
-  /** The child's whole environment; when absent, this process's environment as it is now. */
-  readonly env?: Record<string, string | undefined>;
-  readonly stdin?: ProcessStdio;
-  readonly stdout?: ProcessStdio;
-  readonly stderr?: ProcessStdio;
-  /** Kills the process after this many milliseconds; its exit code is then nonzero. */
-  readonly timeoutMs?: number;
+/** How a process runs, whatever the command. */
+export interface SpawnProcessSettings {
+  /** Where it runs; none is this process's own working directory. */
+  readonly maybeCwd: Option.Option<string>;
+  /** Its whole environment; none is this process's environment as it is when the process starts. */
+  readonly maybeEnv: Option.Option<Readonly<Record<string, string>>>;
+  readonly stdin: ProcessStdio;
+  readonly stdout: ProcessStdio;
+  readonly stderr: ProcessStdio;
+  /** Kills the process after this many milliseconds, and its exit code is then nonzero; none lets it run to its end. */
+  readonly maybeTimeoutMs: Option.Option<number>;
 }
+
+/** A process to run. Spread `SPAWN_PROCESS_DEFAULTS` and write the settings that differ after it. */
+export interface SpawnProcessInput extends SpawnProcessSettings {
+  readonly command: string;
+  readonly args: ReadonlyArray<string>;
+}
+
+/** Runs where this process does, with its environment and no input, to its end, and captures what it prints. */
+export const SPAWN_PROCESS_DEFAULTS: SpawnProcessSettings = {
+  maybeCwd: Option.none(),
+  maybeEnv: Option.none(),
+  stdin: "ignore",
+  stdout: "pipe",
+  stderr: "pipe",
+  maybeTimeoutMs: Option.none(),
+};
 
 /** A process run detached from this one, with this process's stdout and stderr. */
 export interface DetachedProcessInput {
   readonly command: string;
-  readonly args: readonly string[];
+  readonly args: ReadonlyArray<string>;
   readonly cwd: string;
-  readonly env: Record<string, string | undefined>;
+  readonly env: Readonly<Record<string, string>>;
 }
 
 export interface ProcessResult {
@@ -45,11 +61,10 @@ export interface IOSPlatform {
   startDetached(input: DetachedProcessInput): EffectGen<void, string>;
   /** Compiles an entrypoint into a standalone executable for one platform target. */
   compileExecutable(input: CompileExecutableInput): EffectGen<void, string>;
-  /**
-   * Finds a command on PATH the way a shell would, returning the executable's path; none when it is not installed.
-   * `searchPath` replaces PATH for this lookup.
-   */
-  findExecutable(command: string, options?: { readonly searchPath?: string }): EffectGen<Option.Option<string>>;
+  /** Finds a command on PATH the way a shell would, returning the executable's path; none when it is not installed. */
+  findExecutable(command: string): EffectGen<Option.Option<string>>;
+  /** `findExecutable` on `searchPath`, written as PATH is, in place of this process's PATH. */
+  findExecutableOnSearchPath(input: { readonly command: string; readonly searchPath: string }): EffectGen<Option.Option<string>>;
   /** Reads this process's current working directory. */
   getCurrentDirectory(): EffectGen<string>;
   /** The platform this process is running on, as an os/cpu pair. */

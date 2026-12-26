@@ -1,4 +1,4 @@
-import type { Option } from "effect";
+import { Data, type Option } from "effect";
 import type { EffectGen } from "effective-modules";
 
 export interface Remote {
@@ -8,18 +8,26 @@ export interface Remote {
   readonly packageJsonUrl: string;
 }
 
+/** What differs between an earlier commit and HEAD. */
+export type ChangesSince = Data.TaggedEnum<{
+  /** The files that differ, as `/`-separated paths from the current directory; a rename is its old path and its new one. */
+  Listed: { readonly files: ReadonlyArray<string> };
+  /** Neither this clone nor origin has the commit (it was force-pushed away); `reason` is what git said of fetching it. */
+  CommitUnavailable: { readonly reason: string };
+}>;
+export const ChangesSince = Data.taggedEnum<ChangesSince>();
+
 export interface IGit {
   /**
    * Reads and parses remote.origin.url. Returns None when the directory is not a git repository
-   * or has no origin configured; a configured but unparseable remote fails instead.
+   * or has no origin configured; a configured but unparseable remote, or a configuration git can't read, fails instead.
    */
   getRemoteOrigin(): EffectGen<Option.Option<Remote>, string>;
   /** The files git tracks under the current directory, as `/`-separated paths from it. */
   listTrackedFiles(): EffectGen<ReadonlyArray<string>, string>;
   /**
-   * The files under the current directory that differ between `commit` and HEAD, as `/`-separated paths from it; a
-   * rename is its old path and its new one. A clone that lacks `commit` (a shallow CI checkout) fetches it from origin
-   * first. None, with git's reason logged, when origin cannot supply it (it was force-pushed away).
+   * The files under the current directory that differ between `commit` and HEAD. A clone that lacks `commit` (a shallow CI
+   * checkout) fetches it from origin first.
    */
-  listFilesChangedSince(commit: string): EffectGen<Option.Option<ReadonlyArray<string>>, string>;
+  listFilesChangedSince(commit: string): EffectGen<ChangesSince, string>;
 }

@@ -1,8 +1,8 @@
-import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { Clock, Effect, Layer, Logger, Option, Result, pipe } from "effect";
+import { Clock, Effect, Layer, Logger, Option, Record, Result, Schema, pipe } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { TestClock } from "effect/testing";
 import { effunct } from "effective-modules";
@@ -10,60 +10,75 @@ import { libraryModules } from "../index";
 import { NpmImpl } from "../npm/impl";
 import { Availability } from "../npm/interface";
 import { OSPlatformImpl } from "../os-platform/impl";
+import type { SpawnProcessInput } from "../os-platform/interface";
 import { JiveCliProvisioningImpl } from "../jive-server/impl";
 import type { ProvisionPackageInput } from "../jive-server/interface";
 import { DeployerImpl } from "./impl";
 import { parseReleaseDownloadTimes } from "./download-times";
 
+const scratch = mkdtempSync(join(tmpdir(), "deployer-test-"));
+afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+
 const PKG = "@test/demo";
 const PLATFORMS = ["darwin-arm64", "linux-x64"] as const;
 
+/** Each test starts from `BUILT` and says only what differs. */
+interface Release {
+  /**
+   * How many checks of each platform package find it not yet downloadable; a platform left out never downloads.
+   */
+  readonly downloadableAfter: Readonly<Record<string, number>>;
+  /** The fields the built base package's manifest has beside its name and version. */
+  readonly manifestFields: object;
+  /** The fake registry, spec (`<name>@<version>`) to integrity, to share it with an earlier run; publishing adds to it. */
+  readonly registry: Map<string, string>;
+  /** Which build this is. */
+  readonly build: string;
+  /** A package (`base` or a platform) whose publish fails, as a run cancelled or failing there would stop. */
+  readonly maybeFailingPublish: Option.Option<string>;
+  /** Jive's answer when asked to provision. */
+  readonly provisioned: Result.Result<string, string>;
+}
+const AT_ONCE = { "darwin-arm64": 0, "linux-x64": 0 };
+const built = (): Release => ({
+  downloadableAfter: AT_ONCE, manifestFields: {}, registry: new Map(), build: "a", maybeFailingPublish: Option.none(), provisioned: Result.succeed("provisioned"),
+});
+/** A registry that already lists the specs, with contents from another build. */
+const registryListing = (...specs: ReadonlyArray<string>) => new Map(specs.map((spec) => [spec, "sha512-another-build"]));
+const BuiltManifest = Schema.fromJsonString(Schema.Struct({ name: Schema.String, version: Schema.String }));
+
 /**
  * A built release of `PKG` 1.0.0 with two platform packages, and a fake npm that records each publish and
- * each availability check in `events`. `downloadableAfter` says how many checks of each platform package
- * find it not yet downloadable; a platform missing from it never downloads. Each tarball's integrity names
- * the build and the folder it was packed from, so two fixtures with the same `build` pack the same bytes.
+ * each availability check in `events`. Each tarball's integrity names the build and the folder it was packed
+ * from, so two fixtures with the same `build` pack the same bytes.
  */
-function release(input: {
-  downloadableAfter: Partial<Record<(typeof PLATFORMS)[number], number>>;
-  publishConfig?: object;
-  /** Specs (`<name>@<version>`) the fake registry already lists, with contents from another build. */
-  published?: ReadonlyArray<string>;
-  /** The fake registry, spec to integrity, to share it with an earlier run; publishing adds to it. */
-  registry?: Map<string, string>;
-  /** Which build this is; the default is `"a"`. */
-  build?: string;
-  /** A package (`base` or a platform) whose publish fails, as a run cancelled or failing there would stop. */
-  failingPublish?: string;
-  /** Jive's answer when asked to provision; absent means it accepts. */
-  provisionFailure?: string;
-}) {
-  const dir = mkdtempSync(join(tmpdir(), "deployer-test-"));
+function release(input: Release) {
+  const dir = mkdtempSync(join(scratch, "release-"));
   const write = (folder: string, manifest: object) => {
     mkdirSync(join(dir, "dist", folder), { recursive: true });
     writeFileSync(join(dir, "dist", folder, "package.json"), JSON.stringify(manifest));
   };
-  write("base", { name: PKG, version: "1.0.0-local", ...(input.publishConfig === undefined ? {} : { publishConfig: input.publishConfig }) });
+  write("base", { name: PKG, version: "1.0.0-local", ...input.manifestFields });
   for (const platform of PLATFORMS) write(platform, { name: `${PKG}-${platform}`, version: `1.0.0-local-${platform}` });
 
   const events: string[] = [];
   const registries: Array<Option.Option<string>> = [];
   const checks = new Map<string, number>();
-  const listed = input.registry ?? new Map((input.published ?? []).map((spec) => [spec, "sha512-another-build"]));
+  const listed = input.registry;
   const packed = new Map<string, { spec: string; integrity: string }>();
   const npm = NpmImpl.mockLayer({
     *ensureAvailable() { return "11.0.0"; },
     *pack(packageDir: string) {
-      const { name, version } = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8"));
-      const tarball = { path: `${packageDir}.tgz`, integrity: `sha512-${input.build ?? "a"}-${basename(packageDir)}` };
+      const { name, version } = Schema.decodeUnknownSync(BuiltManifest)(readFileSync(join(packageDir, "package.json"), "utf8"));
+      const tarball = { path: `${packageDir}.tgz`, integrity: `sha512-${input.build}-${basename(packageDir)}` };
       packed.set(tarball.path, { spec: `${name}@${version}`, integrity: tarball.integrity });
       return tarball;
     },
     *publish({ tarballPath }: { tarballPath: string }) {
       const label = basename(tarballPath, ".tgz");
       events.push(`publish ${label}`);
-      if (label === input.failingPublish) return yield* Effect.fail(`npm publish failed for ${tarballPath} with exit code 1`);
-      const { spec, integrity } = packed.get(tarballPath)!;
+      if (Option.contains(input.maybeFailingPublish, label)) return yield* Effect.fail(`npm publish failed for ${tarballPath} with exit code 1`);
+      const { spec, integrity } = Option.getOrThrow(Option.fromUndefinedOr(packed.get(tarballPath)));
       listed.set(spec, integrity);
     },
     *packageExists() { return true; },
@@ -78,12 +93,11 @@ function release(input: {
     },
     *availability({ spec, registry }: { spec: string; registry: Option.Option<string> }) {
       registries.push(registry);
-      const count = (checks.get(spec) ?? 0) + 1;
+      const count = Option.getOrElse(Option.fromUndefinedOr(checks.get(spec)), () => 0) + 1;
       checks.set(spec, count);
       events.push(`check ${spec}`);
-      const platform = PLATFORMS.find((p) => spec.endsWith(p))!;
-      const after = input.downloadableAfter[platform];
-      return after !== undefined && count > after
+      const maybeAfter = Record.findFirst(input.downloadableAfter, (_after, platform) => spec.endsWith(platform));
+      return Option.exists(maybeAfter, ([, after]) => count > after)
         ? Availability.Downloadable({ tarballUrl: `https://registry.example/${spec}.tgz` })
         : Availability.NotYet({ reason: "the registry does not list it yet" });
     },
@@ -92,7 +106,7 @@ function release(input: {
   const jiveServer = JiveCliProvisioningImpl.mockLayer({
     *provisionPackage({ packageName }: ProvisionPackageInput) {
       events.push(`provision ${packageName}`);
-      if (input.provisionFailure !== undefined) return yield* Effect.fail(input.provisionFailure);
+      yield* Effect.fromResult(input.provisioned);
     },
   });
   return {
@@ -103,14 +117,14 @@ function release(input: {
 
 /**
  * Deploys to `latest` and returns the outcome and what was logged. With `writeJobSummary`, the deploy is given a job
- * summary file in the fixture's folder, and its contents are returned. The deploy's own sleep moves the test clock on by
+ * summary file in the fixture's folder, which `readJobSummary` reads. The deploy's own sleep moves the test clock on by
  * its length and ends at once: a clock moved from outside would have to guess when the deploy's file work, which takes
  * real time, has reached that sleep, and one moved too early leaves the deploy asleep forever.
  */
 async function deploy(
   fixture: ReturnType<typeof release>,
   writeJobSummary = false,
-  provisionWithJive: Option.Option<{ serverUrl: string }> = Option.none(),
+  maybeProvisionWithJive: Option.Option<{ serverUrl: string }> = Option.none(),
 ) {
   const jobSummaryPath = join(fixture.dir, "job-summary.md");
   if (writeJobSummary) writeFileSync(jobSummaryPath, "Earlier step's summary\n");
@@ -125,7 +139,7 @@ async function deploy(
             environment: "latest",
             sourceCommitSha: "abcdef1234",
             maybeJobSummaryPath: writeJobSummary ? Option.some(jobSummaryPath) : Option.none(),
-            provisionWithJive,
+            provisionWithJive: maybeProvisionWithJive,
           });
         })()),
         Effect.provideService(Clock.Clock, { ...testClock, sleep: testClock.adjust }),
@@ -135,12 +149,12 @@ async function deploy(
     Effect.provide(fixture.layer),
     Effect.provide(Logger.layer([capture])),
   ));
-  return { result, logs, jobSummary: writeJobSummary ? readFileSync(jobSummaryPath, "utf8") : "" };
+  return { result, logs, readJobSummary: () => readFileSync(jobSummaryPath, "utf8") };
 }
 
 describe("publishing a release", () => {
   test("publishes the base package only after every platform package downloads, logging the wait", async () => {
-    const fixture = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 2 } });
+    const fixture = release({ ...built(), downloadableAfter: { "darwin-arm64": 0, "linux-x64": 2 } });
     const { result, logs } = await deploy(fixture, true);
     expect(Result.isSuccess(result)).toBe(true);
     expect(fixture.events).toEqual([
@@ -158,21 +172,21 @@ describe("publishing a release", () => {
   });
 
   test("leaves the base package unpublished when a platform package never downloads", async () => {
-    const fixture = release({ downloadableAfter: { "darwin-arm64": 0 } });
-    const { result, jobSummary } = await deploy(fixture, true);
+    const fixture = release({ ...built(), downloadableAfter: { "darwin-arm64": 0 } });
+    const { result, readJobSummary } = await deploy(fixture, true);
     expect(fixture.events).not.toContain("publish base");
     expect(Result.isFailure(result) && result.failure).toBe(
       "After 15 minutes the registry still does not serve every platform package, so the base package was not published:"
       + ` linux-x64 (${PKG}@1.0.0-latest-linux-x64): the registry does not list it yet`,
     );
-    expect(jobSummary).toContain("| darwin-arm64 | 0s |\n| linux-x64 | not downloadable after 15 minutes |\n");
+    expect(readJobSummary()).toContain("| darwin-arm64 | 0s |\n| linux-x64 | not downloadable after 15 minutes |\n");
   });
 
   test("appends each platform package's download time to the job summary, slowest last", async () => {
-    const fixture = release({ downloadableAfter: { "darwin-arm64": 1, "linux-x64": 0 } });
-    const { result, jobSummary } = await deploy(fixture, true);
+    const fixture = release({ ...built(), downloadableAfter: { "darwin-arm64": 1, "linux-x64": 0 } });
+    const { result, readJobSummary } = await deploy(fixture, true);
     expect(Result.isSuccess(result)).toBe(true);
-    expect(jobSummary).toBe([
+    expect(readJobSummary()).toBe([
       "Earlier step's summary",
       `### Platform package download times: ${PKG}@1.0.0`,
       "",
@@ -187,7 +201,7 @@ describe("publishing a release", () => {
   });
 
   test("logs download times that read back as the release's times", async () => {
-    const fixture = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 2 } });
+    const fixture = release({ ...built(), downloadableAfter: { "darwin-arm64": 0, "linux-x64": 2 } });
     const { logs } = await deploy(fixture);
     expect(parseReleaseDownloadTimes(logs)).toEqual([{
       packageName: PKG,
@@ -198,7 +212,7 @@ describe("publishing a release", () => {
   });
 
   test("checks the registry the package publishes to", async () => {
-    const fixture = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 0 }, publishConfig: { registry: "https://registry.example/" } });
+    const fixture = release({ ...built(), manifestFields: { publishConfig: { registry: "https://registry.example/" } } });
     const { result, logs } = await deploy(fixture);
     expect(Result.isSuccess(result)).toBe(true);
     expect(fixture.registries).toEqual([Option.some("https://registry.example/"), Option.some("https://registry.example/")]);
@@ -209,12 +223,12 @@ describe("publishing a release", () => {
 describe("running a release again after an earlier run stopped partway", () => {
   test("publishes what the earlier run left out, skipping platform packages it published with the same contents", async () => {
     const registry = new Map<string, string>();
-    const first = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 0 }, registry, failingPublish: "linux-x64" });
+    const first = release({ ...built(), registry, maybeFailingPublish: Option.some("linux-x64") });
     const { result: firstResult } = await deploy(first);
     expect(Result.isFailure(firstResult)).toBe(true);
     expect([...registry.keys()]).toEqual([`${PKG}@1.0.0-latest-darwin-arm64`]);
 
-    const rerun = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 0 }, registry });
+    const rerun = release({ ...built(), registry });
     const { result, logs } = await deploy(rerun);
     expect(Result.isSuccess(result)).toBe(true);
     expect(rerun.events).toEqual([
@@ -230,10 +244,10 @@ describe("running a release again after an earlier run stopped partway", () => {
 
   test("publishes only the base package when the earlier run published every platform package", async () => {
     const registry = new Map<string, string>();
-    const first = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 0 }, registry, failingPublish: "base" });
+    const first = release({ ...built(), registry, maybeFailingPublish: Option.some("base") });
     await deploy(first);
 
-    const rerun = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 0 }, registry });
+    const rerun = release({ ...built(), registry });
     const { result } = await deploy(rerun);
     expect(Result.isSuccess(result)).toBe(true);
     expect(rerun.events.filter((event) => event.startsWith("publish"))).toEqual(["publish base"]);
@@ -241,10 +255,10 @@ describe("running a release again after an earlier run stopped partway", () => {
 
   test("fails before provisioning or publishing anything when a published platform package holds another build", async () => {
     const registry = new Map<string, string>();
-    const first = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 0 }, registry, failingPublish: "linux-x64" });
+    const first = release({ ...built(), registry, maybeFailingPublish: Option.some("linux-x64") });
     await deploy(first);
 
-    const rerun = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 0 }, registry, build: "b" });
+    const rerun = release({ ...built(), registry, build: "b" });
     const { result } = await deploy(rerun, false, Option.some({ serverUrl: "https://jive.example" }));
     expect(rerun.events).toEqual([]);
     expect(Result.isFailure(result) && result.failure).toBe(
@@ -255,7 +269,7 @@ describe("running a release again after an earlier run stopped partway", () => {
   });
 
   test("publishes nothing when the base package is already listed, since an earlier run finished the release", async () => {
-    const fixture = release({ downloadableAfter: {}, published: [`${PKG}@1.0.0`] });
+    const fixture = release({ ...built(), registry: registryListing(`${PKG}@1.0.0`) });
     const { result, logs } = await deploy(fixture);
     expect(Result.isSuccess(result)).toBe(true);
     expect(fixture.events).toEqual([]);
@@ -264,11 +278,11 @@ describe("running a release again after an earlier run stopped partway", () => {
 });
 
 describe("provisioning with Jive", () => {
-  const server = Option.some({ serverUrl: "https://jive.example" });
+  const maybeServer = Option.some({ serverUrl: "https://jive.example" });
 
   test("asks Jive once, after packing and before any package is published", async () => {
-    const fixture = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 0 } });
-    const { result } = await deploy(fixture, false, server);
+    const fixture = release(built());
+    const { result } = await deploy(fixture, false, maybeServer);
     expect(Result.isSuccess(result)).toBe(true);
     expect(fixture.events.slice(0, 3)).toEqual([
       `provision ${PKG}`,
@@ -279,14 +293,14 @@ describe("provisioning with Jive", () => {
   });
 
   test("publishes nothing when Jive refuses", async () => {
-    const fixture = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 0 }, provisionFailure: "Jive refused: not registered" });
-    const { result } = await deploy(fixture, false, server);
+    const fixture = release({ ...built(), provisioned: Result.fail("Jive refused: not registered") });
+    const { result } = await deploy(fixture, false, maybeServer);
     expect(Result.isFailure(result) && result.failure).toBe("Jive refused: not registered");
     expect(fixture.events.filter((event) => event.startsWith("publish"))).toEqual([]);
   });
 
   test("does not ask Jive when the package has not opted in", async () => {
-    const fixture = release({ downloadableAfter: { "darwin-arm64": 0, "linux-x64": 0 } });
+    const fixture = release(built());
     const { result } = await deploy(fixture);
     expect(Result.isSuccess(result)).toBe(true);
     expect(fixture.events.filter((event) => event.startsWith("provision"))).toEqual([]);
@@ -303,23 +317,112 @@ describe("planning a release", () => {
   ));
 
   test("asks npm about the base package at this environment's version, and returns its answer", async () => {
-    const fixture = release({ downloadableAfter: {}, published: [`${PKG}@1.0.0`] });
+    const fixture = release({ ...built(), registry: registryListing(`${PKG}@1.0.0`) });
     expect(await plan(fixture, "latest")).toEqual({ deploy: false });
     expect(fixture.events).toEqual([`planRelease ${PKG}@1.0.0`]);
   });
 
   test("checks the version the environment stamps", async () => {
-    const fixture = release({ downloadableAfter: {}, published: [`${PKG}@1.0.0`] });
+    const fixture = release({ ...built(), registry: registryListing(`${PKG}@1.0.0`) });
     expect(await plan(fixture, "preview")).toEqual({ deploy: true, url: `https://www.npmjs.com/package/${PKG}/v/1.0.0-preview-abcdef12` });
     expect(fixture.events).toEqual([`planRelease ${PKG}@1.0.0-preview-abcdef12`]);
   });
 
   test("asks the registry the package publishes to, or npm's configured one", async () => {
-    const custom = release({ downloadableAfter: {}, publishConfig: { registry: "https://registry.example/" } });
+    const custom = release({ ...built(), manifestFields: { publishConfig: { registry: "https://registry.example/" } } });
     await plan(custom, "latest");
     expect(custom.registries).toEqual([Option.some("https://registry.example/")]);
-    const configured = release({ downloadableAfter: {} });
+    const configured = release(built());
     await plan(configured, "latest");
     expect(configured.registries).toEqual([Option.none()]);
+  });
+
+  test.each([
+    { name: "no build", text: "{}", failure: "dist/base/package.json has no name or version — run the build first" },
+    {
+      name: "a release's stamp rather than a build's", text: '{"name":"x","version":"1.0.0"}',
+      failure: 'dist/base/package.json version "1.0.0" is not a local build — run the build first',
+    },
+  ])("fails on a dist/ that holds $name", async ({ text, failure }) => {
+    const fixture = release(built());
+    writeFileSync(join(fixture.dir, "dist", "base", "package.json"), text);
+    expect((await deploy(fixture)).result).toEqual(Result.fail(failure));
+  });
+});
+
+describe("installing the build on this machine", () => {
+  /** Installs a build on a linux-x64 machine, recording what npm and the installer are asked for. */
+  async function installLocally(fixture: ReturnType<typeof release>, installerExitCode: number) {
+    const asked: Array<string> = [];
+    const logs: Array<string> = [];
+    const machine = Layer.mergeAll(
+      OSPlatformImpl.mockLayer({
+        *getCurrentDirectory() { return fixture.dir; },
+        *getCurrentPlatform() { return { os: "linux", cpu: "x64" }; },
+        *spawnProcess({ command, args }: SpawnProcessInput) {
+          asked.push([command, ...args].join(" "));
+          return { exitCode: installerExitCode, stdout: "", stderr: "" };
+        },
+      }),
+      NpmImpl.mockLayer({
+        *ensureAvailable() { return "11.0.0"; },
+        *pack(packageDir: string) {
+          asked.push(`pack ${packageDir}`);
+          writeFileSync(`${packageDir}.tgz`, "");
+          return { path: `${packageDir}.tgz`, integrity: "sha512-a" };
+        },
+        *installTarball({ alias, tarballPath }: { alias: string; tarballPath: string }) { asked.push(`install ${alias} from ${tarballPath}`); },
+      }),
+      JiveCliProvisioningImpl.mockLayer({}),
+    );
+    const result = await Effect.runPromise(pipe(
+      effunct(function* () { yield* (yield* libraryModules.Deployer).installLocally(); })(),
+      Effect.result,
+      Effect.provide(pipe(DeployerImpl.Layer, Layer.provideMerge(machine), Layer.provideMerge(BunFileSystem.layer))),
+      Effect.provide(Logger.layer([Logger.make(({ message }) => { logs.push(String(message)); })])),
+    ));
+    return { result, asked, logs };
+  }
+
+  /** A build whose install left the package's installer where the deploy looks for it. */
+  const installed = () => {
+    const fixture = release(built());
+    const installer = join(fixture.dir, "node_modules", `${PKG}-local`, "postinstall.cjs");
+    mkdirSync(join(installer, ".."), { recursive: true });
+    writeFileSync(installer, "");
+    return { fixture, installer };
+  };
+
+  test("installs the base package and this machine's platform package, then runs the installer without registering daemons", async () => {
+    const { fixture, installer } = installed();
+    const { result, asked, logs } = await installLocally(fixture, 0);
+    const dist = (folder: string) => join(fixture.dir, "dist", folder);
+    expect(Result.isSuccess(result)).toBe(true);
+    expect(asked).toEqual([
+      `pack ${dist("base")}`,
+      `install ${PKG}-local from ${dist("base.tgz")}`,
+      `install ${PKG}-linux-x64 from ${dist("linux-x64")}`,
+      `node ${installer} --repair-only`,
+    ]);
+    expect(readFileSync(join(dist("base"), "package.json"), "utf8"))
+      .toBe(`{\n  "name": "${PKG}",\n  "version": "1.0.0-local",\n  "optionalDependencies": {\n    "${PKG}-linux-x64": "file:${dist("linux-x64")}"\n  }\n}\n`);
+    expect(readFileSync(join(dist("linux-x64"), "package.json"), "utf8"))
+      .toBe(`{\n  "name": "${PKG}-linux-x64",\n  "version": "1.0.0-local-linux-x64"\n}\n`);
+    expect(logs).toEqual([
+      `Installing ${PKG}`,
+      "Commit unknown, built from version 1.0.0 in dist",
+      "Packages (local-only, no tags):",
+      "  - base: 1.0.0-local",
+      "  - linux-x64: 1.0.0-local-linux-x64",
+      "Installing npm 11.0.0",
+      "Packing 1 package",
+      "  - base packed",
+      `Installed ${PKG}-local@1.0.0-local locally`,
+      `Installed ${PKG}-linux-x64 locally`,
+    ]);
+  });
+
+  test("fails when the installer does", async () => {
+    expect((await installLocally(installed().fixture, 3)).result).toEqual(Result.fail("postinstall.cjs failed with exit code 3"));
   });
 });

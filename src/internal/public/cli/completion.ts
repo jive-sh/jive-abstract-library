@@ -1,8 +1,8 @@
-import { Effect, Option, Result } from "effect";
+import { Array as Arr, Effect, Option, Record, Result } from "effect";
 import { listChoices } from "./choices";
 import { nodeDescription } from "./help";
-import { HELP_FLAGS, REMOVE_COMPLETION_FLAG, SET_UP_COMPLETION_FLAG, VERSION_FLAG, descend } from "./parse";
-import { isChoice, isCommand, type Cli, type Command, type Flag, type FlagSet, type ListChoices, type Node } from "./tree";
+import { HELP_FLAG, HELP_FLAGS, REMOVE_COMPLETION_FLAG, SET_UP_COMPLETION_FLAG, VERSION_FLAG, descend, splitFlag } from "./parse";
+import { isChoice, isCommand, subcommandsOf, type Cli, type Command, type Flag, type FlagSet, type ListChoices, type Node, type StringFlag } from "./tree";
 
 /**
  * What Tab offers, given the words typed after the CLI's name up to the cursor, the last one being the word
@@ -26,19 +26,18 @@ export interface Completion {
 
 const NOTHING: Completion = { candidates: [], failure: Option.none() };
 
-export function complete(cli: Cli<any, any>, words: ReadonlyArray<string>): Effect.Effect<Completion, never, any> {
-  const current = words.length === 0 ? "" : words[words.length - 1]!;
-  const typed = words.slice(0, -1);
+export function complete<E, R>(cli: Cli<E, R>, words: ReadonlyArray<string>): Effect.Effect<Completion, never, R> {
+  const current = Option.getOrElse(Arr.last(words), () => "");
 
-  let node: Node = cli.commands;
-  let index = 0;
-  while (!isCommand(node) && index < typed.length) {
-    const word = typed[index]!;
+  let node: Node<E, R> = cli.commands;
+  let typed: ReadonlyArray<string> = words.slice(0, -1);
+  while (!isCommand(node) && Arr.isReadonlyArrayNonEmpty(typed)) {
+    const [word, ...after] = typed;
     if (word.startsWith("-")) return Effect.succeed(NOTHING);
-    const maybeChild = descend(node, word);
+    const maybeChild: Option.Option<Node<E, R>> = descend(node, word);
     if (Option.isNone(maybeChild)) return Effect.succeed(NOTHING);
     node = maybeChild.value;
-    index++;
+    typed = after;
   }
 
   const filtered = (completion: Completion): Completion => ({
@@ -46,11 +45,10 @@ export function complete(cli: Cli<any, any>, words: ReadonlyArray<string>): Effe
     candidates: completion.candidates.filter((candidate) => candidate.value.startsWith(current)),
   });
 
-  if (isCommand(node)) return Effect.map(completeCommand(node, typed.slice(index), current), filtered);
+  if (isCommand(node)) return Effect.map(completeCommand(node, typed, current), filtered);
   if (isChoice(node)) return Effect.map(fromChoices(node.choices), filtered);
 
-  const group = node;
-  const subcommands = Object.keys(group).sort().map((name) => ({ value: name, description: nodeDescription(group[name]!) }));
+  const subcommands = subcommandsOf(node).map((child) => ({ value: child.name, description: nodeDescription(child.node) }));
   const flags = current.startsWith("-")
     ? [...HELP_FLAGS, ...(node === cli.commands ? [VERSION_FLAG, SET_UP_COMPLETION_FLAG, REMOVE_COMPLETION_FLAG] : [])]
       .map((value) => ({ value, description: Option.none<string>() }))
@@ -58,44 +56,45 @@ export function complete(cli: Cli<any, any>, words: ReadonlyArray<string>): Effe
   return Effect.succeed(filtered({ candidates: [...subcommands, ...flags], failure: Option.none() }));
 }
 
-function completeCommand(command: Command<any, any, any>, typed: ReadonlyArray<string>, current: string): Effect.Effect<Completion, never, any> {
+const takesValue = <R>(flag: Flag<R>): flag is StringFlag<R> => flag._tag === "StringFlag";
+
+function completeCommand<E, R>(command: Command<FlagSet<R>, E, R>, typed: ReadonlyArray<string>, current: string): Effect.Effect<Completion, never, R> {
   // What the words mean is up to the program it runs, so only the command can say what they may be.
   if (command.passesWordsThrough) {
-    const { completeWords } = command;
-    return Option.isSome(completeWords) ? fromChoices(() => completeWords.value({ typed, current })) : Effect.succeed(NOTHING);
+    return offers(Option.map(command.maybeCompleteWords, (completeWords) => completeWords({ typed, current })));
   }
-  const flags: FlagSet = command.flags;
   const given = new Set<string>();
-  for (let i = 0; i < typed.length; i++) {
-    const word = typed[i]!;
+  let remaining = typed;
+  while (Arr.isReadonlyArrayNonEmpty(remaining)) {
+    const [word, ...after] = remaining;
+    remaining = after;
     if (word === "--") return Effect.succeed(NOTHING);
     if (!word.startsWith("--")) continue;
-    const name = word.includes("=") ? word.slice(2, word.indexOf("=")) : word.slice(2);
+    const { name, maybeInlineValue } = splitFlag(word);
     given.add(name);
-    const flag = Object.hasOwn(flags, name) ? Option.some(flags[name]!) : Option.none<Flag>();
-    const takesNextWord = Option.isSome(flag) && flag.value._tag === "StringFlag" && !word.includes("=");
-    if (!takesNextWord) continue;
-    if (i === typed.length - 1) {
-      // The word being completed is this flag's value.
-      return flag.value._tag === "StringFlag" && Option.isSome(flag.value.choices)
-        ? fromChoices(flag.value.choices.value)
-        : Effect.succeed(NOTHING);
-    }
-    i++;
+    const maybeFlag = Option.filter(Record.get(command.flags, name), takesValue);
+    if (Option.isNone(maybeFlag) || Option.isSome(maybeInlineValue)) continue;
+    // The word being completed is this flag's value.
+    if (after.length === 0) return offers(maybeFlag.value.maybeChoices);
+    remaining = after.slice(1);
   }
 
   // A value typed as --flag=value is not completed, and neither is anything else that is not a flag.
   if (!current.startsWith("-") || current.includes("=")) return Effect.succeed(NOTHING);
-  const unused = Object.entries(flags)
+  const unused = Object.entries(command.flags)
     .filter(([name]) => !given.has(name))
-    .map(([name, flag]) => ({ value: `--${name}`, description: flag.description }));
+    .map(([name, flag]) => ({ value: `--${name}`, description: Option.some(flag.description) }));
   return Effect.succeed({
-    candidates: [...unused, { value: HELP_FLAGS[0]!, description: Option.some("Show this help") }],
+    candidates: [...unused, { value: HELP_FLAG, description: Option.some("Show this help") }],
     failure: Option.none(),
   });
 }
 
-function fromChoices(choices: ListChoices): Effect.Effect<Completion, never, any> {
+/** What a listing offers; nothing where the CLI declares none. */
+const offers = <R>(maybeChoices: Option.Option<ListChoices<R>>): Effect.Effect<Completion, never, R> =>
+  Option.match(maybeChoices, { onNone: () => Effect.succeed(NOTHING), onSome: fromChoices });
+
+function fromChoices<R>(choices: ListChoices<R>): Effect.Effect<Completion, never, R> {
   return Effect.map(listChoices(choices), (listed) => Result.isSuccess(listed)
     ? { candidates: listed.success.map((value) => ({ value, description: Option.none<string>() })), failure: Option.none() }
     : { candidates: [], failure: Option.some(listed.failure) });

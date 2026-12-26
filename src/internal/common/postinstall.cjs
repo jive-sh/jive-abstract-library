@@ -16,6 +16,9 @@
  * CommonJS, not an ES module: Node 14 and 16 refuse to load an extensionless ES module in a "type": "module" package
  * (ERR_UNKNOWN_FILE_EXTENSION; Node 18.20 accepts it), and the launchers are extensionless. bin/package.json marks that
  * directory "commonjs" and this file ends in .cjs, so both load the same way on every Node and on Bun.
+ *
+ * Effect isn't there to run on, so what may be absent is written in plain JavaScript: a default for a key package.json may
+ * leave out, an empty list, or an object whose first field says which case it is. Nothing here is null or undefined.
  */
 const { spawnSync } = require("child_process");
 const {
@@ -97,45 +100,65 @@ function fail(message) {
   process.exit(1);
 }
 
+/** What went wrong, from whatever a call threw. */
+function reasonOf(thrown) {
+  return thrown instanceof Error ? thrown.message : String(thrown);
+}
+
+/** An environment variable's value, or `fallback` when it is unset or empty. */
+function environmentOr(name, fallback) {
+  return name in process.env && process.env[name] !== "" ? process.env[name] : fallback;
+}
+
+/** A value as a JSON file holds it: indented by two spaces, ending in a newline. */
+function jsonFileText(value) {
+  return `${JSON.stringify(value, (_key, held) => held, 2)}\n`;
+}
+
+function readManifest(manifestPath) {
+  try {
+    return JSON.parse(readFileSync(manifestPath, "utf-8"));
+  } catch (error) {
+    return fail(`Cannot read ${manifestPath}: ${reasonOf(error)}`);
+  }
+}
+
 /**
  * The package at `packageDir`, from its package.json: its name, its commands in "bin" order, its platform packages, and
  * the daemons and completion commands the builder put in its "jive" field.
  */
 function readPackage(packageDir) {
-  const manifestPath = join(packageDir, "package.json");
-  let manifest;
-  try {
-    manifest = JSON.parse(readFileSync(manifestPath, "utf-8"));
-  } catch (error) {
-    fail(`Cannot read ${manifestPath}: ${error.message}`);
-  }
-  const jive = manifest.jive || {};
-  return {
-    packageDir,
-    name: manifest.name,
-    commands: Object.keys(manifest.bin || {}),
-    platformPackages: Object.keys(manifest.optionalDependencies || {}),
-    daemons: jive.daemons || [],
-    completionCommands: jive.completionCommands || [],
+  const { name, bin, optionalDependencies, jive } = {
+    bin: {}, optionalDependencies: {}, jive: {}, ...readManifest(join(packageDir, "package.json")),
   };
+  const { daemons, completionCommands } = { daemons: [], completionCommands: [], ...jive };
+  return { packageDir, name, commands: Object.keys(bin), platformPackages: Object.keys(optionalDependencies), daemons, completionCommands };
 }
 
-function installedPlatformPackage(pkg, platformPackage) {
+/** Where the package manager put a platform package's manifest: one path, or none when it isn't installed. */
+function platformManifestPaths(pkg, platformPackage) {
   try {
-    const manifestPath = require.resolve(`${platformPackage}/package.json`, { paths: [pkg.packageDir] });
-    const manifest = JSON.parse(readFileSync(manifestPath, "utf-8"));
-    if (!Array.isArray(manifest.os) || !Array.isArray(manifest.cpu)) return undefined;
-    const binaryFile = manifest.os.includes("win32") ? `${MULTI_CALL_BINARY}${WINDOWS_EXECUTABLE_SUFFIX}` : MULTI_CALL_BINARY;
-    return {
-      name: platformPackage,
-      os: manifest.os,
-      cpu: manifest.cpu,
-      binaryPath: join(dirname(manifestPath), binaryFile),
-      version: manifest.version,
-    };
-  } catch {
-    return undefined;
+    return [require.resolve(`${platformPackage}/package.json`, { paths: [pkg.packageDir] })];
+  } catch (error) {
+    // Every platform's package but this machine's isn't there. Node also fails here on a package.json it can't parse.
+    if (error.code !== "MODULE_NOT_FOUND") console.error(`Leaving out ${platformPackage}: ${reasonOf(error)}`);
+    return [];
   }
+}
+
+/** The platform package as a list of one, or an empty list when it isn't installed or its manifest doesn't describe one. */
+function installedPlatformPackage(pkg, platformPackage) {
+  return platformManifestPaths(pkg, platformPackage).flatMap((manifestPath) => {
+    try {
+      const { os, cpu, version } = JSON.parse(readFileSync(manifestPath, "utf-8"));
+      if (!Array.isArray(os) || !Array.isArray(cpu)) return [];
+      const binaryFile = os.includes("win32") ? `${MULTI_CALL_BINARY}${WINDOWS_EXECUTABLE_SUFFIX}` : MULTI_CALL_BINARY;
+      return [{ name: platformPackage, os, cpu, binaryPath: join(dirname(manifestPath), binaryFile), version }];
+    } catch (error) {
+      console.error(`Leaving out ${platformPackage}: cannot read ${manifestPath}: ${reasonOf(error)}`);
+      return [];
+    }
+  });
 }
 
 /**
@@ -146,15 +169,13 @@ function installedPlatformPackage(pkg, platformPackage) {
  * @returns the path to the platform binary and the exact version of the platform package.
  */
 function currentPlatformPackage(pkg) {
-  const installed = pkg.platformPackages.map((name) => installedPlatformPackage(pkg, name)).filter(Boolean);
-  if (installed.length === 1) return installed[0];
-
+  const installed = pkg.platformPackages.flatMap((name) => installedPlatformPackage(pkg, name));
   // More than one is installed only when the package manager was told to (npm's --cpu and --os flags).
-  const matching = installed.find((platformPackage) =>
+  const matching = installed.length === 1 ? installed : installed.filter((platformPackage) =>
     platformPackage.os.includes(process.platform) && platformPackage.cpu.includes(process.arch));
-  if (matching) return matching;
+  if (matching.length > 0) return matching[0];
 
-  fail(installed.length === 0
+  return fail(installed.length === 0
     ? `None of ${pkg.name}'s platform packages is installed (${pkg.platformPackages.join(", ")}). Reinstall ${pkg.name}.`
     : `Several of ${pkg.name}'s platform packages are installed (${installed.map((p) => p.name).join(", ")}) and none matches ${process.platform}-${process.arch}. Reinstall ${pkg.name}.`);
 }
@@ -172,7 +193,8 @@ function installedJsonPath(packageDir) {
 /**
  * Whether the Windows commands are copies of the installed platform package's version. A launcher on Windows runs every
  * time, since Windows runs a command through its .cmd shim rather than the file in bin/, so it sets up again only when
- * this says the commands are stale: after an install or upgrade the package manager skipped this script for.
+ * this says the commands are stale: after an install or upgrade the package manager skipped this script for. They are also
+ * stale when installed.json is missing or can't be read, and setting up again writes it anew.
  */
 function commandsAreCurrent(input) {
   if (process.platform !== "win32") return false;
@@ -201,6 +223,7 @@ function linkOrCopyFirstExecutable(sourcePath, targetPath) {
     try {
       linkSync(sourcePath, tempPath);
     } catch {
+      // The platform package may be on another file system, or on one with no hard links. A copy that fails says why.
       copyFileSync(sourcePath, tempPath);
     }
 
@@ -245,7 +268,7 @@ function linkCommands(pkg) {
   }
 
   if (process.platform === "win32") {
-    writeFileSync(installedJsonPath(pkg.packageDir), `${JSON.stringify({ version: platformPackage.version }, null, 2)}\n`);
+    writeFileSync(installedJsonPath(pkg.packageDir), jsonFileText({ version: platformPackage.version }));
   }
 }
 
@@ -260,7 +283,7 @@ function linkCommands(pkg) {
 function setUpMissingCompletion(pkg) {
   for (const command of pkg.completionCommands) {
     const result = spawnSync(commandTarget({ packageDir: pkg.packageDir, command }), [SET_UP_MISSING_COMPLETION_FLAG], { stdio: ["ignore", "ignore", "inherit"] });
-    if (result.error) console.error(`Could not check Tab completion for ${command}: ${result.error.message}`);
+    if (result.error instanceof Error) console.error(`Could not check Tab completion for ${command}: ${result.error.message}`);
   }
 }
 
@@ -353,10 +376,12 @@ function daemonId(pkg, name) {
 }
 
 function run(argv, allowFailure) {
-  const result = spawnSync(argv[0], argv.slice(1), { stdio: ["ignore", "ignore", "pipe"] });
-  if (result.error || result.status !== 0) {
+  const [command, ...args] = argv;
+  const result = spawnSync(command, args, { stdio: ["ignore", "ignore", "pipe"] });
+  const neverRan = result.error instanceof Error;
+  if (neverRan || result.status !== 0) {
     if (!allowFailure) {
-      const detail = result.error ? result.error.message : String(result.stderr || "").trim();
+      const detail = neverRan ? result.error.message : String(result.stderr).trim();
       console.error(`  ${argv.join(" ")} failed: ${detail}`);
     }
     return false;
@@ -435,7 +460,7 @@ function registerLaunchd(input) {
 function registerSystemd(input) {
   const { id, name, packageName, executable, workingDirectory, logPath } = input;
   const unit = `${id}.service`;
-  const unitDir = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "systemd", "user");
+  const unitDir = join(environmentOr("XDG_CONFIG_HOME", join(homedir(), ".config")), "systemd", "user");
   const unitPath = join(unitDir, unit);
   const unregister = ["systemctl", "--user", "disable", "--now", unit];
 
@@ -461,7 +486,7 @@ function registerSystemd(input) {
     if (!run(["loginctl", "enable-linger", "--no-ask-password"], false)) {
       console.error(`  ${unit} stops whenever you have no session open; \`sudo loginctl enable-linger ${userInfo().username}\` keeps it running`);
     }
-    run(["systemctl", "--user", "daemon-reload"], true);
+    run(["systemctl", "--user", "daemon-reload"], false);
     // Restart rather than `enable --now`, which leaves a running daemon on the executable it started from: after an
     // upgrade that is the old version, held open after its file was replaced.
     return run(["systemctl", "--user", "enable", unit], false)
@@ -518,19 +543,22 @@ const DAEMON_REGISTRARS = {
   win32: registerScheduledTask,
 };
 
+/** A daemon's record: `{ state: "none" }`, `{ state: "unreadable", reason }` or `{ state: "read", record }`. */
 function readRecord(path) {
+  if (!existsSync(path)) return { state: "none" };
   try {
-    return JSON.parse(readFileSync(path, "utf-8"));
-  } catch {
-    return undefined;
+    return { state: "read", record: { files: [], unregister: [], ...JSON.parse(readFileSync(path, "utf-8")) } };
+  } catch (error) {
+    return { state: "unreadable", reason: reasonOf(error) };
   }
 }
 
-function readTextIfPresent(path) {
+/** Whether a file is there and holds exactly this text. One that can't be read doesn't: writing it says what is wrong. */
+function fileHolds(path, text) {
   try {
-    return readFileSync(path, "utf-8");
+    return readFileSync(path, "utf-8") === text;
   } catch {
-    return undefined;
+    return false;
   }
 }
 
@@ -540,8 +568,7 @@ function contentDigest(path) {
   const buffer = Buffer.alloc(1024 * 1024);
   const fd = openSync(path, "r");
   try {
-    let bytesRead;
-    while ((bytesRead = readSync(fd, buffer, 0, buffer.length, null)) > 0) hash.update(buffer.subarray(0, bytesRead));
+    for (let bytesRead = readSync(fd, buffer); bytesRead > 0; bytesRead = readSync(fd, buffer)) hash.update(buffer.subarray(0, bytesRead));
   } finally {
     closeSync(fd);
   }
@@ -555,19 +582,19 @@ function contentDigest(path) {
  */
 function registrationIsCurrent(input) {
   const { previous, registration, executableDigest } = input;
-  return previous !== undefined
-    && previous.kind === registration.kind
-    && previous.unit === registration.unit
-    && previous.executableDigest === executableDigest
-    && readTextIfPresent(registration.unitFile.path) === registration.unitFile.contents;
+  return previous.state === "read"
+    && previous.record.kind === registration.kind
+    && previous.record.unit === registration.unit
+    && previous.record.executableDigest === executableDigest
+    && fileHolds(registration.unitFile.path, registration.unitFile.contents);
 }
 
 function removeRegistration(record, reason) {
   console.log(`Removing daemon ${record.id} (${reason})`);
-  if (Array.isArray(record.unregister) && record.unregister.length > 0) {
-    run(record.unregister, true);
+  if (record.unregister.length > 0) {
+    run(record.unregister, false);
   }
-  for (const file of record.files || []) {
+  for (const file of record.files) {
     rmSync(file, { force: true });
   }
 }
@@ -584,28 +611,37 @@ function removeRegistration(record, reason) {
  * this copy's, except where the copy itself has been deleted.
  */
 function pruneRemovedDaemons(pkg, currentIds) {
-  let entries;
-  try {
-    entries = readdirSync(registryDir());
-  } catch {
-    return;
-  }
-
-  for (const entry of entries) {
+  for (const entry of registeredFiles()) {
     if (!entry.endsWith(".json")) continue;
     const path = join(registryDir(), entry);
-    const record = readRecord(path);
-    if (!record || record.packageName !== pkg.name) continue;
+    const read = readRecord(path);
+    // A record that can't be read names no package, so it can't be told to be this one's; the library's listing reports it.
+    if (read.state !== "read" || read.record.packageName !== pkg.name) continue;
 
-    const reason =
-      !pkg.daemons.includes(record.name) ? `no longer part of ${pkg.name}`
-      : !existsSync(record.packageDir) ? `${record.packageDir} is gone`
-      : record.packageDir === pkg.packageDir && !currentIds.includes(record.id) ? "superseded by a new id"
-      : undefined;
-    if (reason === undefined) continue;
+    const verdict = pruning(pkg, currentIds, read.record);
+    if (!verdict.remove) continue;
 
-    removeRegistration(record, reason);
+    removeRegistration(read.record, verdict.reason);
     rmSync(path, { force: true });
+  }
+}
+
+/** Whether a registration of this package should no longer exist: `{ remove: false }` or `{ remove: true, reason }`. */
+function pruning(pkg, currentIds, record) {
+  if (!pkg.daemons.includes(record.name)) return { remove: true, reason: `no longer part of ${pkg.name}` };
+  if (!existsSync(record.packageDir)) return { remove: true, reason: `${record.packageDir} is gone` };
+  if (record.packageDir === pkg.packageDir && !currentIds.includes(record.id)) return { remove: true, reason: "superseded by a new id" };
+  return { remove: false };
+}
+
+/** The files in the registry, none before the first daemon on this machine is registered. */
+function registeredFiles() {
+  if (!existsSync(registryDir())) return [];
+  try {
+    return readdirSync(registryDir());
+  } catch (error) {
+    console.error(`Cannot list ${registryDir()}, so any daemon this install no longer has stays registered: ${reasonOf(error)}`);
+    return [];
   }
 }
 
@@ -614,27 +650,27 @@ function registerDaemons(pkg, repairOnly) {
   // the launcher can resolve a platform package, not because anyone chose to install that copy. Or this is a build
   // agent, which installs a package to run one command and is then discarded: registering something to start at a login
   // that will never happen is pure noise, and in a container it fails outright.
-  const skip = repairOnly ? `${REPAIR_ONLY_FLAG} was passed`
-    : process.env.CI ? "CI is set"
-    : undefined;
-  const names = skip === undefined ? pkg.daemons : [];
+  const skip = repairOnly ? { skipped: true, why: `${REPAIR_ONLY_FLAG} was passed` }
+    : environmentOr("CI", "") !== "" ? { skipped: true, why: "CI is set" }
+    : { skipped: false };
+  const names = skip.skipped ? [] : pkg.daemons;
 
   // Pruning first, and with no current ids when skipping: declining to run daemons here has to also take away any this
   // copy registered earlier, or one such install would leave them starting at every login forever. Before the early
   // return below, too: a version that drops its last daemon still has to take the previous version's registration away,
   // and the record carries everything undoing it needs.
   pruneRemovedDaemons(pkg, names.map((name) => daemonId(pkg, name)));
-  if (skip !== undefined) {
-    if (pkg.daemons.length > 0) console.log(`${skip}: not registering ${pkg.daemons.join(", ")}`);
+  if (skip.skipped) {
+    if (pkg.daemons.length > 0) console.log(`${skip.why}: not registering ${pkg.daemons.join(", ")}`);
     return;
   }
   if (names.length === 0) return;
 
-  const registrar = DAEMON_REGISTRARS[process.platform];
-  if (!registrar) {
+  if (!Object.keys(DAEMON_REGISTRARS).includes(process.platform)) {
     console.log(`No daemon support for ${process.platform}: ${names.join(", ")} will not start automatically`);
     return;
   }
+  const registrar = DAEMON_REGISTRARS[process.platform];
 
   mkdirSync(registryDir(), { recursive: true });
   mkdirSync(logDir(), { recursive: true });
@@ -661,8 +697,9 @@ function registerDaemons(pkg, repairOnly) {
       continue;
     }
 
+    if (previous.state === "unreadable") console.error(`Replacing ${path}, which could not be read: ${previous.reason}`);
     console.log(
-      `${previous ? "Replacing existing" : "Creating"} daemon ${id}`
+      `${previous.state === "read" ? "Replacing existing" : "Creating"} daemon ${id}`
       + ` (${name} from ${pkg.name}) in ${workingDirectory}`,
     );
 
@@ -672,7 +709,7 @@ function registerDaemons(pkg, repairOnly) {
     // listing command asks the platform about.
     mkdirSync(dirname(registration.unitFile.path), { recursive: true });
     writeFileSync(registration.unitFile.path, registration.unitFile.contents);
-    writeFileSync(path, `${JSON.stringify({
+    writeFileSync(path, jsonFileText({
       id,
       name,
       packageName: pkg.name,
@@ -681,13 +718,13 @@ function registerDaemons(pkg, repairOnly) {
       executable,
       executableDigest,
       registeredAt: new Date().toISOString(),
-      searchPath: [...new Set((process.env.PATH || "").split(delimiter).filter(Boolean))].join(delimiter),
+      searchPath: [...new Set(environmentOr("PATH", "").split(delimiter).filter((directory) => directory !== ""))].join(delimiter),
       kind: registration.kind,
       unit: registration.unit,
       logPath,
       files: [...registration.files, path],
       unregister: registration.unregister,
-    }, null, 2)}\n`);
+    }));
 
     if (!registration.start()) {
       console.error(`  ${id} is registered but could not be started; it will start at your next login`);

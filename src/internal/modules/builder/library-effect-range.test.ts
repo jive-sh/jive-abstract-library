@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Option, Schema, pipe } from "effect";
+import { Array as Arr, Option, Schema, pipe } from "effect";
+import { currentEnvironment } from "../../common/environment";
 
 /**
  * This library's published source against both ends of the Effect range its peerDependencies allow. A consumer's
@@ -24,7 +25,8 @@ const { peerDependencies, devDependencies } = Schema.decodeUnknownSync(Schema.fr
 })))(readFileSync(join(root, "package.json"), "utf8"));
 
 function run(input: { readonly cmd: ReadonlyArray<string>; readonly cwd: string }) {
-  const result = Bun.spawnSync({ cmd: [...input.cmd], cwd: input.cwd });
+  // tsc otherwise leaves a compile cache in the temporary folder.
+  const result = Bun.spawnSync({ cmd: [...input.cmd], cwd: input.cwd, env: { ...currentEnvironment(), NODE_DISABLE_COMPILE_CACHE: "1" } });
   return { exitCode: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
 }
 
@@ -51,7 +53,7 @@ test.skipIf(!built || process.platform === "win32").each(["oldest", "newest"] as
       name: "library-effect-range",
       private: true,
       dependencies: {
-        "jive-abstract-library": `file:./${tarballs.join()}`,
+        "jive-abstract-library": `file:./${Option.getOrThrow(Arr.head(tarballs))}`,
         // Effect releases its packages together, and a consumer on this version has all of them at it.
         effect,
         "@effect/platform-bun": effect,

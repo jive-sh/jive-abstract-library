@@ -22,13 +22,14 @@ const postinstall = require(join(packageDir, "postinstall.cjs"));
 
 if (process.platform !== "win32" || !postinstall.commandsAreCurrent({ packageDir })) {
   // A shell's, a launcher's or the user's own call to the completion code is left to do its job alone.
-  const setUpCompletion = !postinstall.COMPLETION_FLAGS.includes(process.argv[2]);
+  const setUpCompletion = !process.argv.slice(2, 3).some((word) => postinstall.COMPLETION_FLAGS.includes(word));
   postinstall.setUp({ packageDir, repairOnly: false, setUpCompletion });
 }
 
 const result = spawnSync(postinstall.commandTarget({ packageDir, command: basename(launcherPath) }), process.argv.slice(2), { stdio: "inherit" });
-if (result.error) {
+if (result.error instanceof Error) {
   console.error(result.error.message);
   process.exit(1);
 }
-process.exit(result.status === null ? 1 : result.status);
+// A program stopped by a signal has no exit code of its own.
+process.exit(typeof result.status === "number" ? result.status : 1);

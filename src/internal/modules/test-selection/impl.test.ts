@@ -1,8 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { Effect, Layer, pipe } from "effect";
+import { Effect, Layer, Result, pipe } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { effunct } from "effective-modules";
 import { libraryModules } from "../index";
@@ -16,34 +16,42 @@ afterAll(() => packageDirs.forEach((dir) => rmSync(dir, { recursive: true, force
 
 /**
  * Selects the tests `changedFiles` need in a package of `files` (path from the package root to source), all of them
- * tracked by git, plus `links` (a node_modules path to the package folder it links to, as a workspace install makes).
+ * tracked by git.
  */
-async function select(input: {
+const select = async (input: { readonly files: Readonly<Record<string, string>>; readonly changedFiles: ReadonlyArray<string> }): Promise<TestSelection> =>
+  Result.getOrThrow((await selectIn({ ...input, links: {} })).result);
+
+/** `select`, in a package that also has `links`: a node_modules path to the package folder it links to, as a workspace install makes. */
+async function selectIn(input: {
   readonly files: Readonly<Record<string, string>>;
   readonly changedFiles: ReadonlyArray<string>;
-  readonly links?: Readonly<Record<string, string>>;
-}): Promise<TestSelection> {
+  readonly links: Readonly<Record<string, string>>;
+}) {
   const rootDir = mkdtempSync(join(tmpdir(), "test-selection-"));
   packageDirs.push(rootDir);
   for (const [path, text] of Object.entries(input.files)) {
     mkdirSync(dirname(join(rootDir, path)), { recursive: true });
     writeFileSync(join(rootDir, path), text);
   }
-  for (const [link, target] of Object.entries(input.links ?? {})) {
+  for (const [link, target] of Object.entries(input.links)) {
     mkdirSync(dirname(join(rootDir, link)), { recursive: true });
     symlinkSync(join(rootDir, target), join(rootDir, link));
   }
-  const trackedFiles = Object.keys(input.files);
+  return { rootDir, result: await selectAt({ rootDir, trackedFiles: Object.keys(input.files), changedFiles: input.changedFiles }) };
+}
+
+function selectAt(input: { readonly rootDir: string; readonly trackedFiles: ReadonlyArray<string>; readonly changedFiles: ReadonlyArray<string> }) {
   const layer = pipe(
     TestSelectionImpl.Layer,
-    Layer.provideMerge(GitImpl.mockLayer({ *listTrackedFiles() { return trackedFiles; } })),
-    Layer.provideMerge(OSPlatformImpl.mockLayer({ *getCurrentDirectory() { return rootDir; } })),
+    Layer.provideMerge(GitImpl.mockLayer({ *listTrackedFiles() { return input.trackedFiles; } })),
+    Layer.provideMerge(OSPlatformImpl.mockLayer({ *getCurrentDirectory() { return input.rootDir; } })),
     Layer.provideMerge(BunFileSystem.layer),
   );
   return Effect.runPromise(pipe(
     effunct(function* () {
       return yield* (yield* libraryModules.TestSelection).selectTestsAffectedBy(input.changedFiles);
     })(),
+    Effect.result,
     Effect.provide(layer),
   ));
 }
@@ -72,15 +80,14 @@ describe("selects the tests that import a changed file", () => {
 });
 
 test.each([
-  { name: "the manifest", changedFiles: ["package.json"] },
-  { name: "a workspace package's manifest", changedFiles: ["src/a.ts", "workspace/package.json"] },
-  { name: "the lockfile", changedFiles: ["bun.lock"] },
-  { name: "the tsconfig", changedFiles: ["tsconfig.json"] },
-  { name: "a tsconfig another extends", changedFiles: ["tsconfig.base.json"] },
-  { name: "bunfig.toml", changedFiles: ["bunfig.toml"] },
-])("selects every test when $name changed", async ({ changedFiles }) => {
-  const changed = changedFiles.at(-1);
-  expect(await select({ files: TWO_TESTS, changedFiles })).toEqual(TestSelection.Everything({ reason: `${changed} changed` }));
+  { name: "the manifest", changed: "package.json" },
+  { name: "a workspace package's manifest", changed: "workspace/package.json" },
+  { name: "the lockfile", changed: "bun.lock" },
+  { name: "the tsconfig", changed: "tsconfig.json" },
+  { name: "a tsconfig another extends", changed: "tsconfig.base.json" },
+  { name: "bunfig.toml", changed: "bunfig.toml" },
+])("selects every test when $name changed", async ({ changed }) => {
+  expect(await select({ files: TWO_TESTS, changedFiles: ["src/a.ts", changed] })).toEqual(TestSelection.Everything({ reason: `${changed} changed` }));
 });
 
 describe("selects every test when a test depends on an import nothing can follow", () => {
@@ -119,8 +126,8 @@ describe("follows what an import resolves to", () => {
       "src/uses.test.ts": `import { value } from "workspace-package";\nconsole.log(value);\n`,
       "src/other.test.ts": `console.log(1);\n`,
     };
-    expect(await select({ files, changedFiles: ["workspace/index.ts"], links: { "node_modules/workspace-package": "workspace" } }))
-      .toEqual(TestSelection.Affected({ testFiles: ["src/uses.test.ts"], total: 2 }));
+    const { result } = await selectIn({ files, changedFiles: ["workspace/index.ts"], links: { "node_modules/workspace-package": "workspace" } });
+    expect(result).toEqual(Result.succeed(TestSelection.Affected({ testFiles: ["src/uses.test.ts"], total: 2 })));
   });
 
   test("a JavaScript module and a JSON file", async () => {
@@ -174,6 +181,23 @@ describe("follows a path a string names", () => {
     const files = { ...TWO_TESTS, "src/b.test.ts": `import { b } from "./b";\nconsole.log(b, "../..", ".", "/");\n` };
     expect(await select({ files, changedFiles: ["src/a.ts"] })).toEqual(TestSelection.Affected({ testFiles: ["src/a.test.ts"], total: 2 }));
   });
+});
+
+test("follows a cycle of imports once around", async () => {
+  const files = {
+    ...TWO_TESTS,
+    "src/a.ts": `import { middle } from "./middle";\nexport const a = () => middle;\n`,
+    "src/b.test.ts": `import { a } from "./a";\nconsole.log(a);\n`,
+  };
+  expect(await select({ files, changedFiles: ["src/middle.ts"] })).toEqual(TestSelection.Affected({ testFiles: ["src/a.test.ts", "src/b.test.ts"], total: 2 }));
+});
+
+test("fails on a tsconfig.json TypeScript can't open, rather than resolving imports as if there were none", async () => {
+  const { rootDir, result } = await selectIn({ files: { ...TWO_TESTS, "tsconfig.json": "" }, changedFiles: ["src/b.ts"], links: {} });
+  expect(Result.isSuccess(result)).toBe(true);
+  chmodSync(join(rootDir, "tsconfig.json"), 0o000);
+  const again = await selectAt({ rootDir, trackedFiles: Object.keys(TWO_TESTS), changedFiles: ["src/b.ts"] });
+  expect(again).toEqual(expect.objectContaining({ _tag: "Failure", failure: expect.stringMatching(new RegExp(`^Cannot read ${join(rootDir, "tsconfig.json")}: `)) }));
 });
 
 test("resolves imports with the package's own tsconfig paths", async () => {

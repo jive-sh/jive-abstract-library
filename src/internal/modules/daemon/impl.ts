@@ -1,10 +1,12 @@
-import { Effect, FileSystem, Option, Result, Schema, SchemaIssue, pipe } from "effect";
+import { Array as Arr, Effect, FileSystem, Option, Result, Schema, SchemaIssue, pipe } from "effect";
 import { effunct, implementing, type EffectGen } from "effective-modules";
 import { resolve } from "node:path";
 import { DAEMON_HOME_DIR, DAEMON_REGISTRY_SUBDIR } from "../../common/constants";
+import { ifPresent } from "../../common/if-present";
+import { namedGroups } from "../../common/named-groups";
 import { discoverDaemonNames } from "../../public/daemons";
 import { libraryModules } from "../index";
-import type { IOSPlatform } from "../os-platform/interface";
+import { SPAWN_PROCESS_DEFAULTS, type IOSPlatform } from "../os-platform/interface";
 import type { DaemonRegistration, DaemonStatus, IDaemon } from "./interface";
 
 export class DaemonImpl extends implementing(libraryModules.Daemon)
@@ -29,19 +31,12 @@ export class DaemonImpl extends implementing(libraryModules.Daemon)
    */
   *currentRegistration(): EffectGen<Option.Option<DaemonRegistration>, string> {
     const self = yield* this.dependencies.OSPlatform.getExecutablePath();
-    // Compared against the real path as well, since a copy installed through a symlinked tree resolves to
-    // somewhere other than the path the installer wrote down.
-    const selfReal = yield* this.realPathOr(self);
-
-    return Option.fromUndefinedOr(
-      (yield* this.list()).find((registration) =>
-        registration.executable === self || registration.executable === selfReal),
-    );
-  }
-
-  private *realPathOr(path: string): EffectGen<string, string> {
-    const result = yield* Effect.result(this.getDependency(FileSystem.FileSystem).realPath(path));
-    return result._tag === "Success" ? result.success : path;
+    const registrations = yield* this.list();
+    const maybeByPath = Arr.findFirst(registrations, ({ executable }) => executable === self);
+    if (Option.isSome(maybeByPath)) return maybeByPath;
+    // A copy installed through a symlinked tree resolves to somewhere other than the path the installer wrote down.
+    const maybeReal = yield* this.fsOp(ifPresent(this.getDependency(FileSystem.FileSystem).realPath(self)));
+    return Option.flatMap(maybeReal, (real) => Arr.findFirst(registrations, ({ executable }) => executable === real));
   }
 
   *list(): EffectGen<ReadonlyArray<DaemonRegistration>, string> {
@@ -110,10 +105,19 @@ export class DaemonImpl extends implementing(libraryModules.Daemon)
     const executableExists = yield* this.fsOp(fs.exists(registration.executable));
     const probe = STATUS_PROBES[registration.kind];
     const result = yield* Effect.result(
-      effunct(this.dependencies.OSPlatform.spawnProcess.bind(this.dependencies.OSPlatform))(probe.command(registration)),
+      effunct(this.dependencies.OSPlatform.spawnProcess.bind(this.dependencies.OSPlatform))({ ...SPAWN_PROCESS_DEFAULTS, ...probe.command(registration) }),
     );
 
-    if (result._tag === "Failure" || result.success.exitCode !== 0) {
+    if (Result.isFailure(result)) {
+      yield* Effect.logWarning(`Cannot tell whether ${registration.id} is running: ${result.failure}`);
+      return { registration, state: "unknown", pid: Option.none(), executableExists };
+    }
+    const { exitCode, stderr } = result.success;
+    if (exitCode !== 0 && !probe.failsForUnknownUnit) {
+      yield* Effect.logWarning(`Cannot tell whether ${registration.id} is running: ${probe.command(registration).command} exited ${exitCode}: ${stderr.trim()}`);
+      return { registration, state: "unknown", pid: Option.none(), executableExists };
+    }
+    if (exitCode !== 0) {
       // The service manager does not know the unit. Either it never loaded, or something removed it
       // behind the registry's back.
       return { registration, state: "stopped", pid: Option.none(), executableExists };
@@ -133,11 +137,12 @@ export class DaemonImpl extends implementing(libraryModules.Daemon)
     }
     yield* Effect.log(`Removed daemon ${registration.id}`);
 
-    if (registration.unregister.length > 0) {
+    if (Arr.isReadonlyArrayNonEmpty(registration.unregister)) {
       // Best effort: a unit that is already gone is the outcome we wanted, and with its files deleted a
       // refusal costs only one more start, at the next login, of a daemon that then removes nothing.
-      if (!(yield* spawnQuietly(this.dependencies.OSPlatform, registration.unregister))) {
-        yield* Effect.log(`Could not run ${registration.unregister.join(" ")} while removing ${registration.id}`);
+      const ran = yield* runQuietly(this.dependencies.OSPlatform, registration.unregister);
+      if (Result.isFailure(ran)) {
+        yield* Effect.log(`Could not run ${registration.unregister.join(" ")} while removing ${registration.id}: ${ran.failure}`);
       }
     }
   }
@@ -173,6 +178,10 @@ const RecordedPackage = Schema.fromJsonString(Schema.Struct({ packageName: Schem
 
 const formatIssue = SchemaIssue.makeFormatterDefault();
 
+const launchdPidOf = namedGroups(/"PID"\s*=\s*(?<pid>\d+)/, Schema.Struct({ pid: Schema.NumberFromString }));
+const systemdPidOf = namedGroups(/MainPID=(?<pid>\d+)/, Schema.Struct({ pid: Schema.NumberFromString }));
+const systemdStateOf = namedGroups(/ActiveState=(?<state>\S+)/, Schema.Struct({ state: Schema.String }));
+
 /**
  * How each service manager is asked about a unit, and how its answer is read.
  *
@@ -181,16 +190,17 @@ const formatIssue = SchemaIssue.makeFormatterDefault();
  */
 const STATUS_PROBES: Record<DaemonRegistration["kind"], {
   readonly command: (registration: DaemonRegistration) => { command: string; args: string[] };
+  /** Whether it exits non-zero for a unit it doesn't know. systemctl shows one as inactive, and exits so only when it can't ask. */
+  readonly failsForUnknownUnit: boolean;
   readonly read: (stdout: string) => { state: DaemonStatus["state"]; pid: Option.Option<number> };
 }> = {
   launchd: {
     command: (registration) => ({ command: "launchctl", args: ["list", registration.unit] }),
+    failsForUnknownUnit: true,
     // `launchctl list <label>` prints a plist dict; a loaded-but-not-running job simply has no PID key.
     read: (stdout) => {
-      const pid = /"PID"\s*=\s*(\d+)/.exec(stdout)?.[1];
-      return pid === undefined
-        ? { state: "stopped", pid: Option.none() }
-        : { state: "running", pid: Option.some(Number(pid)) };
+      const maybeRunning = launchdPidOf(stdout);
+      return { state: Option.isSome(maybeRunning) ? "running" : "stopped", pid: Option.map(maybeRunning, ({ pid }) => pid) };
     },
   },
   systemd: {
@@ -198,20 +208,19 @@ const STATUS_PROBES: Record<DaemonRegistration["kind"], {
       command: "systemctl",
       args: ["--user", "show", "--property=ActiveState", "--property=MainPID", registration.unit],
     }),
-    read: (stdout) => {
-      const active = /ActiveState=(\S+)/.exec(stdout)?.[1];
-      const mainPid = Number(/MainPID=(\d+)/.exec(stdout)?.[1] ?? 0);
-      return {
-        state: active === "active" ? "running" : active === undefined ? "unknown" : "stopped",
-        pid: mainPid > 0 ? Option.some(mainPid) : Option.none(),
-      };
-    },
+    failsForUnknownUnit: false,
+    read: (stdout) => ({
+      state: Option.match(systemdStateOf(stdout), { onNone: () => "unknown", onSome: ({ state }) => state === "active" ? "running" : "stopped" }),
+      // systemd says 0 for a unit with no process.
+      pid: pipe(systemdPidOf(stdout), Option.map(({ pid }) => pid), Option.filter((pid) => pid > 0)),
+    }),
   },
   "scheduled-task": {
     command: (registration) => ({
       command: "schtasks",
       args: ["/Query", "/TN", registration.unit, "/FO", "LIST"],
     }),
+    failsForUnknownUnit: true,
     // Task Scheduler reports the task, not the process, so there is no pid to report.
     read: (stdout) => ({
       state: /Status:\s*Running/i.test(stdout) ? "running" : "stopped",
@@ -220,11 +229,9 @@ const STATUS_PROBES: Record<DaemonRegistration["kind"], {
   },
 };
 
-/** Runs a command for its exit status alone, treating a failure to spawn as a failure to run. */
-function* spawnQuietly(osPlatform: IOSPlatform, argv: ReadonlyArray<string>): EffectGen<boolean> {
+/** Runs a command whose output nobody reads; a failure says why it didn't start, or what it exited with. */
+function* runQuietly(osPlatform: IOSPlatform, argv: Arr.NonEmptyReadonlyArray<string>): EffectGen<Result.Result<number, string>> {
   const [command, ...args] = argv;
-  const result = yield* Effect.result(
-    effunct(osPlatform.spawnProcess.bind(osPlatform))({ command: command!, args }),
-  );
-  return result._tag === "Success" && result.success.exitCode === 0;
+  const ran = yield* Effect.result(effunct(osPlatform.spawnProcess.bind(osPlatform))({ ...SPAWN_PROCESS_DEFAULTS, command, args }));
+  return Result.flatMap(ran, ({ exitCode }) => exitCode === 0 ? Result.succeed(exitCode) : Result.fail(`it exited with code ${exitCode}`));
 }

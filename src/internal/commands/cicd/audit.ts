@@ -1,8 +1,10 @@
-import { Effect, Option } from "effect";
+import { Effect, Option, Record } from "effect";
 import type { EffectGen } from "effective-modules";
+import { currentEnvironment } from "../../common/environment";
 import { typeScriptCompilerPath } from "../../common/typescript";
 import { makeCicdCommand } from "../../common/command";
 import { libraryModules, type LibraryModules } from "../../modules";
+import { SPAWN_PROCESS_DEFAULTS } from "../../modules/os-platform/interface";
 import { TestSelection } from "../../modules/test-selection/interface";
 
 type AuditModules = LibraryModules.OSPlatform | LibraryModules.Git | LibraryModules.PipelineHistory | LibraryModules.TestSelection;
@@ -13,16 +15,19 @@ export function* typeCheckAndTestChanges(): EffectGen<void, string, AuditModules
   const rootDir = yield* osPlatform.getCurrentDirectory();
   const { os } = yield* osPlatform.getCurrentPlatform();
   // The checks get this process's environment without the token the pipeline gives the audit to read its run history.
-  const { GITHUB_TOKEN: _runHistoryToken, ...checkEnv } = process.env;
+  const checkSettings = {
+    ...SPAWN_PROCESS_DEFAULTS,
+    maybeEnv: Option.some(Record.remove(yield* Effect.sync(currentEnvironment), "GITHUB_TOKEN")),
+    stdout: "inherit",
+    stderr: "inherit",
+  } as const;
 
   const tscPath = typeScriptCompilerPath({ rootDir, os });
   yield* Effect.log(`Type-checking with ${tscPath} --noEmit -p tsconfig.json`);
   const typeCheck = yield* osPlatform.spawnProcess({
+    ...checkSettings,
     command: tscPath,
     args: ["--noEmit", "-p", "tsconfig.json"],
-    env: checkEnv,
-    stdout: "inherit",
-    stderr: "inherit",
   });
   if (typeCheck.exitCode !== 0) return yield* Effect.fail(`tsc exited ${typeCheck.exitCode}`);
 
@@ -35,14 +40,12 @@ export function* typeCheckAndTestChanges(): EffectGen<void, string, AuditModules
     ? `Running every test file: ${selection.reason}`
     : `Running the ${selection.testFiles.length} of ${selection.total} test files that depend on a changed file:\n  ${selection.testFiles.join("\n  ")}`);
   const tests = yield* osPlatform.spawnProcess({
+    ...checkSettings,
     command: "bun",
     // Every test file of a package may be none, which `bun test` fails by default. The files a change selects exist, so
     // running none of those stays a failure. `bun test` takes an argument starting with ./ as a path, and any other as a
     // filter on paths.
     args: ["test", ...(selection._tag === "Everything" ? ["--pass-with-no-tests"] : selection.testFiles.map((file) => `./${file}`))],
-    env: checkEnv,
-    stdout: "inherit",
-    stderr: "inherit",
   });
   if (tests.exitCode !== 0) return yield* Effect.fail(`bun test exited ${tests.exitCode}`);
 }
@@ -54,11 +57,12 @@ function* selectTests(): EffectGen<TestSelection, string, AuditModules> {
     return TestSelection.Everything({ reason: `there is no passed run to compare with: ${lastPassedRun.reason}` });
   }
   const { commitSha, url } = lastPassedRun;
-  const maybeChangedFiles = yield* (yield* libraryModules.Git).listFilesChangedSince(commitSha);
-  if (Option.isNone(maybeChangedFiles)) {
+  const changes = yield* (yield* libraryModules.Git).listFilesChangedSince(commitSha);
+  if (changes._tag === "CommitUnavailable") {
+    yield* Effect.logWarning(changes.reason);
     return TestSelection.Everything({ reason: `${commitSha}, which the last passed run ${url} tested, can't be fetched` });
   }
-  const changedFiles = maybeChangedFiles.value;
+  const changedFiles = changes.files;
   yield* Effect.log(
     `${changedFiles.length} file(s) changed since ${commitSha}, which the last passed run ${url} tested`
     + (changedFiles.length > 0 ? `:\n  ${changedFiles.join("\n  ")}` : ""),

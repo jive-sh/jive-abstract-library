@@ -1,7 +1,10 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import * as path from "node:path";
-import { Option } from "effect";
-import type { Install, PackageManagerName } from "./interface";
+import { Array as Arr, Effect, Option, Predicate, Record, Result, Schema, String as Str, pipe } from "effect";
+import type { EffectGen } from "effective-modules";
+import { errorMessage, parseJson } from "../../common/json";
+import { namedGroups } from "../../common/named-groups";
+import { PackageManagerName, type Install } from "./interface";
 
 /*
  * Install layouts this recognises, shown for a package `pkg` with command `cmd`:
@@ -16,34 +19,39 @@ import type { Install, PackageManagerName } from "./interface";
  * The command's real path is used, so a link in a bin directory resolves to the package it belongs to.
  * The first `node_modules` in it is the install's: pnpm nests the package in a second one inside `.pnpm`.
  */
-export function detectInstall(input: {
+export function* detectInstall(input: {
   readonly packageName: string;
   readonly commandPath: string;
   readonly searchPath: string;
-  readonly environment: Readonly<Record<string, string | undefined>>;
-}): Option.Option<Install> {
-  const real = normalize(resolveLinks(input.commandPath));
-  const packageSegment = `/node_modules/${input.packageName}/`;
-  const at = real.toLowerCase().indexOf(packageSegment.toLowerCase());
-  if (at < 0) return Option.none();
-  const packageDir = real.slice(0, at + packageSegment.length - 1);
-  const root = real.slice(0, real.toLowerCase().indexOf("/node_modules/"));
+  readonly environment: Readonly<Record<string, string>>;
+}): EffectGen<Option.Option<Install>, string> {
+  const real = normalize(yield* resolveLinks(input.commandPath));
+  const packagePath = `/node_modules/${input.packageName}`;
+  const maybeRoot = upTo(real, "/node_modules/");
+  const maybeAbovePackage = upTo(real, `${packagePath}/`);
+  if (Option.isNone(maybeRoot) || Option.isNone(maybeAbovePackage)) return Option.none();
+  const root = maybeRoot.value;
+  const packageDir = real.slice(0, maybeAbovePackage.value.length + packagePath.length);
 
-  const global = globalManager(real);
-  if (Option.isSome(global)) {
+  const maybeGlobal = globalManager(real);
+  if (Option.isSome(maybeGlobal)) {
     return Option.some({
-      packageManager: global.value,
+      packageManager: maybeGlobal.value,
       scope: "global",
       cwd: root,
       packageDir,
-      env: managerEnvironment({ ...input, packageManager: global.value, root }),
+      env: managerEnvironment({ ...input, packageManager: maybeGlobal.value, root }),
     });
   }
 
   if (!hasProjectMarkers(root)) return Option.none();
-  const packageManager = Option.getOrElse(projectManager(root), () => "npm" as PackageManagerName);
+  const packageManager = Option.getOrElse(yield* projectManager(root), (): PackageManagerName => "npm");
   return Option.some({ packageManager, scope: "local", cwd: root, packageDir, env: withPath(input.environment, input.searchPath) });
 }
+
+/** What comes before the first `segment` in a path, whatever case either is in; none when it isn't in the path. */
+const upTo = (file: string, segment: string): Option.Option<string> =>
+  Option.map(Str.indexOf(segment.toLowerCase())(file.toLowerCase()), (at) => file.slice(0, at));
 
 function globalManager(real: string): Option.Option<PackageManagerName> {
   const p = real.toLowerCase();
@@ -59,6 +67,10 @@ function globalManager(real: string): Option.Option<PackageManagerName> {
   return Option.none();
 }
 
+const ManagerHome = Schema.Struct({ home: Schema.String });
+const bunHomeOf = namedGroups(/^(?<home>.*)\/install\/global$/, ManagerHome);
+const pnpmHomeOf = namedGroups(/^(?<home>.*)\/global\/\d+$/, ManagerHome);
+
 /**
  * Bun keeps global packages in `$BUN_INSTALL/install/global`, and pnpm in `$PNPM_HOME/global/<n>`; each
  * reads that variable to find the directory again. A shell sets them, a service manager does not.
@@ -67,21 +79,19 @@ function managerEnvironment(input: {
   readonly packageManager: PackageManagerName;
   readonly root: string;
   readonly searchPath: string;
-  readonly environment: Readonly<Record<string, string | undefined>>;
-}): Record<string, string | undefined> {
-  const env = withPath(input.environment, input.searchPath);
-  const bunHome = /^(.*)\/install\/global$/.exec(input.root)?.[1];
-  if (input.packageManager === "bun" && bunHome !== undefined) env["BUN_INSTALL"] = bunHome;
-  const pnpmHome = /^(.*)\/global\/\d+$/.exec(input.root)?.[1];
-  if (input.packageManager === "pnpm" && pnpmHome !== undefined) env["PNPM_HOME"] = pnpmHome;
-  return env;
+  readonly environment: Readonly<Record<string, string>>;
+}): Record<string, string> {
+  const homeWhen = (manager: PackageManagerName, homeOf: typeof bunHomeOf) =>
+    input.packageManager === manager ? Option.map(homeOf(input.root), ({ home }) => home) : Option.none();
+  return {
+    ...withPath(input.environment, input.searchPath),
+    ...Record.getSomes({ BUN_INSTALL: homeWhen("bun", bunHomeOf), PNPM_HOME: homeWhen("pnpm", pnpmHomeOf) }),
+  };
 }
 
 /** Windows spells it `Path` and treats the name case-insensitively, so every spelling is replaced. */
-function withPath(environment: Readonly<Record<string, string | undefined>>, searchPath: string): Record<string, string | undefined> {
-  const env = Object.fromEntries(Object.entries(environment).filter(([key]) => key.toUpperCase() !== "PATH"));
-  env["PATH"] = searchPath;
-  return env;
+function withPath(environment: Readonly<Record<string, string>>, searchPath: string): Record<string, string> {
+  return { ...Record.filter(environment, (_value, name) => name.toUpperCase() !== "PATH"), PATH: searchPath };
 }
 
 function hasProjectMarkers(dir: string): boolean {
@@ -90,10 +100,17 @@ function hasProjectMarkers(dir: string): boolean {
 }
 
 /** The project's declared manager (`packageManager`, `devEngines`), else its lockfile, searching upwards. */
-function projectManager(dir: string): Option.Option<PackageManagerName> {
+function* projectManager(dir: string): EffectGen<Option.Option<PackageManagerName>> {
   for (let current = dir; ; current = normalize(path.dirname(current))) {
-    const declared = declaredManager(current);
-    if (Option.isSome(declared)) return declared;
+    const manifest = path.join(current, "package.json");
+    if (existsSync(manifest)) {
+      const declared = yield* Effect.result(declaredManager(manifest));
+      if (Result.isFailure(declared)) {
+        yield* Effect.logWarning(`Cannot tell which package manager ${manifest} declares, so its lockfile decides: ${declared.failure}`);
+      } else if (Option.isSome(declared.success)) {
+        return declared.success;
+      }
+    }
     if (existsSync(path.join(current, "bun.lock")) || existsSync(path.join(current, "bun.lockb"))) return Option.some("bun");
     if (existsSync(path.join(current, "pnpm-lock.yaml"))) return Option.some("pnpm");
     if (existsSync(path.join(current, "yarn.lock"))) return Option.some("yarn");
@@ -102,32 +119,33 @@ function projectManager(dir: string): Option.Option<PackageManagerName> {
   }
 }
 
-function declaredManager(dir: string): Option.Option<PackageManagerName> {
-  const manifest = path.join(dir, "package.json");
-  if (!existsSync(manifest)) return Option.none();
-  try {
-    const json = JSON.parse(readFileSync(manifest, "utf8")) as {
-      packageManager?: unknown;
-      devEngines?: { packageManager?: { name?: unknown } | { name?: unknown }[] };
-    };
-    const engines = json.devEngines?.packageManager;
-    const candidates = [json.packageManager, ...(Array.isArray(engines) ? engines : [engines]).map((entry) => entry?.name)];
-    for (const candidate of candidates) {
-      const name = typeof candidate === "string" ? candidate.split("@")[0] : undefined;
-      if (name === "bun" || name === "pnpm" || name === "yarn" || name === "npm") return Option.some(name);
-    }
-  } catch {
-    // An unreadable manifest says nothing about the manager; the lockfiles may.
-  }
-  return Option.none();
-}
+/** `"packageManager": "<name>@<version>"`, which corepack reads. */
+const decodePackageManager = Schema.decodeUnknownOption(Schema.Struct({ packageManager: Schema.String }));
+/** `"devEngines": { "packageManager": { "name": … } }`, or a list of them, which npm reads. */
+const decodeDevEngines = Schema.decodeUnknownOption(Schema.Struct({ devEngines: Schema.Struct({ packageManager: Schema.Unknown }) }));
+const decodeDevEngine = Schema.decodeUnknownOption(Schema.Struct({ name: Schema.String }));
+const decodeManagerName = Schema.decodeUnknownOption(PackageManagerName);
 
-function resolveLinks(file: string): string {
-  try {
-    return realpathSync(file);
-  } catch {
-    return file;
-  }
-}
+/** The manager a package.json declares; none when it declares none of the four, and a failure when it can't be read. */
+const declaredManager = (manifest: string): Effect.Effect<Option.Option<PackageManagerName>, string> => pipe(
+  Effect.try({ try: () => readFileSync(manifest, "utf8"), catch: errorMessage }),
+  Effect.flatMap((text) => parseJson({ subject: manifest, text })),
+  Effect.map((json) => {
+    const devEngines = Option.match(decodeDevEngines(json), { onNone: () => [], onSome: (found) => Arr.ensure(found.devEngines.packageManager) });
+    const names = Arr.getSomes([
+      Option.map(decodePackageManager(json), ({ packageManager }) => packageManager),
+      ...devEngines.map((engine) => Option.map(decodeDevEngine(engine), ({ name }) => name)),
+    ]);
+    return Arr.head(Arr.getSomes(names.map((name) => decodeManagerName(Arr.headNonEmpty(Str.split(name, "@"))))));
+  }),
+);
+
+/** The path a command really is at; the path as given when nothing is there. */
+const resolveLinks = (file: string): Effect.Effect<string, string> => pipe(
+  Effect.try({ try: () => realpathSync(file), catch: (thrown) => thrown }),
+  Effect.catch((thrown) => Predicate.hasProperty(thrown, "code") && thrown.code === "ENOENT"
+    ? Effect.succeed(file)
+    : Effect.fail(`Cannot tell where ${file} is installed: ${errorMessage(thrown)}`)),
+);
 
 const normalize = (file: string): string => file.replace(/\\/g, "/");

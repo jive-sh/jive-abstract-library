@@ -1,4 +1,4 @@
-import { Cause, Effect, Exit, References, Result, pipe } from "effect";
+import { Cause, Effect, Exit, Predicate, References, Result, pipe } from "effect";
 import type { ListChoices } from "./tree";
 
 /**
@@ -8,9 +8,9 @@ import type { ListChoices } from "./tree";
  *
  * @returns the values listed, or what went wrong in one line.
  */
-export function listChoices(choices: ListChoices): Effect.Effect<Result.Result<ReadonlyArray<string>, string>, never, any> {
+export function listChoices<R>(choices: ListChoices<R>): Effect.Effect<Result.Result<ReadonlyArray<string>, string>, never, R> {
   return pipe(
-    Effect.gen(choices),
+    choices,
     Effect.provideService(References.MinimumLogLevel, "None"),
     Effect.exit,
     Effect.map((exit) => Exit.isSuccess(exit)
@@ -23,6 +23,6 @@ function describeFailure(cause: Cause.Cause<unknown>): string {
   const failure = Cause.squash(cause);
   if (failure instanceof Error && failure.message !== "") return failure.message;
   if (typeof failure === "string") return failure;
-  if (typeof failure === "object" && failure !== null && "_tag" in failure) return String(failure._tag);
+  if (Predicate.hasProperty(failure, "_tag")) return String(failure._tag);
   return String(failure);
 }

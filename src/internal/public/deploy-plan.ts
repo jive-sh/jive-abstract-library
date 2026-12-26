@@ -2,7 +2,7 @@ import { Schema } from "effect";
 
 const HttpUrl = Schema.String.check(Schema.makeFilter(
   (url: string) => URL.canParse(url) && ["http:", "https:"].includes(new URL(url).protocol) && !/\s/.test(url)
-    ? undefined
+    ? true
     : `"${url}" is not an absolute HTTP(S) URL`,
 ));
 

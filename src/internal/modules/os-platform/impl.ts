@@ -1,47 +1,37 @@
-import { Effect, Option } from "effect";
+import { Effect, Option, Record } from "effect";
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { implementing, type EffectGen } from "effective-modules";
+import { currentEnvironment, environmentVariable } from "../../common/environment";
+import { errorMessage } from "../../common/json";
 import { libraryModules } from "../index";
-import type {
-  CompileExecutableInput,
-  DetachedProcessInput,
-  IOSPlatform,
-  ProcessResult,
-  ProcessStdio,
-  SpawnProcessInput,
-} from "./interface";
+import type { CompileExecutableInput, DetachedProcessInput, IOSPlatform, ProcessResult, SpawnProcessInput } from "./interface";
 
 export class OSPlatformImpl extends implementing(libraryModules.OSPlatform) implements IOSPlatform {
   *spawnProcess(input: SpawnProcessInput): EffectGen<ProcessResult, string> {
-    const failed = (e: unknown) => `Failed to run ${input.command}: ${e instanceof Error ? e.message : String(e)}`;
+    const { command, args, maybeCwd, maybeEnv, stdin, stdout, stderr, maybeTimeoutMs } = input;
+    const failed = (e: unknown) => `Failed to run ${command}: ${errorMessage(e)}`;
     return yield* Effect.callback<ProcessResult, string>((resume) => {
-      let proc: Bun.Subprocess<ProcessStdio, ProcessStdio, ProcessStdio>;
       try {
-        proc = Bun.spawn([input.command, ...(input.args ?? [])], {
-          ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+        const running = Bun.spawn([command, ...args], {
+          ...Record.getSomes({ cwd: maybeCwd }),
+          ...Record.getSomes({ timeout: maybeTimeoutMs }),
           // Bun's default is the environment this process started with, not what `process.env` holds now.
-          env: input.env ?? process.env,
-          stdin: input.stdin ?? "ignore",
-          stdout: input.stdout ?? "pipe",
-          stderr: input.stderr ?? "pipe",
-          ...(input.timeoutMs === undefined ? {} : { timeout: input.timeoutMs }),
+          env: Option.getOrElse(maybeEnv, currentEnvironment),
+          stdin,
+          stdout,
+          stderr,
         });
+        Promise.all([running.exited, textOf(Option.fromUndefinedOr(running.stdout)), textOf(Option.fromUndefinedOr(running.stderr))]).then(
+          ([exitCode, stdout, stderr]) => resume(Effect.succeed({ exitCode, stdout, stderr })),
+          (e) => resume(Effect.fail(failed(e))),
+        );
+        // Runs when the caller is interrupted, which finishes only once this resolves, so the process is gone by then.
+        return Effect.promise(() => stopProcess(running));
       } catch (e) {
         resume(Effect.fail(failed(e)));
-        return;
+        return Effect.void;
       }
-      const running = proc;
-      Promise.all([
-        running.exited,
-        running.stdout instanceof ReadableStream ? new Response(running.stdout).text() : Promise.resolve(""),
-        running.stderr instanceof ReadableStream ? new Response(running.stderr).text() : Promise.resolve(""),
-      ]).then(
-        ([exitCode, stdout, stderr]) => resume(Effect.succeed({ exitCode, stdout, stderr })),
-        (e) => resume(Effect.fail(failed(e))),
-      );
-      // Runs when the caller is interrupted, which finishes only once this resolves, so the process is gone by then.
-      return Effect.promise(() => stopProcess(running));
     });
   }
 
@@ -49,9 +39,10 @@ export class OSPlatformImpl extends implementing(libraryModules.OSPlatform) impl
     return yield* Effect.callback<number, string>((resume) => {
       const child = spawnDetached(input);
       child.once("error", (e) => resume(Effect.fail(`Failed to run ${input.command}: ${e.message}`)));
-      child.once("exit", (code, signal) => resume(code !== null
-        ? Effect.succeed(code)
-        : Effect.fail(`${input.command} was stopped by ${signal}`)));
+      child.once("exit", (code, signal) => resume(Option.match(Option.fromNullOr(code), {
+        onNone: () => Effect.fail(`${input.command} was stopped by ${Option.getOrElse(Option.fromNullOr(signal), () => "an unnamed signal")}`),
+        onSome: (exitCode) => Effect.succeed(exitCode),
+      })));
     });
   }
 
@@ -96,16 +87,19 @@ export class OSPlatformImpl extends implementing(libraryModules.OSPlatform) impl
         ]);
         return { exitCode, output: [stdout, stderr].join("\n").trim() };
       },
-      catch: (e) => `Failed to compile ${input.target}: ${e instanceof Error ? e.message : String(e)}`,
+      catch: (e) => `Failed to compile ${input.target}: ${errorMessage(e)}`,
     });
     if (result.exitCode !== 0) {
       return yield* Effect.fail(`Failed to compile ${input.target}:\n${result.output}`);
     }
   }
 
-  *findExecutable(command: string, options?: { readonly searchPath?: string }): EffectGen<Option.Option<string>> {
-    const searchPath = options?.searchPath;
-    return Option.fromNullishOr(yield* Effect.sync(() => Bun.which(command, searchPath === undefined ? undefined : { PATH: searchPath })));
+  *findExecutable(command: string): EffectGen<Option.Option<string>> {
+    return yield* Effect.sync(() => Option.fromNullOr(Bun.which(command)));
+  }
+
+  *findExecutableOnSearchPath(input: { readonly command: string; readonly searchPath: string }): EffectGen<Option.Option<string>> {
+    return yield* Effect.sync(() => Option.fromNullOr(Bun.which(input.command, { PATH: input.searchPath })));
   }
 
   *getCurrentDirectory(): EffectGen<string> {
@@ -117,14 +111,12 @@ export class OSPlatformImpl extends implementing(libraryModules.OSPlatform) impl
   }
 
   *requireEnv(name: string): EffectGen<string, string> {
-    const value = yield* Effect.sync(() => process.env[name]);
-    if (!value) return yield* Effect.fail(`${name} is not set`);
-    return value;
+    const maybeValue = yield* this.readEnv(name);
+    return Option.isSome(maybeValue) ? maybeValue.value : yield* Effect.fail(`${name} is not set`);
   }
 
   *readEnv(name: string): EffectGen<Option.Option<string>> {
-    const value = yield* Effect.sync(() => process.env[name]);
-    return value ? Option.some(value) : Option.none();
+    return yield* Effect.sync(() => environmentVariable(name));
   }
 
   *getHomeDirectory(): EffectGen<string> {
@@ -144,6 +136,10 @@ export class OSPlatformImpl extends implementing(libraryModules.OSPlatform) impl
  * SIGTERM time to clean up before it exits.
  */
 export const PROCESS_STOP_GRACE_MS = 5_000;
+
+/** What a process printed to a piped stream; an inherited or ignored one leaves nothing to read. */
+const textOf = (maybeStream: Option.Option<ReadableStream<Uint8Array>>): Promise<string> =>
+  Option.match(maybeStream, { onNone: () => Promise.resolve(""), onSome: (piped) => new Response(piped).text() });
 
 /** Sends SIGTERM, then SIGKILL if the process is still running after the grace period, and resolves once it has exited. */
 async function stopProcess(proc: { readonly exited: Promise<number>; kill(signal: NodeJS.Signals): void }): Promise<void> {

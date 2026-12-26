@@ -1,4 +1,4 @@
-import { Logger, type LogLevel } from "effect";
+import { Logger, Option, type LogLevel } from "effect";
 import { inspect, styleText } from "node:util";
 
 /** Hook output the pipeline parses is the process's stdout, so log lines must go to stderr. */
@@ -29,7 +29,7 @@ function writeLine(stream: NodeJS.WriteStream, text: string): void {
   if (!streamsIgnoringBrokenPipe.has(stream)) {
     streamsIgnoringBrokenPipe.add(stream);
     stream.on("error", (cause: NodeJS.ErrnoException) => {
-      if (cause.code !== "EPIPE") throw cause;
+      if (!Option.contains(Option.fromUndefinedOr(cause.code), "EPIPE")) throw cause;
     });
   }
   stream.write(text);
@@ -58,6 +58,6 @@ function formatMessage(message: unknown): string {
 
 function formatPart(value: unknown): string {
   if (typeof value === "string") return value;
-  if (value instanceof Error) return value.stack ?? value.message;
-  return inspect(value, { depth: null, colors: false });
+  if (value instanceof Error) return Option.getOrElse(Option.fromUndefinedOr(value.stack), () => value.message);
+  return inspect(value, { depth: Number.POSITIVE_INFINITY, colors: false });
 }

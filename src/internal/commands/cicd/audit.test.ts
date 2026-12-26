@@ -2,7 +2,9 @@ import { afterAll, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { Array as Arr, Option, Record, pipe } from "effect";
 import { CLI_CMD_NAME, NODE_MODULES_DIR, OUTDIR } from "../../common/constants";
+import { currentEnvironment } from "../../common/environment";
 import { platformBinaryFile } from "../../modules/builder/impl";
 import { PLATFORMS } from "../../modules/builder/interface";
 
@@ -15,21 +17,25 @@ interface Launch {
   readonly argv0: string;
 }
 const FROM_SOURCE: Launch = { cmd: ["bun", ENTRYPOINT, "cicd", "audit"], argv0: "bun" };
-const hostPlatform = PLATFORMS.find((platform) => platform.os === process.platform && platform.cpu === process.arch);
-const compiledBinary = hostPlatform === undefined ? undefined : resolve(PACKAGE_ROOT, OUTDIR, hostPlatform.id, platformBinaryFile(hostPlatform));
-const compiled = compiledBinary !== undefined && existsSync(compiledBinary);
-if (!compiled && process.env["CI"] !== undefined) throw new Error(`${compiledBinary} is missing: CI runs the build before this test`);
+const maybeCompiled = pipe(
+  Arr.findFirst(PLATFORMS, (platform) => platform.os === process.platform && platform.cpu === process.arch),
+  Option.map((platform) => resolve(PACKAGE_ROOT, OUTDIR, platform.id, platformBinaryFile(platform))),
+  Option.filter((binary) => existsSync(binary)),
+);
+if (Option.isNone(maybeCompiled) && "CI" in process.env) {
+  throw new Error(`${resolve(PACKAGE_ROOT, OUTDIR)} holds no ${CLI_CMD_NAME} for ${process.platform}-${process.arch}: CI runs the build before this test`);
+}
 
 /** This package's own dependencies, which give the package under audit its `tsc` and Bun's types. */
 const NODE_MODULES = resolve(PACKAGE_ROOT, NODE_MODULES_DIR);
 
 /** GitHub's run history as the fake API serves it: the commit the last passed run tested, if any. */
-let lastPassedCommit: string | null = null;
+let maybeLastPassedCommit = Option.none<string>();
 const api = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
   fetch: () => Response.json({
-    workflow_runs: lastPassedCommit === null ? [] : [{ head_sha: lastPassedCommit, html_url: "https://github.com/o/r/actions/runs/1" }],
+    workflow_runs: Option.toArray(maybeLastPassedCommit).map((head_sha) => ({ head_sha, html_url: "https://github.com/o/r/actions/runs/1" })),
   }),
 });
 const packageDirs: string[] = [];
@@ -73,20 +79,21 @@ function makePackage(): { readonly dir: string; readonly firstCommit: string } {
 
 /** Runs the `audit` hook in `dir` as a GitHub Actions push run of `main` would, with the fake API as GitHub's. */
 async function audit(input: { readonly dir: string; readonly launch: Launch }) {
-  const { GITHUB_TOKEN: _token, ...env } = process.env;
   // Async spawn: the fake API is served from this process, so a synchronous spawn would block it.
   const child = Bun.spawn([...input.launch.cmd], {
     argv0: input.launch.argv0,
     cwd: input.dir,
     env: {
-      ...env,
+      ...Record.remove(currentEnvironment(), "GITHUB_TOKEN"),
+      // tsc otherwise leaves a compile cache in the temporary folder.
+      NODE_DISABLE_COMPILE_CACHE: "1",
       GITHUB_ACTIONS: "true",
       GITHUB_EVENT_NAME: "push",
       GITHUB_REF_TYPE: "branch",
       GITHUB_REF_NAME: "main",
       GITHUB_REPOSITORY: "o/r",
       GITHUB_WORKFLOW_REF: "o/r/.github/workflows/pipeline.yml@refs/heads/main",
-      GITHUB_API_URL: `http://127.0.0.1:${api.port}`,
+      GITHUB_API_URL: api.url.origin,
     },
     stdout: "pipe",
     stderr: "pipe",
@@ -97,7 +104,7 @@ async function audit(input: { readonly dir: string; readonly launch: Launch }) {
 
 test("runs only the tests that import a file changed since the last passed run", async () => {
   const { dir, firstCommit } = makePackage();
-  lastPassedCommit = firstCommit;
+  maybeLastPassedCommit = Option.some(firstCommit);
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
   expect(output).toContain(`1 file(s) changed since ${firstCommit}, which the last passed run https://github.com/o/r/actions/runs/1 tested:\n  src/a.ts`);
@@ -105,9 +112,19 @@ test("runs only the tests that import a file changed since the last passed run",
   expect(output).toContain("Ran 1 test across 1 file.");
 }, 60_000);
 
+test("runs every test, with git's reason, when the last passed run's commit is gone from origin", async () => {
+  const { dir } = makePackage();
+  const gone = "0123456789abcdef0123456789abcdef01234567";
+  maybeLastPassedCommit = Option.some(gone);
+  const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
+  expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+  expect(output).toContain(`git fetch origin ${gone} exited 128:\n`);
+  expect(output).toContain(`Running every test file: ${gone}, which the last passed run https://github.com/o/r/actions/runs/1 tested, can't be fetched`);
+}, 60_000);
+
 test("runs every test when no run has passed on the branch", async () => {
   const { dir } = makePackage();
-  lastPassedCommit = null;
+  maybeLastPassedCommit = Option.none();
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
   expect(output).toContain("Running every test file: there is no passed run to compare with: no push run of pipeline.yml has passed on main in o/r");
@@ -116,7 +133,7 @@ test("runs every test when no run has passed on the branch", async () => {
 
 test("passes a package that has no test files on its type check alone", async () => {
   const { dir } = makePackage();
-  lastPassedCommit = null;
+  maybeLastPassedCommit = Option.none();
   rmSync(join(dir, "src", "a.test.ts"));
   rmSync(join(dir, "src", "b.test.ts"));
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
@@ -126,7 +143,7 @@ test("passes a package that has no test files on its type check alone", async ()
 
 test("fails when every test runs and one fails", async () => {
   const { dir } = makePackage();
-  lastPassedCommit = null;
+  maybeLastPassedCommit = Option.none();
   writeFileSync(join(dir, "src", "a.ts"), "export const a: number = -1;\n");
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
@@ -135,7 +152,7 @@ test("fails when every test runs and one fails", async () => {
 
 test("fails on a type error before running any test", async () => {
   const { dir, firstCommit } = makePackage();
-  lastPassedCommit = firstCommit;
+  maybeLastPassedCommit = Option.some(firstCommit);
   writeFileSync(join(dir, "src", "b.ts"), "export const b: number = \"two\";\n");
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
@@ -145,7 +162,7 @@ test("fails on a type error before running any test", async () => {
 
 test("fails when a selected test fails", async () => {
   const { dir, firstCommit } = makePackage();
-  lastPassedCommit = firstCommit;
+  maybeLastPassedCommit = Option.some(firstCommit);
   writeFileSync(join(dir, "src", "a.ts"), "export const a: number = -1;\n");
   git({ cwd: dir, args: ["commit", "--quiet", "-am", "third"] });
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
@@ -153,11 +170,11 @@ test("fails when a selected test fails", async () => {
   expect(output).toContain("✗ bun test exited 1");
 }, 60_000);
 
-test.skipIf(!compiled)("the binary the build compiled, which a consumer runs, runs only the tests a change affects", async () => {
+test.skipIf(Option.isNone(maybeCompiled))("the binary the build compiled, which a consumer runs, runs only the tests a change affects", async () => {
   const { dir, firstCommit } = makePackage();
-  lastPassedCommit = firstCommit;
+  maybeLastPassedCommit = Option.some(firstCommit);
   // The multi-call binary runs the command it is invoked as.
-  const { output, exitCode } = await audit({ dir, launch: { cmd: [compiledBinary ?? "", "cicd", "audit"], argv0: CLI_CMD_NAME } });
+  const { output, exitCode } = await audit({ dir, launch: { cmd: [Option.getOrThrow(maybeCompiled), "cicd", "audit"], argv0: CLI_CMD_NAME } });
   expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
   expect(output).toContain("Running the 1 of 2 test files that depend on a changed file:\n  src/a.test.ts");
   expect(output).toContain("Ran 1 test across 1 file.");

@@ -1,9 +1,11 @@
-import { Effect, FileSystem, Option, Result, pipe } from "effect";
+import { Array as Arr, Effect, FileSystem, Option, Record, Result, pipe } from "effect";
 import { implementing, effunct, type EffectGen } from "effective-modules";
 import { basename, delimiter, dirname, join } from "node:path";
 import { DAEMON_HOME_DIR } from "../../common/constants";
+import { ifPresent } from "../../common/if-present";
 import { COMPLETION_PROTOCOL, COMPLETION_PROTOCOL_FLAG } from "../../public/cli/parse";
 import { libraryModules } from "../index";
+import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";
 import { MissingCompletion, type CompletionSetup, type IShellCompletion, type Shell } from "./interface";
 import { startupBlock, withStartupBlock, withoutStartupBlock } from "./scripts";
 
@@ -36,7 +38,7 @@ export class ShellCompletionImpl extends implementing(libraryModules.ShellComple
     const fs = this.getDependency(FileSystem.FileSystem);
     const block = startupBlock(shell, commandName);
     for (const file of files) {
-      const content = yield* this.readIfPresent(file.path);
+      const content = yield* this.contentOf(file.path);
       yield* pipe(
         fs.makeDirectory(dirname(file.path), { recursive: true }),
         Effect.andThen(fs.writeFileString(file.path, withStartupBlock(content, commandName, block))),
@@ -60,7 +62,7 @@ export class ShellCompletionImpl extends implementing(libraryModules.ShellComple
     const block = startupBlock(maybeShell.success, commandName);
     let missing = false;
     for (const file of files) {
-      if (!(yield* this.readIfPresent(file.path)).includes(block)) missing = true;
+      if (!(yield* this.contentOf(file.path)).includes(block)) missing = true;
     }
     if (!missing) return MissingCompletion.AlreadySetUp();
     // Checked last: it can start the command found on PATH to ask which completion it speaks.
@@ -72,7 +74,7 @@ export class ShellCompletionImpl extends implementing(libraryModules.ShellComple
     const fs = this.getDependency(FileSystem.FileSystem);
     const home = yield* this.dependencies.OSPlatform.getHomeDirectory();
     const checked = join(home, ...TURNED_OFF_DIR, `${commandName}.checked`);
-    if ((yield* this.readIfPresent(checked)).trim() === version) return MissingCompletion.CheckedBefore();
+    if ((yield* this.contentOf(checked)).trim() === version) return MissingCompletion.CheckedBefore();
     const outcome = yield* this.setUpMissing(commandName);
     // A build agent checks every run, since its home is usually fresh; everywhere else this version is done.
     if (outcome._tag !== "OnBuildAgent") {
@@ -94,7 +96,7 @@ export class ShellCompletionImpl extends implementing(libraryModules.ShellComple
         yield* pipe(fs.remove(file.path, { force: true }), Effect.mapError((e) => `Could not remove ${file.path}: ${e.message}`));
         continue;
       }
-      const content = yield* this.readIfPresent(file.path);
+      const content = yield* this.contentOf(file.path);
       const cleaned = withoutStartupBlock(content, commandName);
       if (cleaned !== content) {
         yield* pipe(fs.writeFileString(file.path, cleaned), Effect.mapError((e) => `Could not write ${file.path}: ${e.message}`));
@@ -120,25 +122,26 @@ export class ShellCompletionImpl extends implementing(libraryModules.ShellComple
     const os = this.dependencies.OSPlatform;
     const path = Option.getOrElse(yield* os.readEnv("PATH"), () => "");
     const searchPath = path.split(delimiter).filter((dir) => dir !== "" && !PACKAGE_MANAGER_BIN_DIR.test(dir)).join(delimiter);
-    const maybeFound = yield* os.findExecutable(commandName, { searchPath });
+    const maybeFound = yield* os.findExecutableOnSearchPath({ command: commandName, searchPath });
     if (Option.isNone(maybeFound)) return false;
 
     const fs = this.getDependency(FileSystem.FileSystem);
+    // A path that can't be followed decides nothing: the command found is then asked below.
     const realPath = (path: string) => pipe(fs.realPath(path), Effect.option);
-    const found = yield* realPath(maybeFound.value);
-    const own = yield* realPath(yield* os.getExecutablePath());
-    if (Option.isSome(found) && Option.isSome(own) && found.value === own.value) return true;
+    const maybeFoundPath = yield* realPath(maybeFound.value);
+    const maybeOwnPath = yield* realPath(yield* os.getExecutablePath());
+    if (Option.isSome(maybeFoundPath) && Option.isSome(maybeOwnPath) && maybeFoundPath.value === maybeOwnPath.value) return true;
 
     const answer = yield* Effect.result(effunct(function* () {
       return yield* os.spawnProcess({
+        ...SPAWN_PROCESS_DEFAULTS,
         command: maybeFound.value,
         args: [COMPLETION_PROTOCOL_FLAG],
-        stdin: "ignore",
-        stdout: "pipe",
         stderr: "ignore",
-        timeoutMs: PATH_COMMAND_TIMEOUT_MS,
+        maybeTimeoutMs: Option.some(PATH_COMMAND_TIMEOUT_MS),
       });
     })());
+    // One that can't be started, or fails, serves no completion either.
     return Result.isSuccess(answer) && answer.success.exitCode === 0 && answer.success.stdout.trim() === COMPLETION_PROTOCOL;
   }
 
@@ -157,10 +160,10 @@ export class ShellCompletionImpl extends implementing(libraryModules.ShellComple
       return platform === "win32" ? Result.succeed("powershell") : Result.fail("SHELL is not set, so there is no shell to set up.");
     }
     const name = basename(maybeShellPath.value).replace(/\.exe$/i, "");
-    const shell: Option.Option<Shell> = name === "bash" || name === "zsh" || name === "fish" ? Option.some(name)
+    const maybeShell: Option.Option<Shell> = name === "bash" || name === "zsh" || name === "fish" ? Option.some(name)
       : name === "pwsh" || name === "powershell" ? Option.some("powershell")
       : Option.none();
-    return Option.match(shell, {
+    return Option.match(maybeShell, {
       onNone: () => Result.fail(`Tab completion supports bash, zsh, fish and PowerShell; SHELL is ${maybeShellPath.value}.`),
       onSome: (supported) => Result.succeed(supported),
     });
@@ -182,8 +185,7 @@ export class ShellCompletionImpl extends implementing(libraryModules.ShellComple
     switch (shell) {
       case "bash": {
         const { os: platform } = yield* os.getCurrentPlatform();
-        const platformFile = BASH_STARTUP_FILE_BY_PLATFORM[platform];
-        return shared(join(home, platformFile !== undefined ? platformFile : ".bashrc"));
+        return shared(join(home, Option.getOrElse(Record.get(BASH_STARTUP_FILE_BY_PLATFORM, platform), () => ".bashrc")));
       }
       case "zsh":
         return shared(join(Option.getOrElse(yield* os.readEnv("ZDOTDIR"), () => home), ".zshrc"));
@@ -206,25 +208,28 @@ export class ShellCompletionImpl extends implementing(libraryModules.ShellComple
   private *powerShellProfiles(): EffectGen<{ files: ReadonlyArray<CompletionFile>; warnings: ReadonlyArray<string> }, string> {
     const os = this.dependencies.OSPlatform;
     const { os: platform } = yield* os.getCurrentPlatform();
-    const platformNames = POWERSHELLS_BY_PLATFORM[platform];
-    const names = platformNames !== undefined ? platformNames : ["pwsh"];
+    const names = Option.getOrElse(Record.get(POWERSHELLS_BY_PLATFORM, platform), () => ["pwsh"]);
     const files: Array<CompletionFile> = [];
     const warnings: Array<string> = [];
     for (const name of names) {
       const maybeExecutable = yield* os.findExecutable(name);
       if (Option.isNone(maybeExecutable)) continue;
       const result = yield* os.spawnProcess({
+        ...SPAWN_PROCESS_DEFAULTS,
         command: maybeExecutable.value,
         args: ["-NoProfile", "-NonInteractive", "-Command", "$PROFILE.CurrentUserAllHosts; Get-ExecutionPolicy"],
-        timeoutMs: POWERSHELL_TIMEOUT_MS,
+        maybeTimeoutMs: Option.some(POWERSHELL_TIMEOUT_MS),
       });
-      const [profile, policy] = result.stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== "");
-      if (result.exitCode !== 0 || profile === undefined) {
+      // The profile's path, then the policy.
+      const answered = result.stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== "");
+      if (result.exitCode !== 0 || !Arr.isReadonlyArrayNonEmpty(answered)) {
         return yield* Effect.fail(`Could not ask ${maybeExecutable.value} where its profile is: ${result.stderr.trim()}`);
       }
+      const [profile, ...rest] = answered;
       files.push({ path: profile, ownedByCommand: false });
-      if (policy !== undefined && PROFILE_BLOCKING_POLICIES.includes(policy)) {
-        warnings.push(`${name}'s execution policy is ${policy}, which stops it running ${profile}; completion loads once it allows local scripts (Set-ExecutionPolicy -Scope CurrentUser RemoteSigned).`);
+      const maybeBlocking = Option.filter(Arr.head(rest), (policy) => PROFILE_BLOCKING_POLICIES.includes(policy));
+      if (Option.isSome(maybeBlocking)) {
+        warnings.push(`${name}'s execution policy is ${maybeBlocking.value}, which stops it running ${profile}; completion loads once it allows local scripts (Set-ExecutionPolicy -Scope CurrentUser RemoteSigned).`);
       }
     }
     if (files.length === 0) return yield* Effect.fail(`No PowerShell is installed: looked for ${names.join(" and ")} on PATH.`);
@@ -235,8 +240,12 @@ export class ShellCompletionImpl extends implementing(libraryModules.ShellComple
     return yield* pipe(this.getDependency(FileSystem.FileSystem).exists(path), Effect.mapError((e) => `Could not read ${path}: ${e.message}`));
   }
 
-  private *readIfPresent(path: string): EffectGen<string, string> {
-    if (!(yield* this.exists(path))) return "";
-    return yield* pipe(this.getDependency(FileSystem.FileSystem).readFileString(path), Effect.mapError((e) => `Could not read ${path}: ${e.message}`));
+  /** What a file holds, which is nothing while it isn't there: a startup file is completed the same way either way. */
+  private *contentOf(path: string): EffectGen<string, string> {
+    return yield* pipe(
+      ifPresent(this.getDependency(FileSystem.FileSystem).readFileString(path)),
+      Effect.map(Option.getOrElse(() => "")),
+      Effect.mapError((e) => `Could not read ${path}: ${e.message}`),
+    );
   }
 }

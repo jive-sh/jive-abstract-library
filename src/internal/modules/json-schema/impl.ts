@@ -1,7 +1,9 @@
-import { Effect, FileSystem, JsonSchema, Schema, pipe } from "effect";
+import { Effect, FileSystem, JsonSchema, Option, Predicate, Schema, Struct, pipe } from "effect";
 import { implementing, type EffectGen } from "effective-modules";
 import { resolve } from "node:path";
 import { PACKAGE_SCHEMA_FILE } from "../../common/constants";
+import { ifPresent } from "../../common/if-present";
+import { jsonFileText } from "../../common/json";
 import { editJsonc } from "../../common/jsonc";
 import { GENERATED_PACKAGE_JSON_FIELDS } from "../../public/manifest";
 import { libraryModules } from "../index";
@@ -18,7 +20,7 @@ export class JsonSchemaImpl extends implementing(libraryModules.JsonSchema)
         ...document.schema,
         ...(Object.keys(document.definitions).length === 0 ? {} : { definitions: document.definitions }),
       }))));
-      return `${JSON.stringify(rendered, null, 2)}\n`;
+      return jsonFileText(rendered);
     });
   }
 
@@ -27,10 +29,9 @@ export class JsonSchemaImpl extends implementing(libraryModules.JsonSchema)
     const schemaPath = resolve(rootDir, PACKAGE_SCHEMA_FILE);
     const rendered = yield* this.render(schema);
 
-    const previous = (yield* this.fsOp(fs.exists(schemaPath)))
-      ? yield* this.fsOp(fs.readFileString(schemaPath))
-      : "";
-    if (previous !== rendered) {
+    const maybePrevious = yield* this.fsOp(ifPresent(fs.readFileString(schemaPath)));
+    const schemaChanged = !Option.contains(maybePrevious, rendered);
+    if (schemaChanged) {
       yield* this.fsOp(fs.writeFileString(schemaPath, rendered));
     }
 
@@ -43,7 +44,7 @@ export class JsonSchemaImpl extends implementing(libraryModules.JsonSchema)
       yield* this.fsOp(fs.writeFileString(packageJsonPath, updatedText));
     }
 
-    return previous !== rendered || updatedText !== originalText;
+    return schemaChanged || updatedText !== originalText;
   }
 
   private fsOp<A>(effect: Effect.Effect<A, { readonly message: string }>): Effect.Effect<A, string> {
@@ -65,15 +66,8 @@ function allowAdditionalProperties(schema: JsonSchema.JsonSchema): JsonSchema.Js
  * decoder, useless in an editor. Draft-07's boolean `false` schema is what actually rejects the key.
  */
 function banGeneratedFields(schema: JsonSchema.JsonSchema): JsonSchema.JsonSchema {
-  const properties = (schema as { properties?: Record<string, unknown> }).properties;
-  if (!properties) return schema;
-  return {
-    ...schema,
-    properties: {
-      ...properties,
-      ...Object.fromEntries(GENERATED_PACKAGE_JSON_FIELDS.map((field) => [field, false])),
-    },
-  } as JsonSchema.JsonSchema;
+  if (!Predicate.isObject(schema["properties"])) return schema;
+  return { ...schema, properties: { ...schema["properties"], ...Struct.Record(GENERATED_PACKAGE_JSON_FIELDS, false) } };
 }
 
 /**
@@ -81,17 +75,8 @@ function banGeneratedFields(schema: JsonSchema.JsonSchema): JsonSchema.JsonSchem
  * arrays; draft-07 consumers expect the simpler single-schema `items` form.
  */
 function normalizeArrays(schema: JsonSchema.JsonSchema): JsonSchema.JsonSchema {
-  const normalized = normalizeNode(schema);
-  if (!isObject(normalized)) throw new Error("expected the generated JSON Schema root to be an object");
-  return normalized as JsonSchema.JsonSchema;
-}
-
-function normalizeNode(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(normalizeNode);
-  if (!isObject(value)) return value;
-
   const normalized: Record<string, unknown> = {};
-  for (const [key, child] of Object.entries(value)) {
+  for (const [key, child] of Object.entries(schema)) {
     normalized[key] = normalizeNode(child);
   }
 
@@ -101,7 +86,7 @@ function normalizeNode(value: unknown): unknown {
     normalized["type"] === "array"
     && Array.isArray(items)
     && items.length === 1
-    && additionalItems !== undefined
+    && "additionalItems" in normalized
     && JSON.stringify(items[0]) === JSON.stringify(additionalItems)
   ) {
     normalized["items"] = items[0];
@@ -111,6 +96,7 @@ function normalizeNode(value: unknown): unknown {
   return normalized;
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+function normalizeNode(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(normalizeNode);
+  return Predicate.isObject(value) ? normalizeArrays(value) : value;
 }

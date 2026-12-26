@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, w
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { Effect, Option, Result } from "effect";
+import { environmentVariable } from "../common/environment";
 import { JIVE_CLI_PACKAGE } from "../modules/jive-server/impl";
 import { publishPackage } from "./release";
 
@@ -32,12 +33,15 @@ const registry = Bun.serve({
   },
 });
 
-const originalPath = process.env["PATH"];
-const originalOptIn = process.env["JIVE_PROVISION_NPM"];
+const originalPath = Option.getOrThrow(environmentVariable("PATH"));
+const maybeOriginalOptIn = environmentVariable("JIVE_PROVISION_NPM");
+const setOptIn = (maybeOptIn: Option.Option<string>) => Option.match(maybeOptIn, {
+  onNone: () => { delete process.env["JIVE_PROVISION_NPM"]; },
+  onSome: (optIn) => { process.env["JIVE_PROVISION_NPM"] = optIn; },
+});
 afterEach(() => {
   process.env["PATH"] = originalPath;
-  if (originalOptIn === undefined) delete process.env["JIVE_PROVISION_NPM"];
-  else process.env["JIVE_PROVISION_NPM"] = originalOptIn;
+  setOptIn(maybeOriginalOptIn);
 });
 afterAll(() => {
   registry.stop(true);
@@ -46,8 +50,7 @@ afterAll(() => {
 
 test.each(["manifest", "wrapper opt-in"] as const)("a package Jive refuses is neither packed nor published (%s)", async (optIn) => {
   process.env["PATH"] = `${fakeBin}${delimiter}${originalPath}`;
-  if (optIn === "wrapper opt-in") process.env["JIVE_PROVISION_NPM"] = "organization";
-  else delete process.env["JIVE_PROVISION_NPM"];
+  setOptIn(optIn === "wrapper opt-in" ? Option.some("organization") : Option.none());
   writeFileSync(commandLog, "");
   const packageDir = mkdtempSync(join(scratch, "package-"));
   const outDir = mkdtempSync(join(scratch, "out-"));
@@ -55,7 +58,7 @@ test.each(["manifest", "wrapper opt-in"] as const)("a package Jive refuses is ne
   writeFileSync(join(packageDir, "package.json"), JSON.stringify({
     name: "@test/client",
     version: "0.0.0",
-    publishConfig: { registry: `http://127.0.0.1:${registry.port}/` },
+    publishConfig: { registry: registry.url.href },
   }));
 
   const result = await Effect.runPromise(Effect.result(publishPackage({

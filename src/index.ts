@@ -77,11 +77,21 @@ export {
 export { daemonStatuses, exitWhenUninstalled, repairDaemonRecords } from "./internal/public/daemon";
 
 export { upgrade, type UpgradeOptions } from "./internal/public/upgrade";
-export { autoUpgrade, type AutoUpgradeOptions } from "./internal/public/auto-upgrade";
+export { autoUpgrade } from "./internal/public/auto-upgrade";
 
 export { DAEMON_ID_PREFIX } from "./internal/common/constants";
 export type { DaemonRegistration, DaemonStatus, DaemonUnitKind } from "./internal/modules/daemon/interface";
 
 export * as Cli from "./internal/public/cli";
 
-export { OSPlatform, OSPlatformImpl, type IOSPlatform, type ProcessResult, type ProcessStdio, type SpawnProcessInput } from "./internal/public/os-platform";
+export { currentEnvironment } from "./internal/common/environment";
+export {
+  OSPlatform,
+  OSPlatformImpl,
+  SPAWN_PROCESS_DEFAULTS,
+  type IOSPlatform,
+  type ProcessResult,
+  type ProcessStdio,
+  type SpawnProcessInput,
+  type SpawnProcessSettings,
+} from "./internal/public/os-platform";

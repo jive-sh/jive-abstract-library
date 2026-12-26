@@ -4,7 +4,7 @@ import type { DeployPlan } from "../../public/deploy-plan";
 import type { ProvisionWithJive } from "../../public/manifest";
 
 export interface DeployInput {
-  /** Target the build is being released to, e.g. "latest", "preview", or "local". */
+  /** Target the build is being released to, e.g. "latest" or "preview"; "local" installs it, as `installLocally` does. */
   readonly environment: string;
   /** Commit the build came from; only the preview environment puts it in the version. */
   readonly sourceCommitSha: string;
@@ -37,12 +37,14 @@ export interface IDeployer {
   plan(input: PlanInput): EffectGen<DeployPlan, string>;
   /**
    * Stamps the built package folders with versions computed for this environment, then distributes
-   * them: the local environment installs into the current workspace, every other environment packs,
-   * asks Jive to provision the package when `provisionWithJive` is set, and publishes to npm.
+   * them: every environment but the local one packs, asks Jive to provision the package when `provisionWithJive`
+   * is set, and publishes to npm.
    *
    * Running it again after an earlier run stopped partway finishes that release: a listed base package means
    * there is nothing left to publish, and a listed platform package is skipped when its published integrity
    * matches this run's tarball. When one does not match, it fails before publishing anything, naming both.
    */
   deploy(input: DeployInput): EffectGen<void, string>;
+  /** Installs the built package into the current workspace, as a consumer's machine would have it. */
+  installLocally(): EffectGen<void, string>;
 }

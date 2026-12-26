@@ -1,7 +1,7 @@
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { Effect, Result, Schema } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeJivePackageJsonSchema } from "./manifest";
@@ -35,8 +35,11 @@ const manifest = {
   },
 };
 
+const scratch = mkdtempSync(join(tmpdir(), "jive-package-json-"));
+afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+
 function loadFrom(contents: string) {
-  const rootDir = mkdtempSync(join(tmpdir(), "jive-package-json-"));
+  const rootDir = mkdtempSync(join(scratch, "package-"));
   writeFileSync(join(rootDir, "package.json"), contents);
   const previous = process.cwd();
   process.chdir(rootDir);

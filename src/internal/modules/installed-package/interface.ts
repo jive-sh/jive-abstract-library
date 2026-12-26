@@ -1,7 +1,8 @@
-import { Data, type Option } from "effect";
+import { Data, Schema, type Option } from "effect";
 import type { EffectGen } from "effective-modules";
 
-export type PackageManagerName = "bun" | "pnpm" | "npm" | "yarn";
+export const PackageManagerName = Schema.Literals(["bun", "pnpm", "npm", "yarn"]);
+export type PackageManagerName = typeof PackageManagerName.Type;
 
 /** How a package was installed on this machine, and so how its package manager is run again for it. */
 export interface Install {
@@ -21,7 +22,7 @@ export interface Install {
    * the package is. A daemon has neither from its service manager, and without them bun installs into the
    * default location and pnpm refuses a global install.
    */
-  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly env: Readonly<Record<string, string>>;
 }
 
 /** The platform package installed with a package, which holds the one program all of the package's commands run. */
@@ -67,9 +68,10 @@ export interface IInstalledPackage {
   /**
    * How the command at `commandPath` was installed: globally or into a project, by bun, pnpm, yarn or npm.
    * None when it is not inside an install, such as a build run from a checkout. `searchPath` is the `PATH`
-   * the package manager is looked up on.
+   * the package manager is looked up on. A project's package.json that can't be read is a warning, and its lockfile
+   * then decides the manager. Fails when `commandPath` is there and can't be followed to the package.
    */
-  detect(input: { readonly packageName: string; readonly commandPath: string; readonly searchPath: string }): EffectGen<Option.Option<Install>>;
+  detect(input: { readonly packageName: string; readonly commandPath: string; readonly searchPath: string }): EffectGen<Option.Option<Install>, string>;
   /** The version the installed package's manifest names. */
   version(install: Install): EffectGen<string, string>;
   /**
@@ -82,12 +84,12 @@ export interface IInstalledPackage {
    * The platform package's program, when the command at `commandPath` is that same file: `postinstall.cjs` hard-links
    * every command to it once an install has finished. None while an install is replacing the package (the command or
    * the program is missing, or the command is still the launcher the package ships), and on Windows, whose commands
-   * are copies of the program rather than links to it.
+   * are copies of the program rather than links to it. Fails when a file that is there can't be looked at.
    */
   installedProgram(input: {
     readonly commandPath: string;
     readonly platformPackage: PlatformPackage;
-  }): EffectGen<Option.Option<FileIdentity>>;
+  }): EffectGen<Option.Option<FileIdentity>, string>;
   /**
    * The first directory installing the package writes that this process cannot: the one the package manager runs in, or
    * the one holding the package. None when it can write both. Installing without that access fails, so it is left to

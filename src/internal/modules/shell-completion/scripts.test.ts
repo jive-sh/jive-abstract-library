@@ -1,7 +1,9 @@
-import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Option } from "effect";
+import { environmentVariable } from "../../common/environment";
 import { withStartupBlock, withoutStartupBlock } from "./scripts";
 
 /**
@@ -17,23 +19,29 @@ import { withStartupBlock, withoutStartupBlock } from "./scripts";
 setDefaultTimeout(30_000);
 
 const FIXTURE = join(import.meta.dir, "fixture-cli.ts");
-const which = (shell: string) => Bun.which(shell);
+const missing = (shell: string) => Option.isNone(Option.fromNullOr(Bun.which(shell)));
 
-let root = "";
-beforeAll(() => {
-  root = mkdtempSync(join(tmpdir(), "shell-completion-"));
-  for (const dir of [join(root, "bin"), join(root, "project", "node_modules", ".bin")]) {
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "fixturecli"), `#!/bin/sh\nexec "${process.execPath}" "${FIXTURE}" "$@"\n`);
-    chmodSync(join(dir, "fixturecli"), 0o755);
-  }
-});
+const root = mkdtempSync(join(tmpdir(), "shell-completion-"));
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+for (const dir of [join(root, "bin"), join(root, "project", "node_modules", ".bin")]) {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "fixturecli"), `#!/bin/sh\nexec "${process.execPath}" "${FIXTURE}" "$@"\n`);
+  chmodSync(join(dir, "fixturecli"), 0o755);
+}
+const PATH = Option.getOrThrow(environmentVariable("PATH"));
+
+/** The environment of a person's shell, all of it. */
+interface ShellEnvironment extends Record<string, string> {
+  readonly PATH: string;
+  readonly HOME: string;
+  readonly ZDOTDIR: string;
+}
 
 /** A home of its own per test, so one shell's startup files never feed another's. */
-function homeFor(name: string, shell: string, binDir = join(root, "bin")): Record<string, string> {
+function homeFor(name: string, shell: string, binDir = join(root, "bin")): ShellEnvironment {
   const home = join(root, name);
   mkdirSync(home, { recursive: true });
-  return { PATH: `${binDir}:${process.env["PATH"] ?? ""}`, HOME: home, ZDOTDIR: home, XDG_CONFIG_HOME: join(home, ".config"), SHELL: shell };
+  return { PATH: `${binDir}:${PATH}`, HOME: home, ZDOTDIR: home, XDG_CONFIG_HOME: join(home, ".config"), SHELL: shell };
 }
 
 async function fixture(args: ReadonlyArray<string>, env: Record<string, string>) {
@@ -42,7 +50,7 @@ async function fixture(args: ReadonlyArray<string>, env: Record<string, string>)
   return { exitCode, stdout, stderr };
 }
 
-async function setUpFor(shell: string): Promise<Record<string, string>> {
+async function setUpFor(shell: string): Promise<ShellEnvironment> {
   const env = homeFor(shell, `/bin/${shell}`);
   expect((await fixture(["--setup-completion"], env)).exitCode).toBe(0);
   return env;
@@ -51,11 +59,11 @@ async function setUpFor(shell: string): Promise<Record<string, string>> {
 async function shellOutput(argv: ReadonlyArray<string>, environment: Record<string, string>): Promise<Array<string>> {
   const proc = Bun.spawn([...argv], { env: environment, stdout: "pipe", stderr: "pipe" });
   const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-  if (code !== 0) throw new Error(`${argv[0]} exited ${code}: ${stderr}`);
+  if (code !== 0) throw new Error(`${argv.join(" ")} exited ${code}: ${stderr}`);
   return stdout.split(/\r?\n/).filter((line) => line !== "");
 }
 
-describe.skipIf(which("bash") === null)("bash", () => {
+describe.skipIf(missing("bash"))("bash", () => {
   /** Sets COMP_WORDS/COMP_CWORD as bash does on Tab, runs the completion function, prints COMPREPLY. */
   const tab = (environment: Record<string, string>, words: ReadonlyArray<string>) => shellOutput([
     "bash", "--norc", "--noprofile", "-c",
@@ -79,7 +87,7 @@ describe.skipIf(which("bash") === null)("bash", () => {
   });
 });
 
-describe.skipIf(which("zsh") === null)("zsh", () => {
+describe.skipIf(missing("zsh"))("zsh", () => {
   /** Loads .zshrc, replaces `_describe` with one that prints what it was given, and runs the function. */
   const tab = (environment: Record<string, string>, words: ReadonlyArray<string>) => shellOutput([
     "zsh", "-f", "-c",
@@ -96,21 +104,22 @@ describe.skipIf(which("zsh") === null)("zsh", () => {
   const registeredAtPrompt = async (name: string, compinitBefore: boolean, compinitAfter: boolean) => {
     const environment = homeFor(name, "/bin/zsh");
     const compinit = `autoload -Uz compinit && compinit -C -d "$ZDOTDIR/.zcompdump"\n`;
-    writeFileSync(join(environment["HOME"]!, ".zshrc"), compinitBefore ? compinit : "");
+    const startupFile = join(environment.HOME, ".zshrc");
+    writeFileSync(startupFile, compinitBefore ? compinit : "");
     expect((await fixture(["--setup-completion"], environment)).exitCode).toBe(0);
-    if (compinitAfter) writeFileSync(join(environment["HOME"]!, ".zshrc"), readFileSync(join(environment["HOME"]!, ".zshrc"), "utf-8") + compinit);
+    if (compinitAfter) writeFileSync(startupFile, readFileSync(startupFile, "utf-8") + compinit);
     const proc = Bun.spawn(["zsh", "-i"], { env: environment, stdin: new Blob(['print -r -- "registered:${_comps[fixturecli]}"; exit\n']), stdout: "pipe", stderr: "ignore" });
     const [, stdout] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
-    return stdout.trim().split("\n").find((line) => line.startsWith("registered:"));
+    return stdout.trim().split("\n").filter((line) => line.startsWith("registered:"));
   };
 
   test("stays registered when the .zshrc runs compinit after the block", async () => {
-    expect(await registeredAtPrompt("zsh-compinit-after", false, true)).toBe("registered:_fixturecli_complete");
+    expect(await registeredAtPrompt("zsh-compinit-after", false, true)).toEqual(["registered:_fixturecli_complete"]);
   });
 
   test("is registered when compinit runs before the block, and when nothing runs compinit", async () => {
-    expect(await registeredAtPrompt("zsh-compinit-before", true, false)).toBe("registered:_fixturecli_complete");
-    expect(await registeredAtPrompt("zsh-no-compinit", false, false)).toBe("registered:_fixturecli_complete");
+    expect(await registeredAtPrompt("zsh-compinit-before", true, false)).toEqual(["registered:_fixturecli_complete"]);
+    expect(await registeredAtPrompt("zsh-no-compinit", false, false)).toEqual(["registered:_fixturecli_complete"]);
   });
 
   test("offers values with descriptions as _describe takes them", async () => {
@@ -121,7 +130,7 @@ describe.skipIf(which("zsh") === null)("zsh", () => {
   });
 });
 
-describe.skipIf(which("fish") === null)("fish", () => {
+describe.skipIf(missing("fish"))("fish", () => {
   /** fish's own `complete -C` completes a command line without a terminal. */
   const tab = (environment: Record<string, string>, line: string) =>
     shellOutput(["fish", "--no-config", "-c", `source "$XDG_CONFIG_HOME/fish/completions/fixturecli.fish"; complete -C '${line}'`], environment);
@@ -133,7 +142,7 @@ describe.skipIf(which("fish") === null)("fish", () => {
   });
 });
 
-describe.skipIf(which("pwsh") === null)("PowerShell", () => {
+describe.skipIf(missing("pwsh"))("PowerShell", () => {
   /** Loads the profile pwsh reports, then asks PowerShell's own TabExpansion2 to complete the line. */
   const tab = (environment: Record<string, string>, line: string) => shellOutput([
     "pwsh", "-NoProfile", "-NonInteractive", "-Command",
@@ -156,7 +165,7 @@ describe("setting up missing completion from a real command", () => {
     expect(first).toEqual({
       exitCode: 0,
       stdout: "",
-      stderr: `Set up Tab completion for fixturecli in ${join(env["HOME"]!, ".zshrc")}; it starts in new shells (turn it off with: fixturecli --remove-completion).\n`,
+      stderr: `Set up Tab completion for fixturecli in ${join(env.HOME, ".zshrc")}; it starts in new shells (turn it off with: fixturecli --remove-completion).\n`,
     });
     expect(await fixture(["--setup-completion-if-missing"], env)).toEqual({ exitCode: 0, stdout: "", stderr: "" });
   });
@@ -164,7 +173,7 @@ describe("setting up missing completion from a real command", () => {
   test("a copy found only in a project's node_modules/.bin sets nothing up", async () => {
     const env = homeFor("missing-project", "/bin/zsh", join(root, "project", "node_modules", ".bin"));
     expect(await fixture(["--setup-completion-if-missing"], env)).toEqual({ exitCode: 0, stdout: "", stderr: "" });
-    expect(existsSync(join(env["HOME"]!, ".zshrc"))).toBe(false);
+    expect(existsSync(join(env.HOME, ".zshrc"))).toBe(false);
   });
 
   test("--remove-completion keeps it off", async () => {
@@ -172,7 +181,7 @@ describe("setting up missing completion from a real command", () => {
     expect((await fixture(["--setup-completion"], env)).exitCode).toBe(0);
     expect((await fixture(["--remove-completion"], env)).exitCode).toBe(0);
     expect(await fixture(["--setup-completion-if-missing"], env)).toEqual({ exitCode: 0, stdout: "", stderr: "" });
-    expect(readFileSync(join(env["HOME"]!, ".zshrc"), "utf-8")).toBe("");
+    expect(readFileSync(join(env.HOME, ".zshrc"), "utf-8")).toBe("");
   });
 
   /**
@@ -193,10 +202,10 @@ describe("setting up missing completion from a real command", () => {
     expect(await run()).toEqual({
       exitCode: 0,
       stdout: "",
-      stderr: `Set up Tab completion for fixturecli in ${join(env["HOME"]!, ".zshrc")}; it starts in new shells (turn it off with: fixturecli --remove-completion).\n`,
+      stderr: `Set up Tab completion for fixturecli in ${join(env.HOME, ".zshrc")}; it starts in new shells (turn it off with: fixturecli --remove-completion).\n`,
     });
-    expect(readFileSync(join(env["HOME"]!, ".zshrc"), "utf-8")).toContain("# begin fixturecli completion");
-    expect(readFileSync(join(env["HOME"]!, ".jive", "completions", "fixturecli.checked"), "utf-8")).toBe("0.0.0\n");
+    expect(readFileSync(join(env.HOME, ".zshrc"), "utf-8")).toContain("# begin fixturecli completion");
+    expect(readFileSync(join(env.HOME, ".jive", "completions", "fixturecli.checked"), "utf-8")).toBe("0.0.0\n");
     expect(await run()).toEqual({ exitCode: 0, stdout: "", stderr: "" });
   }, 120_000);
 });

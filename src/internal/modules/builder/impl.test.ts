@@ -1,23 +1,32 @@
-import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { BunFileSystem } from "@effect/platform-bun";
 import { Effect, Layer, Option, Result, Schema, pipe } from "effect";
 import { effunct } from "effective-modules";
 import { libraryModules } from "../index";
 import { DaemonImpl } from "../daemon/impl";
 import { GitImpl } from "../git/impl";
+import type { Remote } from "../git/interface";
 import { OSPlatformImpl } from "../os-platform/impl";
+import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";
+import type { CompileExecutableInput } from "../os-platform/interface";
 import { PackageImpl } from "../package/impl";
 import { BuilderImpl } from "./impl";
-import { PackageJsonSchema, REQUIRED_SCRIPTS } from "../../public/manifest";
+import { PackageJsonSchema, REQUIRED_SCRIPTS, type PackageJson } from "../../public/manifest";
+
+// Tests here start several processes, which on a busy machine wait for a core longer than Bun's default 5 seconds.
+setDefaultTimeout(60_000);
+
+const scratch = mkdtempSync(join(tmpdir(), "builder-test-"));
+afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 const CLI_FIXTURE = join(import.meta.dir, "..", "shell-completion", "fixture-cli.ts");
 
 describe.skipIf(process.platform === "win32")("finding the commands built with Cli", () => {
   test("asks each entrypoint, counts only the one speaking this protocol, and never runs a daemon", async () => {
-    const root = mkdtempSync(join(tmpdir(), "completion-probe-"));
+    const root = mkdtempSync(join(scratch, "completion-probe-"));
     mkdirSync(join(root, "src", "entrypoints"), { recursive: true });
     mkdirSync(join(root, "src", "daemons"), { recursive: true });
     writeFileSync(join(root, "src", "entrypoints", "built-with-cli.ts"), `import ${JSON.stringify(CLI_FIXTURE)};\n`);
@@ -46,7 +55,9 @@ test("a process still running at its timeout is stopped with a nonzero exit", as
   const started = Date.now();
   const result = await Effect.runPromise(pipe(
     effunct(function* () {
-      return yield* (yield* libraryModules.OSPlatform).spawnProcess({ command: "sleep", args: ["10"], timeoutMs: 300 });
+      return yield* (yield* libraryModules.OSPlatform).spawnProcess({
+        ...SPAWN_PROCESS_DEFAULTS, command: "sleep", args: ["10"], maybeTimeoutMs: Option.some(300),
+      });
     })(),
     Effect.provide(OSPlatformImpl.Layer),
   ));
@@ -54,36 +65,180 @@ test("a process still running at its timeout is stopped with a nonzero exit", as
   expect(Date.now() - started).toBeLessThan(5_000);
 });
 
-describe("copying jive.library.copy into the base package", () => {
-  const manifest = (copy: ReadonlyArray<string>) => Schema.decodeUnknownSync(PackageJsonSchema)({
+/** A manifest with none of the optional fields, and whatever `fields` and `library` say on top. */
+const manifestWith = (input: { readonly fields: object; readonly library: { readonly daemons: ReadonlyArray<string>; readonly copy: ReadonlyArray<string> } }) =>
+  Schema.decodeUnknownSync(PackageJsonSchema)({
     $schema: "./package.schema.json",
     name: "@acme/docs-only",
     version: "1.2.3",
     license: "MIT",
     scripts: Object.fromEntries(REQUIRED_SCRIPTS.map((script) => [script, "x"])),
+    ...input.fields,
     jive: {
       cicd: { deploy: { verb: "Publish", branches: {}, previews: false, sequentially: true }, runsOnPullRequests: false, runsOn: "ubuntu-latest" },
-      library: { daemons: [], copy, provisionWithJive: null },
+      library: { ...input.library, provisionWithJive: { serverUrl: "https://api.jive.sh" } },
     },
   });
 
-  const build = (root: string, copy: ReadonlyArray<string>) => Effect.runPromise(pipe(
-    effunct(function* () { return yield* (yield* libraryModules.Builder).build({ localOnly: true }); })(),
-    Effect.result,
-    Effect.provide(pipe(
-      BuilderImpl.Layer,
-      Layer.provideMerge(Layer.mergeAll(
-        GitImpl.mockLayer({ *getRemoteOrigin() { return Option.none(); } }),
-        PackageImpl.mockLayer({ *load() { return manifest(copy); } }),
-        DaemonImpl.mockLayer({ *discoverNames() { return []; } }),
-        OSPlatformImpl.mockLayer({ *getCurrentDirectory() { return root; }, *getCurrentPlatform() { return { os: "linux", cpu: "x64" }; } }),
-      )),
-      Layer.provideMerge(BunFileSystem.layer),
+/**
+ * Builds the package at `root` for this machine as linux-x64, with the compiler replaced by one that keeps the source of
+ * the program it is given, as deep in the package's folder as it was, so its imports still resolve.
+ */
+const keptProgram = (root: string) => join(root, "kept", "program", "multi-call.ts");
+const buildWith = (input: { readonly root: string; readonly manifest: PackageJson; readonly maybeRemote: Option.Option<Remote> }) => Effect.runPromise(pipe(
+  effunct(function* () { return yield* (yield* libraryModules.Builder).build({ localOnly: true }); })(),
+  Effect.result,
+  Effect.provide(pipe(
+    BuilderImpl.Layer,
+    Layer.provideMerge(Layer.mergeAll(
+      GitImpl.mockLayer({ *getRemoteOrigin() { return input.maybeRemote; } }),
+      PackageImpl.mockLayer({ *load() { return input.manifest; } }),
+      DaemonImpl.mockLayer({ *discoverNames() { return input.manifest.jive.library.daemons; } }),
+      OSPlatformImpl.mockLayer({
+        *getCurrentDirectory() { return input.root; },
+        *getCurrentPlatform() { return { os: "linux", cpu: "x64" }; },
+        *spawnProcess() { return { exitCode: 0, stdout: "not the protocol", stderr: "" }; },
+        *compileExecutable({ entrypoint, outfile }: CompileExecutableInput) {
+          mkdirSync(dirname(keptProgram(input.root)), { recursive: true });
+          copyFileSync(entrypoint, keptProgram(input.root));
+          writeFileSync(outfile, "");
+        },
+      }),
     )),
-  ));
+    Layer.provideMerge(BunFileSystem.layer),
+  )),
+));
+
+describe("building a package with commands", () => {
+  /** A package with a command and a daemon, each of which prints its own name. */
+  const makeCommands = () => {
+    const root = mkdtempSync(join(scratch, "commands-"));
+    for (const file of ["entrypoints/widget", "daemons/watcher"]) {
+      mkdirSync(join(root, "src", file, ".."), { recursive: true });
+      writeFileSync(join(root, "src", `${file}.ts`), `console.log(${JSON.stringify(`ran ${file}`)}, process.argv.slice(2).join());\n`);
+    }
+    return root;
+  };
+  const library = { daemons: ["watcher"], copy: [] };
+  const manifestFile = (root: string, folder: string) => readFileSync(join(root, "dist", folder, "package.json"), "utf8");
+
+  test("writes a manifest with exactly the fields the package has, in the order npm shows them", async () => {
+    const root = makeCommands();
+    const manifest = manifestWith({
+      library,
+      fields: {
+        name: "@acme/widget", description: "A widget.", type: "module", dependencies: { a: "^1.0.0" }, peerDependencies: { b: "2" },
+        peerDependenciesMeta: { b: { optional: true } }, publishConfig: { access: "public" },
+      },
+    });
+    const maybeRemote = Option.some({ owner: "acme", repo: "widget", packageJsonUrl: "git+https://github.com/acme/widget.git" });
+    expect(Result.isSuccess(await buildWith({ root, manifest, maybeRemote }))).toBe(true);
+    expect(manifestFile(root, "base")).toBe(`{
+  "name": "@acme/widget",
+  "version": "1.2.3-local",
+  "license": "MIT",
+  "type": "module",
+  "description": "A widget.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/acme/widget.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "bin",
+    "postinstall.cjs"
+  ],
+  "scripts": {
+    "postinstall": "node ./postinstall.cjs"
+  },
+  "bin": {
+    "watcher": "./bin/watcher",
+    "widget": "./bin/widget"
+  },
+  "optionalDependencies": {
+    "@acme/widget-linux-x64": "1.2.3-local-linux-x64"
+  },
+  "jive": {
+    "daemons": [
+      "watcher"
+    ],
+    "completionCommands": []
+  },
+  "dependencies": {
+    "a": "^1.0.0"
+  },
+  "peerDependencies": {
+    "b": "2"
+  },
+  "peerDependenciesMeta": {
+    "b": {
+      "optional": true
+    }
+  }
+}
+`);
+    expect(manifestFile(root, "linux-x64")).toBe(`{
+  "name": "@acme/widget",
+  "version": "1.2.3-local-linux-x64",
+  "type": "module",
+  "license": "MIT",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "multi-call-binary"
+  ],
+  "description": "A widget.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/acme/widget.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
+`);
+  });
+
+  test("leaves out of the manifest what the package doesn't say", async () => {
+    const root = makeCommands();
+    expect(Result.isSuccess(await buildWith({ root, manifest: manifestWith({ library, fields: {} }), maybeRemote: Option.none() }))).toBe(true);
+    const Manifest = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
+    expect(Object.keys(Schema.decodeUnknownSync(Manifest)(manifestFile(root, "base")))).toEqual([
+      "name", "version", "license", "type", "files", "scripts", "bin", "optionalDependencies", "jive",
+    ]);
+  });
+
+  test("compiles one program that runs the command it is called as, and refuses any other name", async () => {
+    const root = makeCommands();
+    expect(Result.isSuccess(await buildWith({ root, manifest: manifestWith({ library, fields: {} }), maybeRemote: Option.none() }))).toBe(true);
+    const callAs = (argv0: string) => {
+      const { exitCode, stdout, stderr } = Bun.spawnSync({ cmd: [process.execPath, keptProgram(root), "one", "two"], argv0, cwd: root });
+      return { exitCode, stdout: stdout.toString(), stderr: stderr.toString() };
+    };
+    expect(callAs("widget")).toEqual({ exitCode: 0, stdout: "ran entrypoints/widget one,two\n", stderr: "" });
+    expect(callAs("/anywhere/bin/watcher")).toEqual({ exitCode: 0, stdout: "ran daemons/watcher one,two\n", stderr: "" });
+    expect(callAs("toString")).toEqual({
+      exitCode: 1, stdout: "", stderr: 'Unknown @acme/docs-only command "toString". Expected one of: watcher, widget\n',
+    });
+  });
+});
+
+describe("copying jive.library.copy into the base package", () => {
+  const build = (root: string, copy: ReadonlyArray<string>) =>
+    buildWith({ root, manifest: manifestWith({ fields: {}, library: { daemons: [], copy } }), maybeRemote: Option.none() });
+  const Published = Schema.fromJsonString(Schema.Struct({
+    files: Schema.Array(Schema.String), exports: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.String)),
+  }));
+  const publishedBy = (root: string) => Schema.decodeUnknownSync(Published)(readFileSync(join(root, "dist", "base", "package.json"), "utf8"));
 
   const makePackage = () => {
-    const root = mkdtempSync(join(tmpdir(), "jive-copy-build-"));
+    const root = mkdtempSync(join(scratch, "copy-"));
     for (const file of ["README.md", "LICENSE", "tsconfig.json", "docs/guide.md", "docs/images/logo.svg"]) {
       mkdirSync(join(root, file, ".."), { recursive: true });
       writeFileSync(join(root, file), `contents of ${file}\n`);
@@ -99,13 +254,14 @@ describe("copying jive.library.copy into the base package", () => {
     for (const file of ["README.md", "LICENSE", "tsconfig.json", "docs/guide.md", "docs/images/logo.svg"]) {
       expect({ file, text: readFileSync(join(base, file), "utf8") }).toEqual({ file, text: `contents of ${file}\n` });
     }
-    const published = JSON.parse(readFileSync(join(base, "package.json"), "utf8"));
-    expect(published.files).toEqual(["README.md", "LICENSE", "tsconfig.json", "docs"]);
-    expect(published.exports).toEqual({
-      "./README.md": "./README.md",
-      "./LICENSE": "./LICENSE",
-      "./tsconfig.json": "./tsconfig.json",
-      "./docs/*": "./docs/*",
+    expect(publishedBy(root)).toEqual({
+      files: ["README.md", "LICENSE", "tsconfig.json", "docs"],
+      exports: Option.some({
+        "./README.md": "./README.md",
+        "./LICENSE": "./LICENSE",
+        "./tsconfig.json": "./tsconfig.json",
+        "./docs/*": "./docs/*",
+      }),
     });
   });
 
@@ -113,16 +269,15 @@ describe("copying jive.library.copy into the base package", () => {
     const root = makePackage();
     const result = await build(root, []);
     expect(Result.isSuccess(result)).toBe(true);
-    const published = JSON.parse(readFileSync(join(root, "dist", "base", "package.json"), "utf8"));
-    expect({ files: published.files, exports: published.exports }).toEqual({ files: [], exports: undefined });
+    expect(publishedBy(root)).toEqual({ files: [], exports: Option.none() });
     expect(existsSync(join(root, "dist", "base", "README.md"))).toBe(false);
   });
 
   test("fails, building nothing, on a reserved or missing entry", async () => {
     const root = makePackage();
     const result = await build(root, ["package.json", "CHANGELOG.md"]);
-    expect(Result.isFailure(result) ? result.failure : "").toContain('"package.json" is reserved');
-    expect(Result.isFailure(result) ? result.failure : "").toContain('"CHANGELOG.md" does not exist in the package');
+    expect(Option.getOrThrow(Result.getFailure(result))).toContain('"package.json" is reserved');
+    expect(Option.getOrThrow(Result.getFailure(result))).toContain('"CHANGELOG.md" does not exist in the package');
     expect(existsSync(join(root, "dist"))).toBe(false);
   });
 
@@ -133,7 +288,8 @@ describe("copying jive.library.copy into the base package", () => {
     writeFileSync(join(root, "tsconfig.json"), `{ "extends": "jive-abstract-library/tsconfig.json" }\n`);
     mkdirSync(join(root, "src"), { recursive: true });
     writeFileSync(join(root, "src", "index.ts"), "export const answer = 42;\n");
-    await build(root, []);
+    expect(await build(root, [])).toEqual(Result.fail("TypeScript is required to emit library source. Install typescript as a devDependency."));
+    expect(existsSync(join(root, "dist", "build-temp"))).toBe(false);
     expect(readFileSync(join(root, "tsconfig.json"), "utf8")).toBe(`{ "extends": "jive-abstract-library/tsconfig.json" }\n`);
   });
 });

@@ -1,6 +1,8 @@
-import { Effect } from "effect";
+import { Effect, Option } from "effect";
 import { implementing, type EffectGen } from "effective-modules";
+import { environmentVariable } from "../../common/environment";
 import { libraryModules } from "../index";
+import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";
 import type { IJiveServer, ProvisionPackageInput } from "./interface";
 
 /** The jive CLI the deploy runs, by exact version so a release of jive never changes a deploy by itself. */
@@ -10,7 +12,7 @@ export const JIVE_CLI_PACKAGE = "@jive-sh/jive@0.26.0";
 const PACKAGE_REGISTRY_KIND = "connector-package-registry";
 
 /** Explicit opt-in for a package whose publishing wrapper supplies no provisioning configuration. */
-export const organizationNpmOptIn = (): boolean => process.env["JIVE_PROVISION_NPM"] === "organization";
+export const organizationNpmOptIn = (): boolean => Option.contains(environmentVariable("JIVE_PROVISION_NPM"), "organization");
 
 /**
  * Makes sure the package exists and the job can publish it. The CLI requests the GitHub Actions
@@ -29,6 +31,7 @@ export class JiveCliProvisioningImpl extends implementing(libraryModules.JiveSer
 
   private *jive(args: ReadonlyArray<string>, purpose: string): EffectGen<void, string> {
     const { exitCode } = yield* this.dependencies.OSPlatform.spawnProcess({
+      ...SPAWN_PROCESS_DEFAULTS,
       command: "bun",
       args: ["x", JIVE_CLI_PACKAGE, ...args],
       stdout: "inherit",

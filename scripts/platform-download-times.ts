@@ -6,11 +6,12 @@
  *
  *   bun run platform-download-times > times.md
  */
-import { Console, Effect, Logger, Option, Result, Schema, pipe } from "effect";
+import { Array as Arr, Console, Effect, Logger, Option, Result, Schema, pipe } from "effect";
 import { effunct, type EffectGen } from "effective-modules";
 import { stderrLogger } from "../src/internal/common/logger";
 import { libraryModules, type LibraryModules } from "../src/internal/modules";
 import { OSPlatformImpl } from "../src/internal/modules/os-platform/impl";
+import { SPAWN_PROCESS_DEFAULTS } from "../src/internal/modules/os-platform/interface";
 import { parseReleaseDownloadTimes, type ReleaseDownloadTimes } from "../src/internal/modules/deployer/download-times";
 import libraryManifest from "../package.json";
 
@@ -35,11 +36,11 @@ const Jobs = Schema.Struct({
     steps: Schema.Array(Schema.Struct({ name: Schema.String, conclusion: Schema.String })),
   })),
 });
-const Dependencies = Schema.optionalKey(Schema.Record(Schema.String, Schema.String));
-const Manifest = Schema.Struct({ name: Schema.optionalKey(Schema.String), dependencies: Dependencies, devDependencies: Dependencies });
+const Dependencies = Schema.Record(Schema.String, Schema.String).pipe(Schema.withDecodingDefaultKey(Effect.succeed({})));
+const Manifest = Schema.Struct({ name: Schema.OptionFromOptionalKey(Schema.String), dependencies: Dependencies, devDependencies: Dependencies });
 
 function* gh(args: ReadonlyArray<string>): EffectGen<Result.Result<string, string>, string, LibraryModules.OSPlatform> {
-  const { exitCode, stdout, stderr } = yield* (yield* libraryModules.OSPlatform).spawnProcess({ command: "gh", args });
+  const { exitCode, stdout, stderr } = yield* (yield* libraryModules.OSPlatform).spawnProcess({ ...SPAWN_PROCESS_DEFAULTS, command: "gh", args });
   return exitCode === 0 ? Result.succeed(stdout) : Result.fail(`gh ${args.join(" ")} exited ${exitCode}: ${stderr.trim()}`);
 }
 
@@ -59,16 +60,20 @@ function* owners(): EffectGen<ReadonlyArray<string>, string, LibraryModules.OSPl
   return [user.login, ...orgs.map((org) => org.login)];
 }
 
-/** Whether the repository is jive-abstract-library itself or its root package.json depends on it. */
+/**
+ * Whether the repository is jive-abstract-library itself or its root package.json depends on it. One with no package.json
+ * doesn't; one whose package.json can't be read as one is left out with a warning.
+ */
 function* buildsWithLibrary(repository: string): EffectGen<boolean, string, LibraryModules.OSPlatform> {
   const output = yield* gh(["api", `repos/${repository}/contents/package.json`, "-H", "Accept: application/vnd.github.raw+json"]);
-  if (Result.isFailure(output)) return false;
+  if (Result.isFailure(output)) return /\bHTTP 404\b/.test(output.failure) ? false : yield* Effect.fail(output.failure);
   const decoded = yield* Effect.result(Schema.decodeUnknownEffect(Schema.fromJsonString(Manifest))(output.success));
-  if (Result.isFailure(decoded)) return false;
-  const manifest = decoded.success;
-  return manifest.name === libraryManifest.name
-    || manifest.dependencies?.[libraryManifest.name] !== undefined
-    || manifest.devDependencies?.[libraryManifest.name] !== undefined;
+  if (Result.isFailure(decoded)) {
+    yield* Effect.logWarning(`Leaving out ${repository}, whose package.json can't be read: ${decoded.failure.message}`);
+    return false;
+  }
+  const { name, dependencies, devDependencies } = decoded.success;
+  return Option.contains(name, libraryManifest.name) || libraryManifest.name in dependencies || libraryManifest.name in devDependencies;
 }
 
 /**
@@ -85,34 +90,38 @@ function* releasesInRun(repository: string, run: typeof Run.Type): EffectGen<Rea
       yield* Effect.logWarning(`Skipping ${job.name} of ${run.url}: ${output.failure}`);
       continue;
     }
-    // Each line is `<job>\t<step>\t<timestamp> <message>`.
-    const messages = output.success.split("\n").flatMap((line) => {
-      const stamped = line.replace(/\r$/, "").split("\t")[2];
-      return stamped === undefined ? [] : [stamped.slice(stamped.indexOf(" ") + 1)];
-    });
+    const messages = Arr.getSomes(output.success.split("\n").map(messageOf));
     releases.push(...parseReleaseDownloadTimes(messages).map((release) => ({ repository, runUrl: run.url, createdAt: run.createdAt, release })));
   }
   return releases;
 }
 
-function median(sorted: ReadonlyArray<number>): number {
-  const middle = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1 ? sorted[middle] as number : ((sorted[middle - 1] as number) + (sorted[middle] as number)) / 2;
+/** What a job log's line says, `<job>\t<step>\t<timestamp> <message>`; none for a line that isn't one. */
+const messageOf = (line: string): Option.Option<string> =>
+  Option.map(Arr.get(line.replace(/\r$/, "").split("\t"), 2), (stamped) => stamped.slice(stamped.indexOf(" ") + 1));
+
+/** The middle time, or the mean of the two in the middle. */
+function median(sorted: Arr.NonEmptyReadonlyArray<number>): number {
+  const middle = sorted.slice(Math.ceil(sorted.length / 2) - 1, Math.floor(sorted.length / 2) + 1);
+  return middle.reduce((sum, seconds) => sum + seconds, 0) / middle.length;
 }
 
 function markdown(runs: ReadonlyArray<ReleaseRun>): string {
   const platforms = [...new Set(runs.flatMap((run) => run.release.downloads.map((d) => d.platform)))].sort();
   const secondsOf = (run: ReleaseRun, platform: string) =>
-    Option.fromUndefinedOr(run.release.downloads.find((d) => d.platform === platform)?.seconds);
+    Option.map(Arr.findFirst(run.release.downloads, (d) => d.platform === platform), ({ seconds }) => seconds);
   const releaseRows = [...runs].sort((a, b) => a.createdAt.localeCompare(b.createdAt)).map((run) => [
     run.createdAt.slice(0, 16).replace("T", " "),
     run.repository,
     `[${run.release.packageName}@${run.release.version}](${run.runUrl})`,
     ...platforms.map((platform) => Option.match(secondsOf(run, platform), { onNone: () => "", onSome: (s) => `${s}s` })),
   ]);
-  const spreadRows = platforms.map((platform) => {
+  const spreadRows = platforms.flatMap((platform) => {
     const times = runs.flatMap((run) => Option.toArray(secondsOf(run, platform))).sort((a, b) => a - b);
-    return [platform, String(times.length), `${times[0]}s`, `${median(times)}s`, `${times[times.length - 1]}s`, times.join(", ")];
+    // A platform is listed because some run timed it.
+    return Arr.isReadonlyArrayNonEmpty(times)
+      ? [[platform, String(times.length), `${Arr.headNonEmpty(times)}s`, `${median(times)}s`, `${Arr.lastNonEmpty(times)}s`, times.join(", ")]]
+      : [];
   });
   const table = (header: ReadonlyArray<string>, rows: ReadonlyArray<ReadonlyArray<string>>) =>
     [header, header.map(() => "---"), ...rows].map((cells) => `| ${cells.join(" | ")} |`).join("\n");

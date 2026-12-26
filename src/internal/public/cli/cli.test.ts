@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Context, Data, Effect, Exit, Layer, Option, Sink, Stdio, pipe } from "effect";
+import { Array as Arr, Context, Data, Effect, Exit, Layer, Option, Sink, Stdio, pipe } from "effect";
 import { TestConsole } from "effect/testing";
 import * as Cli from "./index";
 import { completionScript } from "../../modules/shell-completion/scripts";
@@ -36,12 +36,13 @@ const jive = Cli.make("jive", {
     description: "Clone a repo into the workspace",
     *choices() { return yield* (yield* Repos).orgs(); },
     next: (org) => Cli.choose({
+      description: `A repo of ${org}`,
       *choices() { return yield* (yield* Repos).repos(org); },
       next: (repo) => Cli.command({
         description: `Clone ${org}/${repo}`,
         flags: {
           shallow: Cli.flag.boolean({ description: "Clone without history" }),
-          branch: Cli.flag.string({
+          branch: Cli.flag.stringWithChoices({
             description: "Branch to check out",
             *choices() { return yield* (yield* Repos).branches(org, repo); },
           }),
@@ -55,30 +56,49 @@ const jive = Cli.make("jive", {
     }),
   }),
   provision: {
-    package: Cli.command({ *run() {} }),
+    package: Cli.command({ description: "Provision a package", flags: {}, *run() {} }),
   },
   make: Cli.passThroughCommand({
     description: "Make something of a kind",
     *run() {},
-    *complete({ typed, current }) {
+    maybeComplete: Option.some(function* ({ typed, current }) {
       if (typed.length === 0) return yield* (yield* Repos).orgs();
-      if (typed[0] === "offline") return yield* Effect.die(new Error("no kinds"));
+      if (Option.contains(Arr.head(typed), "offline")) return yield* Effect.die(new Error("no kinds"));
       return current.startsWith("--") ? ["--name", "--license"] : ["MIT", "Apache-2.0"];
-    },
+    }),
   }),
   ssh: Cli.passThroughCommand({
     description: "Run ssh with these words",
     *run({ args }) { yield* (yield* Repos).load({ org: "ssh", repo: JSON.stringify(args), shallow: false, branch: Option.none() }); },
+    maybeComplete: Option.none(),
   }),
 });
 
 // The types the tree infers, exactly (an `any` would pass a plain assignment): `run`'s failures, and every
 // service the tree's generators yield.
 type Equals<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
-type Ran = ReturnType<typeof Cli.run<Cli.Errors<typeof jive>, Cli.Services<typeof jive>>>;
-const errorsAreExact: Equals<Ran extends Effect.Effect<any, infer E, any> ? E : never, CloneError | Cli.CliError> = true;
-const servicesAreExact: Equals<Ran extends Effect.Effect<any, any, infer R> ? R : never, Repos | Stdio.Stdio> = true;
-void [errorsAreExact, servicesAreExact];
+type Ran<C extends Cli.Cli<unknown, unknown>> = ReturnType<typeof Cli.run<Cli.Errors<C>, Cli.Services<C>>>;
+type ErrorsOf<Ran> = Ran extends Effect.Effect<unknown, infer E, unknown> ? E : never;
+type ServicesOf<Ran> = Ran extends Effect.Effect<unknown, unknown, infer R> ? R : never;
+
+/** An author's own helper, which takes what comes after a choice from its caller, as jive's does. */
+const orgChoice = <E, R>(next: (org: string) => Cli.Node<E, R>) => Cli.choose({ description: "An org", *choices() { return yield* (yield* Repos).orgs(); }, next });
+const loadsThroughHelper = () => Cli.make("through-helper", {
+  load: orgChoice((org) => Cli.command({ description: `Load from ${org}`, flags: {}, *run() { yield* (yield* Repos).load({ org, repo: "x", shallow: false, branch: Option.none() }); } })),
+  nested: { list: Cli.command({ description: "List", flags: {}, *run() {} }) },
+});
+type ThroughHelper = ReturnType<typeof loadsThroughHelper>;
+
+test("a tree's errors and services are exact, through an author's own helpers too", () => {
+  const exact: {
+    readonly errors: Equals<ErrorsOf<Ran<typeof jive>>, CloneError | Cli.CliError>;
+    readonly services: Equals<ServicesOf<Ran<typeof jive>>, Repos | Stdio.Stdio>;
+    readonly helperErrors: Equals<ErrorsOf<Ran<ThroughHelper>>, CloneError | Cli.CliError>;
+    readonly helperServices: Equals<ServicesOf<Ran<ThroughHelper>>, Repos | Stdio.Stdio>;
+  } = { errors: true, services: true, helperErrors: true, helperServices: true };
+  expect(Object.values(exact)).toEqual([true, true, true, true]);
+  expect(Object.keys(loadsThroughHelper().commands)).toEqual(["load", "nested"]);
+});
 
 interface Outcome {
   readonly stdout: string;
@@ -233,6 +253,8 @@ describe("help and version", () => {
     expect((await invoke(["load", "jive-sh", "--help"])).stdout).toBe([
       "Usage: jive load jive-sh <choice>",
       "",
+      "A repo of jive-sh",
+      "",
       "Choices:",
       "  jive",
       "  jive-abstract-library",
@@ -276,7 +298,7 @@ describe("Tab completion (--compgen)", () => {
   test("offers a group's subcommands with their descriptions", async () => {
     expect((await completes("")).lines).toEqual(["load\tClone a repo into the workspace", "make\tMake something of a kind", "provision", "ssh\tRun ssh with these words"]);
     expect((await completes("pro")).lines).toEqual(["provision"]);
-    expect((await completes("provision", "")).lines).toEqual(["package"]);
+    expect((await completes("provision", "")).lines).toEqual(["package\tProvision a package"]);
   });
 
   test("runs a choice's choices for the word being completed", async () => {
@@ -317,7 +339,11 @@ describe("Tab completion (--compgen)", () => {
 
   test("logs nothing while listing, since a logger may share stdout with the candidates", async () => {
     const noisy = Cli.make("noisy", {
-      pick: Cli.choose({ *choices() { yield* Effect.log("listing"); return ["x"]; }, next: () => Cli.command({ *run() {} }) }),
+      pick: Cli.choose({
+        description: "Pick one",
+        *choices() { yield* Effect.log("listing"); return ["x"]; },
+        next: () => Cli.command({ description: "Take it", flags: {}, *run() {} }),
+      }),
     });
     const stdout: Array<string> = [];
     const logged = await Effect.runPromise(pipe(
@@ -378,7 +404,7 @@ describe("the hidden flags shells, launchers and builds call", () => {
 });
 
 test("a flag named help is a mistake in the CLI, not in what was typed", async () => {
-  const wrong = Cli.make("wrong", { go: Cli.command({ flags: { help: Cli.flag.boolean() }, *run() {} }) });
+  const wrong = Cli.make("wrong", { go: Cli.command({ description: "Go", flags: { help: Cli.flag.boolean({ description: "Help" }) }, *run() {} }) });
   const exit = await Effect.runPromise(pipe(
     Cli.run(wrong, { version: "0" }),
     Effect.provide(Stdio.layerTest({ args: Effect.succeed(["go"]) })),

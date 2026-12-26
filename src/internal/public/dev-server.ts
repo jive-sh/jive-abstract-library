@@ -1,4 +1,4 @@
-import { Effect, FileSystem, Logger, Schema, Stream, pipe } from "effect";
+import { Effect, FileSystem, Logger, Option, Schema, Stream, pipe } from "effect";
 import { effunct, type EffectGen } from "effective-modules";
 import { resolve } from "node:path";
 import { layerLive } from "../common/layer";
@@ -39,13 +39,13 @@ export interface DevServerConfig {
    */
   readonly genPackageJsonSchema: PackageJsonSchemaGenerator;
   /**
-   * Paths relative to the package root whose contents, when they change, mean the schema may have changed.
-   * Directories are watched recursively, and a path that does not exist yet is watched once it appears.
+   * Paths relative to the package root whose contents, when they change, mean the schema may have changed; none is `src`
+   * and `package.json`. Directories are watched recursively, and a path that does not exist yet is watched once it appears.
    */
-  readonly watchPaths?: ReadonlyArray<string>;
+  readonly maybeWatchPaths: Option.Option<ReadonlyArray<string>>;
 }
 
-const DEFAULT_WATCH_PATHS = [SOURCE_DIR, PACKAGE_JSON_FILE] as const;
+const DEFAULT_WATCH_PATHS: ReadonlyArray<string> = [SOURCE_DIR, PACKAGE_JSON_FILE];
 const DEBOUNCE = "250 millis";
 
 /** Where an abstract's generator reads the `library` block's narrowing from. */
@@ -101,7 +101,7 @@ export async function runDevServer(config: DevServerConfig): Promise<never> {
 
 function* devServer(config: DevServerConfig): EffectGen<void, string, LibraryModules | FileSystem.FileSystem> {
   const rootDir = yield* packageRootDir;
-  const watchPaths = config.watchPaths ?? DEFAULT_WATCH_PATHS;
+  const watchPaths = Option.getOrElse(config.maybeWatchPaths, () => DEFAULT_WATCH_PATHS);
 
   yield* Effect.log(`Watching ${rootDir} (${watchPaths.join(", ")})`);
   yield* regenerate(rootDir, config);

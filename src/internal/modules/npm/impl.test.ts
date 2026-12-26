@@ -1,190 +1,290 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Effect, Layer, Option, Result, pipe } from "effect";
+import { Array as Arr, Effect, Layer, Logger, Option, Result, pipe } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { FetchHttpClient } from "effect/http";
-import { effunct } from "effective-modules";
+import { effunct, type EffectGen } from "effective-modules";
 import { libraryModules } from "../index";
+import { currentEnvironment } from "../../common/environment";
 import { OSPlatformImpl } from "../os-platform/impl";
-import type { SpawnProcessInput } from "../os-platform/interface";
+import type { ProcessResult, SpawnProcessInput } from "../os-platform/interface";
 import { NpmImpl } from "./impl";
-import { Availability } from "./interface";
+import { Availability, type INpm } from "./interface";
 
 const SPEC = "@test/demo@1.0.0-latest-linux-x64";
+const REGISTRY = "https://registry.example/";
+
+const scratch = mkdtempSync(join(tmpdir(), "npm-test-"));
+
+/** Root can delete everything, whatever a folder's mode says. */
+const isRoot = Option.exists(Option.fromUndefinedOr(process.getuid), (getuid) => getuid() === 0);
+
+/** What a command is given for `flag`. */
+const valueOf = (args: ReadonlyArray<string>, flag: string): Option.Option<string> =>
+  Option.flatMap(Arr.findFirstIndex(args, (arg) => arg === flag), (at) => Arr.get(args, at + 1));
+
+/** Keeps every line logged. */
+function capturedLogs() {
+  const logs: Array<string> = [];
+  return { logs, layer: Logger.layer([Logger.make(({ logLevel, message }) => { logs.push(`${logLevel}: ${String(message)}`); })]) };
+}
 
 /** A tarball host answering every request with `status`. */
-const host = (status: number) => Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(null, { status }) });
+const host = (status: number) => Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("", { status }) });
 const missing = host(404);
 const served = host(200);
 afterAll(() => {
   missing.stop(true);
   served.stop(true);
+  rmSync(scratch, { recursive: true, force: true });
 });
 
-/** Asks for `SPEC`'s availability with `npm view` answering `exitCode` and `stdout`; returns it and npm's arguments. */
-async function availability(input: { exitCode: number; stdout: string; registry?: string }) {
-  const argv: string[] = [];
+/** Runs `use` on the Npm module with every npm command answered by `answer`; returns its outcome and npm's arguments. */
+async function withNpm<A>(answer: ProcessResult, use: (npm: INpm) => EffectGen<A, string>) {
+  const argv: Array<string> = [];
   const osPlatform = OSPlatformImpl.mockLayer({
-    *spawnProcess(spawn: SpawnProcessInput) {
-      argv.push(spawn.command, ...(spawn.args ?? []));
-      return { exitCode: input.exitCode, stdout: input.stdout, stderr: input.exitCode === 0 ? "" : "npm error code E404" };
+    *spawnProcess({ command, args }: SpawnProcessInput) {
+      argv.push(command, ...args);
+      return answer;
     },
   });
   const result = await Effect.runPromise(pipe(
-    effunct(function* () {
-      return yield* (yield* libraryModules.Npm).availability({ spec: SPEC, registry: Option.fromUndefinedOr(input.registry) });
-    })(),
-    Effect.provide(pipe(NpmImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer), Layer.provideMerge(FetchHttpClient.layer))),
-  ));
-  return { result, argv };
-}
-
-describe("availability", () => {
-  test("is not yet while the registry does not list the version", async () => {
-    const { result } = await availability({ exitCode: 1, stdout: "" });
-    expect(result).toEqual(Availability.NotYet({ reason: "the registry does not list it yet" }));
-  });
-
-  test("is not yet while the listed tarball does not download", async () => {
-    const url = `http://127.0.0.1:${missing.port}/demo.tgz`;
-    const { result } = await availability({ exitCode: 0, stdout: JSON.stringify(url) });
-    expect(result).toEqual(Availability.NotYet({ reason: `the registry lists it, but ${url} answers 404` }));
-  });
-
-  test("is downloadable once the tarball downloads", async () => {
-    const url = `http://127.0.0.1:${served.port}/demo.tgz`;
-    const { result } = await availability({ exitCode: 0, stdout: JSON.stringify(url) });
-    expect(result).toEqual(Availability.Downloadable({ tarballUrl: url }));
-  });
-
-  test("asks the registry the package publishes to, or npm's configured one", async () => {
-    expect((await availability({ exitCode: 1, stdout: "", registry: "https://registry.example/" })).argv.slice(-2))
-      .toEqual(["--registry", "https://registry.example/"]);
-    expect((await availability({ exitCode: 1, stdout: "" })).argv).not.toContain("--registry");
-  });
-});
-
-/** Asks whether `SPEC` is published, with `npm view` answering `exitCode`, `stdout` and `stderr`; returns the outcome and npm's arguments. */
-async function versionExists(input: { exitCode: number; stdout: string; stderr: string; registry?: string }) {
-  const argv: string[] = [];
-  const osPlatform = OSPlatformImpl.mockLayer({
-    *spawnProcess(spawn: SpawnProcessInput) {
-      argv.push(spawn.command, ...(spawn.args ?? []));
-      return { exitCode: input.exitCode, stdout: input.stdout, stderr: input.stderr };
-    },
-  });
-  const result = await Effect.runPromise(pipe(
-    effunct(function* () {
-      return yield* (yield* libraryModules.Npm).versionExists({ spec: SPEC, registry: Option.fromUndefinedOr(input.registry) });
-    })(),
+    effunct(function* () { return yield* use(yield* libraryModules.Npm); })(),
     Effect.provide(pipe(NpmImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer), Layer.provideMerge(FetchHttpClient.layer))),
     Effect.result,
   ));
   return { result, argv };
 }
+const found = (stdout: string): ProcessResult => ({ exitCode: 0, stdout, stderr: "" });
+const failed = (stderr: string): ProcessResult => ({ exitCode: 1, stdout: "", stderr });
+const NOT_FOUND = failed("npm error code E404\nnpm error 404 No match found for version 1.0.0");
+const TIMED_OUT = failed("npm error code ETIMEDOUT");
+
+describe("availability", () => {
+  const availability = (answer: ProcessResult) => withNpm(answer, (npm) => npm.availability({ spec: SPEC, registry: Option.none() }));
+
+  test("is not yet while the registry does not list the version", async () => {
+    const { result } = await availability(NOT_FOUND);
+    expect(result).toEqual(Result.succeed(Availability.NotYet({ reason: "the registry does not list it yet" })));
+  });
+
+  test("is not yet while the listed tarball does not download", async () => {
+    const url = `${missing.url.origin}/demo.tgz`;
+    const { result } = await availability(found(JSON.stringify(url)));
+    expect(result).toEqual(Result.succeed(Availability.NotYet({ reason: `the registry lists it, but ${url} answers 404` })));
+  });
+
+  test("is downloadable once the tarball downloads", async () => {
+    const url = `${served.url.origin}/demo.tgz`;
+    const { result } = await availability(found(JSON.stringify(url)));
+    expect(result).toEqual(Result.succeed(Availability.Downloadable({ tarballUrl: url })));
+  });
+
+  test("asks the registry the package publishes to, or npm's configured one", async () => {
+    const custom = await withNpm(NOT_FOUND, (npm) => npm.availability({ spec: SPEC, registry: Option.some(REGISTRY) }));
+    expect(custom.argv.slice(-2)).toEqual(["--registry", REGISTRY]);
+    expect((await availability(NOT_FOUND)).argv).not.toContain("--registry");
+  });
+});
 
 describe("versionExists", () => {
+  const versionExists = (answer: ProcessResult) => withNpm(answer, (npm) => npm.versionExists({ spec: SPEC, registry: Option.none() }));
+
   test("is true when the registry lists the version", async () => {
-    const { result } = await versionExists({ exitCode: 0, stdout: '"1.0.0-latest-linux-x64"\n', stderr: "" });
+    const { result } = await versionExists(found('"1.0.0-latest-linux-x64"\n'));
     expect(result).toEqual(Result.succeed(true));
   });
 
   test("is false when the registry has the package but not the version, or no package at all", async () => {
-    for (const stderr of ["npm error code E404\nnpm error 404 No match found for version 1.0.0", "npm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/@test%2fdemo"]) {
-      expect((await versionExists({ exitCode: 1, stdout: "", stderr })).result).toEqual(Result.succeed(false));
+    for (const answer of [NOT_FOUND, failed("npm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/@test%2fdemo")]) {
+      expect((await versionExists(answer)).result).toEqual(Result.succeed(false));
     }
   });
 
   test("fails on any other npm error rather than guessing", async () => {
-    const { result } = await versionExists({ exitCode: 1, stdout: "", stderr: "npm error code ETIMEDOUT" });
+    const { result } = await versionExists(TIMED_OUT);
     expect(Result.isFailure(result) && result.failure).toBe(`npm view failed for ${SPEC}:\nnpm error code ETIMEDOUT`);
   });
 
   test("fails when npm succeeds without printing a version", async () => {
-    const { result } = await versionExists({ exitCode: 0, stdout: "", stderr: "" });
+    const { result } = await versionExists(found(""));
     expect(Result.isFailure(result)).toBe(true);
   });
 
   test("asks the registry the package publishes to, or npm's configured one", async () => {
-    expect((await versionExists({ exitCode: 1, stdout: "", stderr: "E404", registry: "https://registry.example/" })).argv.slice(-2))
-      .toEqual(["--registry", "https://registry.example/"]);
-    expect((await versionExists({ exitCode: 1, stdout: "", stderr: "E404" })).argv).not.toContain("--registry");
+    const custom = await withNpm(NOT_FOUND, (npm) => npm.versionExists({ spec: SPEC, registry: Option.some(REGISTRY) }));
+    expect(custom.argv.slice(-2)).toEqual(["--registry", REGISTRY]);
+    expect((await versionExists(NOT_FOUND)).argv).not.toContain("--registry");
   });
 });
 
 describe("planRelease", () => {
-  /** Plans publishing @test/demo@1.0.0 with `npm view` answering as `versionExists` does above. */
-  const planRelease = async (input: { exitCode: number; stdout: string; stderr: string }) => {
-    const osPlatform = OSPlatformImpl.mockLayer({
-      *spawnProcess() { return input; },
-    });
-    return Effect.runPromise(pipe(
-      effunct(function* () {
-        return yield* (yield* libraryModules.Npm).planRelease({ name: "@test/demo", version: "1.0.0", registry: Option.none() });
-      })(),
-      Effect.provide(pipe(NpmImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer), Layer.provideMerge(FetchHttpClient.layer))),
-      Effect.result,
-    ));
-  };
+  const planRelease = async (answer: ProcessResult) =>
+    (await withNpm(answer, (npm) => npm.planRelease({ name: "@test/demo", version: "1.0.0", registry: Option.none() }))).result;
 
   test("plans nothing when the registry already lists the version", async () => {
-    expect(await planRelease({ exitCode: 0, stdout: '"1.0.0"', stderr: "" })).toEqual(Result.succeed({ deploy: false }));
+    expect(await planRelease(found('"1.0.0"'))).toEqual(Result.succeed({ deploy: false }));
   });
 
   test("plans a deploy to the version's npm page when the registry does not list it", async () => {
-    expect(await planRelease({ exitCode: 1, stdout: "", stderr: "npm error code E404" }))
+    expect(await planRelease(NOT_FOUND))
       .toEqual(Result.succeed({ deploy: true, url: "https://www.npmjs.com/package/@test/demo/v/1.0.0" }));
   });
 
   test("fails when the registry cannot say", async () => {
-    expect(Result.isFailure(await planRelease({ exitCode: 1, stdout: "", stderr: "npm error code ETIMEDOUT" }))).toBe(true);
+    expect(Result.isFailure(await planRelease(TIMED_OUT))).toBe(true);
   });
 });
 
 describe("publishedIntegrity", () => {
-  /** Asks for `SPEC`'s integrity with `npm view` answering `exitCode`, `stdout` and `stderr`; returns the outcome and npm's arguments. */
-  const publishedIntegrity = async (input: { exitCode: number; stdout: string; stderr: string }) => {
-    const argv: string[] = [];
-    const osPlatform = OSPlatformImpl.mockLayer({
-      *spawnProcess(spawn: SpawnProcessInput) {
-        argv.push(spawn.command, ...(spawn.args ?? []));
-        return input;
-      },
-    });
-    const result = await Effect.runPromise(pipe(
-      effunct(function* () {
-        return yield* (yield* libraryModules.Npm).publishedIntegrity({ spec: SPEC, registry: Option.none() });
-      })(),
-      Effect.provide(pipe(NpmImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer), Layer.provideMerge(FetchHttpClient.layer))),
-      Effect.result,
-    ));
-    return { result, argv };
-  };
+  const publishedIntegrity = (answer: ProcessResult) => withNpm(answer, (npm) => npm.publishedIntegrity({ spec: SPEC, registry: Option.none() }));
 
   test("is the dist.integrity the registry lists for the version", async () => {
-    const { result, argv } = await publishedIntegrity({ exitCode: 0, stdout: '"sha512-abc=="\n', stderr: "" });
+    const { result, argv } = await publishedIntegrity(found('"sha512-abc=="\n'));
     expect(result).toEqual(Result.succeed(Option.some("sha512-abc==")));
     expect(argv).toContain("dist.integrity");
   });
 
   test("is none when the registry does not list the version", async () => {
-    const { result } = await publishedIntegrity({ exitCode: 1, stdout: "", stderr: "npm error code E404\nnpm error 404 No match found for version 1.0.0" });
+    const { result } = await publishedIntegrity(NOT_FOUND);
     expect(result).toEqual(Result.succeed(Option.none()));
   });
 
   test("fails on any other npm error rather than guessing", async () => {
-    const { result } = await publishedIntegrity({ exitCode: 1, stdout: "", stderr: "npm error code ETIMEDOUT" });
+    const { result } = await publishedIntegrity(TIMED_OUT);
     expect(Result.isFailure(result) && result.failure).toBe(`npm view failed for ${SPEC}:\nnpm error code ETIMEDOUT`);
   });
 });
 
+describe("ensureAvailable", () => {
+  const ensureAvailable = async (answer: ProcessResult) => (await withNpm(answer, (npm) => npm.ensureAvailable())).result;
+
+  test("is the version npm prints last, after what resolving it printed", async () => {
+    expect(await ensureAvailable(found("Resolving dependencies\n11.21.3\n"))).toEqual(Result.succeed("11.21.3"));
+  });
+
+  test("fails with what npm printed", async () => {
+    expect(await ensureAvailable(TIMED_OUT)).toEqual(Result.fail("Cannot resolve npm@^11.5.1:\nnpm error code ETIMEDOUT"));
+  });
+});
+
+describe("publish", () => {
+  const maybeOriginalToken = Option.fromUndefinedOr(process.env["NPM_TOKEN"]);
+  const setToken = (maybeToken: Option.Option<string>) => Option.match(maybeToken, {
+    onNone: () => { delete process.env["NPM_TOKEN"]; },
+    onSome: (token) => { process.env["NPM_TOKEN"] = token; },
+  });
+  afterEach(() => setToken(maybeOriginalToken));
+
+  /**
+   * Publishes with npm exiting `exitCode` after `meanwhile` is given the config file's path; returns the outcome, what was
+   * logged, npm's arguments, and the config file they name, as npm saw it.
+   */
+  async function publish(exitCode: number, meanwhile: (configPath: string) => void = () => {}) {
+    const { logs, layer } = capturedLogs();
+    const argv: Array<string> = [];
+    const configs: Array<{ readonly path: string; readonly text: string }> = [];
+    const osPlatform = OSPlatformImpl.mockLayer({
+      *spawnProcess({ args }: SpawnProcessInput) {
+        argv.push(...args);
+        for (const path of Option.toArray(valueOf(args, "--userconfig"))) {
+          configs.push({ path, text: readFileSync(path, "utf8") });
+          meanwhile(path);
+        }
+        return { exitCode, stdout: "", stderr: "" };
+      },
+    });
+    const result = await Effect.runPromise(pipe(
+      effunct(function* () { yield* (yield* libraryModules.Npm).publish({ tarballPath: "/demo.tgz", tag: "latest" }); })(),
+      Effect.provide(pipe(NpmImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer), Layer.provideMerge(FetchHttpClient.layer))),
+      Effect.provide(layer),
+      Effect.result,
+    ));
+    return { result, logs, argv, configs };
+  }
+  const ARGUMENTS = ["npm@^11.5.1", "publish", "/demo.tgz", "--tag", "latest", "--access", "public"];
+
+  test.each([
+    { name: "succeeds", exitCode: 0, failure: [] },
+    { name: "fails", exitCode: 1, failure: ["npm publish failed for /demo.tgz with exit code 1"] },
+  ])("gives npm the token in a file that is gone once it $name", async ({ exitCode, failure }) => {
+    setToken(Option.some("secret"));
+    const { result, argv, configs } = await publish(exitCode);
+    const { path, text } = Option.getOrThrow(Arr.head(configs));
+    expect(Option.toArray(Result.getFailure(result))).toEqual([...failure]);
+    expect(argv).toEqual([...ARGUMENTS, "--userconfig", path]);
+    expect(text).toBe("//registry.npmjs.org/:_authToken=secret\n");
+    expect(existsSync(path)).toBe(false);
+  });
+
+  test("says which file still holds the token when it can't delete it, and the release stands", async () => {
+    setToken(Option.some("secret"));
+    // A folder with something in it in the file's place, which deleting a file leaves alone.
+    const { result, logs, configs } = await publish(0, (path) => {
+      rmSync(path);
+      mkdirSync(join(path, "in-it"), { recursive: true });
+    });
+    const { path } = Option.getOrThrow(Arr.head(configs));
+    rmSync(path, { recursive: true });
+    expect(Result.isSuccess(result)).toBe(true);
+    expect(logs).toEqual([expect.stringMatching(new RegExp(`^Error: Could not delete ${path}, which holds NPM_TOKEN\\. Delete it: `))]);
+    expect(logs.join("\n")).not.toContain("secret");
+  });
+
+  test("deletes the token's file when writing it failed, and publishes nothing", async () => {
+    setToken(Option.some("secret"));
+    const originalTmp = Option.getOrThrow(Option.fromUndefinedOr(process.env["TMPDIR"]));
+    process.env["TMPDIR"] = join(scratch, "not-there");
+    const { result, logs, argv } = await publish(0).finally(() => { process.env["TMPDIR"] = originalTmp; });
+    expect(result).toEqual(Result.fail(expect.stringMatching(new RegExp(`^Cannot write ${join(scratch, "not-there")}/jive-npmrc-`))));
+    expect({ logs, argv }).toEqual({ logs: [], argv: [] });
+  });
+
+  test.each([{ name: "unset", maybeToken: Option.none<string>() }, { name: "empty", maybeToken: Option.some("") }])("names no config when NPM_TOKEN is $name", async ({ maybeToken }) => {
+    setToken(maybeToken);
+    expect((await publish(0)).argv).toEqual(ARGUMENTS);
+  });
+});
+
 describe("pack", () => {
+  test.skipIf(isRoot)("says which cache is left when it can't be deleted, and the tarball stands", async () => {
+    const { logs, layer } = capturedLogs();
+    const caches: Array<string> = [];
+    const osPlatform = OSPlatformImpl.mockLayer({
+      *spawnProcess({ args }: SpawnProcessInput) {
+        const cache = Option.getOrThrow(valueOf(args, "--cache"));
+        caches.push(cache);
+        mkdirSync(join(cache, "closed"));
+        writeFileSync(join(cache, "closed", "file"), "");
+        chmodSync(join(cache, "closed"), 0o555);
+        return found('[{"filename":"demo.tgz","integrity":"sha512-x"}]');
+      },
+    });
+    const packed = await Effect.runPromise(pipe(
+      effunct(function* () { return yield* (yield* libraryModules.Npm).pack("/demo", "/out"); })(),
+      Effect.provide(pipe(NpmImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer), Layer.provideMerge(FetchHttpClient.layer))),
+      Effect.provide(layer),
+    ));
+    const cache = Option.getOrThrow(Arr.head(caches));
+    chmodSync(join(cache, "closed"), 0o755);
+    rmSync(cache, { recursive: true });
+    expect(packed).toEqual({ path: "/out/demo.tgz", integrity: "sha512-x" });
+    expect(logs).toEqual([expect.stringMatching(new RegExp(`^Warn: Could not delete npm's temporary cache ${cache}: `))]);
+  });
+
   test("reports the integrity a registry lists once the tarball is published: sha512 of its bytes", async () => {
-    const packageDir = mkdtempSync(join(tmpdir(), "npm-pack-test-package-"));
-    const outDir = mkdtempSync(join(tmpdir(), "npm-pack-test-out-"));
+    const packageDir = mkdtempSync(join(scratch, "package-"));
+    const outDir = mkdtempSync(join(scratch, "out-"));
+    // npm keeps a compile cache in the temporary folder, which is then removed with the rest of this test's files.
+    const host = new OSPlatformImpl();
+    const osPlatform = OSPlatformImpl.mockLayer({
+      *spawnProcess(spawn: SpawnProcessInput) {
+        return yield* host.spawnProcess({ ...spawn, maybeEnv: Option.some({ ...currentEnvironment(), TMPDIR: scratch }) });
+      },
+    });
     writeFileSync(join(packageDir, "package.json"), JSON.stringify({ name: "@test/demo", version: "1.0.0-latest-linux-x64" }));
     writeFileSync(join(packageDir, "binary"), "pretend this is a compiled executable");
 
@@ -192,7 +292,7 @@ describe("pack", () => {
       effunct(function* () {
         return yield* (yield* libraryModules.Npm).pack(packageDir, outDir);
       })(),
-      Effect.provide(pipe(NpmImpl.Layer, Layer.provideMerge(OSPlatformImpl.Layer), Layer.provideMerge(BunFileSystem.layer), Layer.provideMerge(FetchHttpClient.layer))),
+      Effect.provide(pipe(NpmImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer), Layer.provideMerge(FetchHttpClient.layer))),
     ));
     expect(tarball.path).toBe(join(outDir, "test-demo-1.0.0-latest-linux-x64.tgz"));
     expect(tarball.integrity).toBe(`sha512-${createHash("sha512").update(readFileSync(tarball.path)).digest("base64")}`);

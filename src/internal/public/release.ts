@@ -1,15 +1,16 @@
-import { Effect, FileSystem, Layer, Option, pipe } from "effect";
+import { Effect, Layer, Option, Schema, pipe } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { FetchHttpClient } from "effect/http";
 import { effunct } from "effective-modules";
 import type { DeployPlan } from "./deploy-plan";
 import type { ProvisionWithJive } from "./manifest";
 import { resolve } from "node:path";
+import { updateManifestFile } from "../common/manifest-file";
 import { libraryModules } from "../modules";
 import { JiveCliProvisioningImpl, organizationNpmOptIn } from "../modules/jive-server/impl";
 import { NpmImpl } from "../modules/npm/impl";
 import { OSPlatformImpl } from "../modules/os-platform/impl";
-import { baseDistTag, baseVersion } from "../modules/deployer/versions";
+import { baseDistTag, baseVersion, prereleaseOf } from "../modules/deployer/versions";
 
 /**
  * Packaging and publishing for any package built by a Jive template, not just this one. A template
@@ -23,7 +24,9 @@ const layer = pipe(
   Layer.provideMerge(OSPlatformImpl.Layer),
   Layer.provideMerge(BunFileSystem.layer),
   Layer.provideMerge(FetchHttpClient.layer),
-) satisfies Layer.Layer<any, any, never>;
+) satisfies Layer.Layer<never, unknown, never>;
+
+const NamedManifest = Schema.Struct({ name: Schema.String });
 
 export interface ReleaseTarget {
   /** Directory holding the package to publish, containing its package.json. */
@@ -44,12 +47,12 @@ export interface ReleaseTarget {
 
 /** The version a package takes for this environment: bare on `latest`, prereleased otherwise. */
 export function releaseVersion(version: string, environment: string, sourceCommitSha: string): string {
-  return baseVersion(version, environment, sourceCommitSha);
+  return baseVersion(version, prereleaseOf(environment, sourceCommitSha));
 }
 
 /** The npm dist-tag for this environment, which always mirrors the prerelease. */
 export function releaseDistTag(environment: string, sourceCommitSha: string): string {
-  return baseDistTag(environment, sourceCommitSha);
+  return baseDistTag(prereleaseOf(environment, sourceCommitSha));
 }
 
 /** Resolves the pinned npm release once, so parallel packs do not race to install it. */
@@ -84,26 +87,10 @@ export function publishPackage(target: ReleaseTarget): Effect.Effect<void, strin
   return pipe(
     effunct(function* () {
       const npm = yield* libraryModules.Npm;
-      const fs = yield* FileSystem.FileSystem;
       const manifestPath = resolve(target.packageDir, "package.json");
 
-      const text = yield* pipe(
-        fs.readFileString(manifestPath),
-        Effect.mapError((e) => `Cannot read ${manifestPath}: ${e.message}`),
-      );
-      const manifest = yield* Effect.try({
-        try: () => JSON.parse(text) as Record<string, unknown>,
-        catch: (e) => `${manifestPath} is not valid JSON: ${(e as Error).message}`,
-      });
-      yield* pipe(
-        fs.writeFileString(manifestPath, `${JSON.stringify({ ...manifest, version: target.version }, null, 2)}\n`),
-        Effect.mapError((e) => `Cannot write ${manifestPath}: ${e.message}`),
-      );
-
-      const name = manifest["name"];
-      if (typeof name !== "string") {
-        return yield* Effect.fail(`${manifestPath} has no name`);
-      }
+      const manifest = yield* updateManifestFile(manifestPath, { version: target.version });
+      const { name } = yield* pipe(Schema.decodeUnknownEffect(NamedManifest)(manifest), Effect.mapError(() => `${manifestPath} has no name`));
 
       if (Option.isSome(target.provisionWithJive) || organizationNpmOptIn()) {
         yield* (yield* libraryModules.JiveServer).provisionPackage({ packageName: name });

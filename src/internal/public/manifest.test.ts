@@ -1,44 +1,46 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { Effect, JsonSchema, Option, Result, Schema } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discoverDaemonNames } from "./daemons";
-import { makePackageJsonSchema, PackageJsonSchema } from "./manifest";
+import { makePackageJsonSchema, PackageJsonSchema, ProvisionWithJiveSchema, type LibrarySchemaInput } from "./manifest";
 
-function libraryNode(input: { daemonNames: ReadonlyArray<string>; copyablePaths: ReadonlyArray<string> }): Record<string, any> {
-  const schema = makePackageJsonSchema(input);
-  const document = JsonSchema.toDocumentDraft07(Schema.toJsonSchemaDocument(schema));
-  return (document.schema as any).properties.jive.properties.library;
-}
-
-function daemonsNode(daemonNames: ReadonlyArray<string>): Record<string, any> {
-  return libraryNode({ daemonNames, copyablePaths: [] })["properties"].daemons;
-}
+/** The part of the generated JSON Schema that describes the `library` block. */
+const objectWith = <Fields extends Schema.Struct.Fields>(properties: Fields) => Schema.Struct({ properties: Schema.Struct(properties) });
+const LibraryNode = Schema.Struct({
+  required: Schema.Array(Schema.String),
+  properties: Schema.Struct({
+    daemons: Schema.Struct({ allOf: Schema.Tuple([Schema.Unknown]) }),
+    copy: Schema.Struct({ description: Schema.String, allOf: Schema.Tuple([Schema.Unknown]) }),
+    provisionWithJive: Schema.Unknown,
+  }),
+});
+const readDocument = Schema.decodeUnknownSync(objectWith({ jive: objectWith({ library: LibraryNode }) }));
+const libraryNode = (input: LibrarySchemaInput): typeof LibraryNode.Type =>
+  readDocument(JsonSchema.toDocumentDraft07(Schema.toJsonSchemaDocument(makePackageJsonSchema(input))).schema).properties.jive.properties.library;
 
 test("the generated schema pins the list to exactly the daemons that exist", () => {
-  const constraint = daemonsNode(["alpha", "beta"])["allOf"][0];
-  expect(constraint.items.enum).toEqual(["alpha", "beta"]);
-  expect(constraint.uniqueItems).toBe(true);
   // Bounded on both sides, so neither a missing nor a repeated name passes; order is left free.
-  expect(constraint.minItems).toBe(2);
-  expect(constraint.maxItems).toBe(2);
+  expect(libraryNode({ daemonNames: ["alpha", "beta"], copyablePaths: [] }).properties.daemons.allOf)
+    .toEqual([{ items: { enum: ["alpha", "beta"] }, uniqueItems: true, minItems: 2, maxItems: 2 }]);
 });
 
 test("the generated schema offers exactly the copyable paths for copy, each once, and requires the field", () => {
-  const node = libraryNode({ daemonNames: [], copyablePaths: ["LICENSE", "README.md", "docs", "docs/guide.md"] });
-  const constraint = node["properties"].copy["allOf"][0];
-  expect(constraint.items.enum).toEqual(["LICENSE", "README.md", "docs", "docs/guide.md"]);
-  expect(constraint.uniqueItems).toBe(true);
-  expect(node["required"]).toContain("copy");
-  expect(node["properties"].copy.description).toContain('"package.json", "package.schema.json", "src", "dist"');
+  const copyablePaths = ["LICENSE", "README.md", "docs", "docs/guide.md"];
+  const { required, properties: { copy } } = libraryNode({ daemonNames: [], copyablePaths });
+  expect(copy.allOf).toEqual([{ items: { enum: copyablePaths }, uniqueItems: true }]);
+  expect(required).toContain("copy");
+  expect(copy.description).toContain('"package.json", "package.schema.json", "src", "dist"');
 });
 
 test("a package with no daemons gets a schema that accepts only an empty list", () => {
-  const constraint = daemonsNode([])["allOf"][0];
-  expect(constraint.maxItems).toBe(0);
+  expect(libraryNode({ daemonNames: [], copyablePaths: [] }).properties.daemons.allOf)
+    .toEqual([expect.objectContaining({ minItems: 0, maxItems: 0 })]);
 });
+
+const SERVER = { serverUrl: "https://api.jive.sh" };
 
 /**
  * The pinning is for the editor alone. The decoder runs in CI and inside a published binary, where
@@ -71,15 +73,18 @@ function manifestWith(library: object) {
 }
 
 test("pinning the schema does not narrow what it decodes", () => {
-  const manifest = manifestWith({ daemons: ["unlisted"], copy: ["not-on-disk.md"], provisionWithJive: null });
+  const manifest = manifestWith({ daemons: ["unlisted"], copy: ["not-on-disk.md"], provisionWithJive: SERVER });
   for (const schema of [PackageJsonSchema, makePackageJsonSchema({ daemonNames: ["alpha"], copyablePaths: ["README.md"] })]) {
     expect(Schema.decodeUnknownSync(schema)(manifest).jive.library.daemons).toEqual(["unlisted"]);
     expect(Schema.decodeUnknownSync(schema)(manifest).jive.library.copy).toEqual(["not-on-disk.md"]);
   }
 });
 
+const scratch = mkdtempSync(join(tmpdir(), "jive-daemons-"));
+afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+
 test("daemon discovery reads src/daemons, sorted, ignoring tests and non-sources", async () => {
-  const rootDir = mkdtempSync(join(tmpdir(), "jive-daemons-"));
+  const rootDir = mkdtempSync(join(scratch, "package-"));
   mkdirSync(join(rootDir, "src", "daemons"), { recursive: true });
   for (const file of ["beta.ts", "alpha.ts", "alpha.test.ts", "notes.md"]) {
     writeFileSync(join(rootDir, "src", "daemons", file), "");
@@ -92,7 +97,7 @@ test("daemon discovery reads src/daemons, sorted, ignoring tests and non-sources
 });
 
 test("a package without src/daemons has no daemons rather than failing", async () => {
-  const rootDir = mkdtempSync(join(tmpdir(), "jive-daemons-"));
+  const rootDir = mkdtempSync(join(scratch, "package-"));
   const names = await Effect.runPromise(
     discoverDaemonNames(rootDir).pipe(Effect.provide(BunFileSystem.layer)),
   );
@@ -100,33 +105,39 @@ test("a package without src/daemons has no daemons rather than failing", async (
 });
 
 describe("provisionWithJive", () => {
-  const decode = (provisionWithJive: unknown) =>
-    Schema.decodeUnknownResult(PackageJsonSchema)(manifestWith({ daemons: [], copy: [], provisionWithJive }));
+  const inPackageJson = Schema.decodeUnknownResult(PackageJsonSchema);
+  const provisioning = (library: object) =>
+    Result.map(inPackageJson(manifestWith({ daemons: [], copy: [], ...library })), ({ jive }) => jive.library.provisionWithJive);
 
-  test("null decodes to none and encodes back to null", () => {
-    const decoded = Schema.decodeUnknownSync(PackageJsonSchema)(manifestWith({ daemons: [], copy: [], provisionWithJive: null }));
-    expect(decoded.jive.library.provisionWithJive).toEqual(Option.none());
-    expect((Schema.encodeSync(PackageJsonSchema)(decoded) as any).jive.library.provisionWithJive).toBeNull();
+  test("null decodes to none and encodes back to null, as package.json holds it", () => {
+    const Block = Schema.fromJsonString(Schema.Struct({ provisionWithJive: ProvisionWithJiveSchema }));
+    const text = '{"provisionWithJive":null}';
+    const decoded = Schema.decodeUnknownSync(Block)(text);
+    expect(decoded).toEqual({ provisionWithJive: Option.none() });
+    expect(Schema.encodeSync(Block)(decoded)).toBe(text);
   });
 
   test("a server decodes to some, over https or plain http to this machine", () => {
     for (const serverUrl of ["https://api.jive.sh", "http://127.0.0.1:3210", "http://localhost:3210"]) {
-      const result = decode({ serverUrl });
-      expect(Result.isSuccess(result) && result.success.jive.library.provisionWithJive).toEqual(Option.some({ serverUrl }));
+      expect(provisioning({ provisionWithJive: { serverUrl } })).toEqual(Result.succeed(Option.some({ serverUrl })));
     }
   });
 
-  test("is required, and refuses a relative URL or plain http elsewhere", () => {
-    for (const provisionWithJive of [undefined, { serverUrl: "api.jive.sh" }, { serverUrl: "http://api.jive.sh" }]) {
-      expect(Result.isFailure(decode(provisionWithJive))).toBe(true);
-    }
+  test.each([
+    { name: "leaving it out", library: {}, why: "Missing key" },
+    { name: "a relative URL", library: { provisionWithJive: { serverUrl: "api.jive.sh" } }, why: '"api.jive.sh" is not an absolute URL' },
+    {
+      name: "plain http elsewhere", library: { provisionWithJive: { serverUrl: "http://api.jive.sh" } },
+      why: '"http://api.jive.sh" must use https (plain http only to localhost or 127.0.0.1)',
+    },
+  ])("refuses $name, saying why", ({ library, why }) => {
+    expect(Result.mapError(provisioning(library), ({ message }) => message)).toEqual(expect.objectContaining({ _tag: "Failure", failure: expect.stringContaining(why) }));
   });
 
   test("the generated schema describes it, so an author can discover it", () => {
-    const document = JsonSchema.toDocumentDraft07(Schema.toJsonSchemaDocument(makePackageJsonSchema({ daemonNames: [], copyablePaths: [] })));
-    const node = (document.schema as any).properties.jive.properties.library;
-    expect(node.required).toContain("provisionWithJive");
-    expect(JSON.stringify(node.properties.provisionWithJive)).toContain("its organization server with GitHub OIDC");
-    expect(JSON.stringify(node.properties.provisionWithJive)).toContain("The Jive server deployment's URL");
+    const { required, properties: { provisionWithJive } } = libraryNode({ daemonNames: [], copyablePaths: [] });
+    expect(required).toContain("provisionWithJive");
+    expect(JSON.stringify(provisionWithJive)).toContain("its organization server with GitHub OIDC");
+    expect(JSON.stringify(provisionWithJive)).toContain("The Jive server deployment's URL");
   });
 });

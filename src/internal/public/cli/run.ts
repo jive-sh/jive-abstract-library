@@ -35,7 +35,7 @@ const completionLayer = pipe(
   ShellCompletionImpl.Layer,
   Layer.provideMerge(OSPlatformImpl.Layer),
   Layer.provideMerge(BunFileSystem.layer),
-) satisfies Layer.Layer<any, any, never>;
+) satisfies Layer.Layer<never, unknown, never>;
 
 /**
  * Runs a CLI on the arguments `Stdio` holds (`BunServices.layer` gives the process's own). Prints help or the
@@ -61,7 +61,7 @@ export function run<E, R>(
     return yield* pipe(
       invocation,
       Match.valueTags({
-        Execute: ({ command, flags, args }) => Effect.gen(() => command.run({ flags, args })),
+        Execute: ({ command, flags, args }) => Effect.gen(function* () { yield* command.run({ flags, args }); }),
         Help: ({ node, path }) => Effect.flatMap(renderHelp(cli, node, path), stdout),
         Version: () => stdout(`${options.version}\n`),
         Complete: ({ words }) => Effect.gen(function* () {

@@ -1,4 +1,4 @@
-import { Effect, FileSystem, PlatformError } from "effect";
+import { Effect, FileSystem, Option, PlatformError } from "effect";
 import { posix, relative, resolve, sep } from "node:path";
 import {
   BIN_DIR,
@@ -104,11 +104,11 @@ export function resolveCopyEntries(input: CheckCopyInput): Effect.Effect<Readonl
     const resolved: Array<CopyEntry> = [];
 
     for (const [index, path] of input.copy.entries()) {
-      const entry = copyable.get(path);
+      const maybeEntry = Option.fromUndefinedOr(copyable.get(path));
       if (input.copy.indexOf(path) !== index) {
         problems.push(`"${path}" is listed more than once`);
-      } else if (entry !== undefined) {
-        resolved.push(entry);
+      } else if (Option.isSome(maybeEntry)) {
+        resolved.push(maybeEntry.value);
       } else if (posix.isAbsolute(path) || posix.normalize(path) !== path || path.startsWith("../") || path.endsWith("/")) {
         problems.push(`"${path}" must be a path from the package root with no "./", "..", or trailing "/", e.g. "README.md" or "docs"`);
       } else if (isReserved(path, reservedPaths)) {

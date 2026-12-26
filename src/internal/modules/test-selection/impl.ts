@@ -1,4 +1,4 @@
-import { Effect, FileSystem, pipe } from "effect";
+import { Array as Arr, Effect, FileSystem, Option, pipe } from "effect";
 import { implementing, type EffectGen } from "effective-modules";
 import { posix, relative, resolve, sep } from "node:path";
 import * as ts from "typescript";
@@ -34,8 +34,8 @@ export class TestSelectionImpl extends implementing(libraryModules.TestSelection
   .uses(libraryModules.Git, libraryModules.OSPlatform, FileSystem.FileSystem)
   implements ITestSelection {
   *selectTestsAffectedBy(changedFiles: ReadonlyArray<string>): EffectGen<TestSelection, string> {
-    const everyTestInput = changedFiles.find((file) => EVERY_TEST_INPUT.test(posix.basename(file)));
-    if (everyTestInput !== undefined) return TestSelection.Everything({ reason: `${everyTestInput} changed` });
+    const maybeEveryTestInput = Arr.findFirst(changedFiles, (file) => EVERY_TEST_INPUT.test(posix.basename(file)));
+    if (Option.isSome(maybeEveryTestInput)) return TestSelection.Everything({ reason: `${maybeEveryTestInput.value} changed` });
 
     const trackedFiles = yield* this.dependencies.Git.listTrackedFiles();
     const testFiles = trackedFiles.filter((file) => TEST_FILE.test(file));
@@ -44,8 +44,9 @@ export class TestSelectionImpl extends implementing(libraryModules.TestSelection
     const graph = yield* this.readDependencyGraph(trackedFiles);
     for (const { file, importText } of graph.unfollowableImports) {
       const reached = dependentsOf({ dependents: graph.dependents, changedFiles: [file] });
-      const test = testFiles.find((testFile) => reached.has(testFile));
-      if (test !== undefined) {
+      const maybeTest = Arr.findFirst(testFiles, (testFile) => reached.has(testFile));
+      if (Option.isSome(maybeTest)) {
+        const test = maybeTest.value;
         const unfollowable = `the import graph can't follow ${file}'s ${importText}`;
         return TestSelection.Everything({ reason: test === file ? unfollowable : `${unfollowable}, which ${test} depends on` });
       }
@@ -61,16 +62,17 @@ export class TestSelectionImpl extends implementing(libraryModules.TestSelection
     const folders = new Set(trackedFiles.flatMap(ancestorFolders));
     const isTracked = (path: string) => tracked.has(path) || folders.has(path);
     // Resolved modules are real paths, so the package's own folder is compared as one too (macOS's /var is a link).
-    const realRootDir = ts.sys.realpath === undefined ? rootDir : ts.sys.realpath(rootDir);
+    const realRootDir = realPath(rootDir);
 
-    const compilerOptions = readCompilerOptions(rootDir);
+    const compilerOptions = yield* readCompilerOptions(rootDir);
     const resolutionCache = ts.createModuleResolutionCache(rootDir, (fileName) => fileName, compilerOptions);
     const dependents = new Map<string, Set<string>>();
     const addDependency = (input: { readonly file: string; readonly dependency: string }) => {
       if (input.dependency === input.file) return;
-      const existing = dependents.get(input.dependency);
-      if (existing === undefined) dependents.set(input.dependency, new Set([input.file]));
-      else existing.add(input.file);
+      Option.match(Option.fromUndefinedOr(dependents.get(input.dependency)), {
+        onNone: () => { dependents.set(input.dependency, new Set([input.file])); },
+        onSome: (files) => { files.add(input.file); },
+      });
     };
     const unfollowableImports: Array<{ readonly file: string; readonly importText: string }> = [];
 
@@ -81,11 +83,12 @@ export class TestSelectionImpl extends implementing(libraryModules.TestSelection
       for (const importText of references.computedImports) unfollowableImports.push({ file, importText });
 
       for (const specifier of references.specifiers) {
-        const resolved = ts.resolveModuleName(specifier, absolutePath, compilerOptions, ts.sys, resolutionCache).resolvedModule;
-        if (resolved !== undefined) {
+        const maybeResolved = Option.fromUndefinedOr(
+          ts.resolveModuleName(specifier, absolutePath, compilerOptions, ts.sys, resolutionCache).resolvedModule,
+        );
+        if (Option.isSome(maybeResolved)) {
           // A workspace package resolves through its node_modules link; its real path is in the package.
-          const realPath = ts.sys.realpath === undefined ? resolved.resolvedFileName : ts.sys.realpath(resolved.resolvedFileName);
-          const dependency = relative(realRootDir, realPath).split(sep).join("/");
+          const dependency = relative(realRootDir, realPath(maybeResolved.value.resolvedFileName)).split(sep).join("/");
           if (tracked.has(dependency)) addDependency({ file, dependency });
         } else if (/^\.{0,2}\//.test(specifier) || specifier === "." || specifier === "..") {
           // A path TypeScript doesn't resolve (`./query.sql`) is followed as a literal below, if it is there at all.
@@ -105,6 +108,10 @@ export class TestSelectionImpl extends implementing(libraryModules.TestSelection
   }
 }
 
+/** A path with its links followed, where TypeScript's host can follow them. */
+const realPath = (path: string): string =>
+  Option.match(Option.fromUndefinedOr(ts.sys.realpath), { onNone: () => path, onSome: (follow) => follow(path) });
+
 /** Every folder a package path is in, nearest first, the package root left out. */
 function ancestorFolders(path: string): ReadonlyArray<string> {
   const folders: string[] = [];
@@ -121,34 +128,35 @@ function dependentsOf(input: {
   readonly changedFiles: ReadonlyArray<string>;
 }): ReadonlySet<string> {
   const reached = new Set<string>();
-  const pending: string[] = [];
-  const reach = (path: string) => {
-    for (const changed of [path, ...ancestorFolders(path)]) {
-      if (reached.has(changed)) continue;
-      reached.add(changed);
-      pending.push(changed);
-    }
-  };
+  const reach = (path: string) => [path, ...ancestorFolders(path)].forEach((changed) => reached.add(changed));
   input.changedFiles.forEach(reach);
-  for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
-    input.dependents.get(next)?.forEach(reach);
+  // Going through a set also visits what is added on the way, so this ends once nothing new is reached.
+  for (const path of reached) {
+    const maybeDependents = Option.fromUndefinedOr(input.dependents.get(path));
+    if (Option.isSome(maybeDependents)) maybeDependents.value.forEach(reach);
   }
   return reached;
 }
 
 /**
  * The package's own compiler options, so imports resolve as its type-check resolves them, with JavaScript and JSON
- * modules resolved too since a test runs those whether or not they are type-checked.
+ * modules resolved too since a test runs those whether or not they are type-checked. A package with no tsconfig.json gets
+ * the bundler's resolution; one whose tsconfig.json TypeScript can't read fails.
  */
-function readCompilerOptions(rootDir: string): ts.CompilerOptions {
+function* readCompilerOptions(rootDir: string): EffectGen<ts.CompilerOptions, string> {
+  const alsoJavaScript = { allowJs: true, resolveJsonModule: true };
   const configPath = resolve(rootDir, "tsconfig.json");
-  const parsed = ts.sys.fileExists(configPath)
-    ? ts.getParsedCommandLineOfConfigFile(configPath, undefined, { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => undefined })
-    : undefined;
-  const options = parsed === undefined
-    ? { module: ts.ModuleKind.Preserve, moduleResolution: ts.ModuleResolutionKind.Bundler, allowImportingTsExtensions: true }
-    : parsed.options;
-  return { ...options, allowJs: true, resolveJsonModule: true };
+  if (!ts.sys.fileExists(configPath)) {
+    return { module: ts.ModuleKind.Preserve, moduleResolution: ts.ModuleResolutionKind.Bundler, allowImportingTsExtensions: true, ...alsoJavaScript };
+  }
+  const problems: Array<string> = [];
+  const maybeParsed = Option.fromUndefinedOr(ts.getParsedCommandLineOfConfigFile(configPath, {}, {
+    ...ts.sys,
+    onUnRecoverableConfigFileDiagnostic: ({ messageText }) => { problems.push(ts.flattenDiagnosticMessageText(messageText, "\n")); },
+  }));
+  return Option.isSome(maybeParsed)
+    ? { ...maybeParsed.value.options, ...alsoJavaScript }
+    : yield* Effect.fail(`Cannot read ${configPath}: ${problems.join("\n")}`);
 }
 
 function readReferences(input: { readonly fileName: string; readonly text: string }): FileReferences {
@@ -162,14 +170,16 @@ function readReferences(input: { readonly fileName: string; readonly text: strin
     if (ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) {
       literals.push(node.text);
     }
-    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier !== undefined && ts.isStringLiteral(node.moduleSpecifier)) {
-      specifiers.push(node.moduleSpecifier.text);
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+      const maybeSpecifier = Option.filter(Option.fromUndefinedOr(node.moduleSpecifier), ts.isStringLiteral);
+      if (Option.isSome(maybeSpecifier)) specifiers.push(maybeSpecifier.value.text);
     } else if (ts.isExternalModuleReference(node) && ts.isStringLiteral(node.expression)) {
       specifiers.push(node.expression.text);
     } else if (ts.isCallExpression(node) && isImportCall(node)) {
-      const [argument] = node.arguments;
-      if (argument !== undefined && ts.isStringLiteralLike(argument)) specifiers.push(argument.text);
-      else computedImports.push(node.getText(source));
+      Option.match(Option.filter(Arr.head(node.arguments), ts.isStringLiteralLike), {
+        onNone: () => { computedImports.push(node.getText(source)); },
+        onSome: ({ text }) => { specifiers.push(text); },
+      });
     }
     ts.forEachChild(node, visit);
   };
@@ -182,7 +192,7 @@ function readReferences(input: { readonly fileName: string; readonly text: strin
  * under `verbatimModuleSyntax` it still loads its module.
  */
 function isTypeOnly(node: ts.Node): boolean {
-  return (ts.isImportDeclaration(node) && node.importClause?.isTypeOnly === true)
+  return (ts.isImportDeclaration(node) && Option.exists(Option.fromUndefinedOr(node.importClause), ({ isTypeOnly }) => isTypeOnly))
     || (ts.isExportDeclaration(node) && node.isTypeOnly)
     || (ts.isImportEqualsDeclaration(node) && node.isTypeOnly);
 }

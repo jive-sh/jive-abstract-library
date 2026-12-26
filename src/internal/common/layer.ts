@@ -35,4 +35,4 @@ export const layerLive = pipe(
   Layer.provideMerge(OSPlatformImpl.Layer),
   Layer.provideMerge(BunFileSystem.layer),
   Layer.provideMerge(FetchHttpClient.layer),
-) satisfies Layer.Layer<any, any, never>;
+) satisfies Layer.Layer<never, unknown, never>;

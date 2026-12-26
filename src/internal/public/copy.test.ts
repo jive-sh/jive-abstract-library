@@ -1,14 +1,17 @@
-import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BunFileSystem } from "@effect/platform-bun";
-import { Effect, FileSystem, Result } from "effect";
+import { Effect, FileSystem, Option, Result } from "effect";
 import { listCopyableEntries, listCopyablePaths, resolveCopyEntries } from "./copy";
+
+const scratch = mkdtempSync(join(tmpdir(), "jive-copy-"));
+afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 /** A package root holding every kind of path the listing has to tell apart. */
 function makePackage(): string {
-  const root = mkdtempSync(join(tmpdir(), "jive-copy-"));
+  const root = mkdtempSync(join(scratch, "package-"));
   for (const file of [
     "README.md",
     "LICENSE",
@@ -89,7 +92,7 @@ describe("checking copy", () => {
     const copy = ["package.json", "src", "src/index.ts", "dist/base", "bin", "postinstall.cjs", "package.schema.json", "node_modules", ".git/HEAD", "test/fixture/node_modules", "template"];
     const result = await runResult(resolveCopyEntries({ rootDir, copy, extraReservedPaths: ["template"] }));
     expect(Result.isFailure(result)).toBe(true);
-    const message = Result.isFailure(result) ? result.failure : "";
+    const message = Option.getOrThrow(Result.getFailure(result));
     for (const path of copy) expect(message).toContain(`"${path}" is reserved`);
   });
 
@@ -102,7 +105,7 @@ describe("checking copy", () => {
   test("refuses a path not written from the package root, and one listed twice", async () => {
     const rootDir = makePackage();
     const result = await runResult(resolveCopyEntries({ rootDir, copy: ["./README.md", "docs/", "../outside", "LICENSE", "LICENSE"], extraReservedPaths: [] }));
-    const message = Result.isFailure(result) ? result.failure : "";
+    const message = Option.getOrThrow(Result.getFailure(result));
     expect(message).toContain('"./README.md" must be a path from the package root');
     expect(message).toContain('"docs/" must be a path from the package root');
     expect(message).toContain('"../outside" must be a path from the package root');

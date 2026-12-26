@@ -1,6 +1,8 @@
-import { Effect, Result, Schema, SchemaIssue } from "effect";
+import { Effect, Option, Schema, SchemaIssue, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
 import { CLI_CMD_NAME } from "./constants";
+import { environmentVariable } from "./environment";
+import { parseJson } from "./json";
 
 /**
  * JIVE_DEPLOY_ENVIRONMENT is a string passed to jive:cicd:deploy and jive:cicd:deploy:plan
@@ -80,40 +82,31 @@ function usage(command: string): string {
 const formatSchemaError = SchemaIssue.makeFormatterDefault();
 
 export function* readPipelineContext(command: string): EffectGen<PipelineContext, string> {
-  const raw = process.env[PIPELINE_CONTEXT_ENV_VAR_NAME];
-  if (!raw) {
+  const maybeText = yield* Effect.sync(() => environmentVariable(PIPELINE_CONTEXT_ENV_VAR_NAME));
+  if (Option.isNone(maybeText)) {
     return yield* Effect.fail(
       `${PIPELINE_CONTEXT_ENV_VAR_NAME} is not set — this command is invoked by Jive's pipeline.\n${usage(command)}`,
     );
   }
 
-  const parsed = yield* Effect.result(Effect.try({
-    try: () => JSON.parse(raw) as unknown,
-    catch: (e) => `${PIPELINE_CONTEXT_ENV_VAR_NAME} is not valid JSON: ${(e as Error).message}`,
-  }));
-  if (Result.isFailure(parsed)) {
-    return yield* Effect.fail(`${parsed.failure}\n${usage(command)}`);
-  }
-
-  const decoded = yield* Effect.result(
-    Schema.decodeUnknownEffect(PipelineContextSchema, { onExcessProperty: "ignore" })(parsed.success),
+  const parsed = yield* pipe(
+    parseJson({ subject: PIPELINE_CONTEXT_ENV_VAR_NAME, text: maybeText.value }),
+    Effect.mapError((message) => `${message}\n${usage(command)}`),
   );
-  if (Result.isFailure(decoded)) {
-    return yield* Effect.fail(
-      `${PIPELINE_CONTEXT_ENV_VAR_NAME} is malformed:\n${formatSchemaError(decoded.failure.issue)}\n${usage(command)}`,
-    );
-  }
-  return decoded.success;
+  return yield* pipe(
+    Schema.decodeUnknownEffect(PipelineContextSchema, { onExcessProperty: "ignore" })(parsed),
+    Effect.mapError((e) => `${PIPELINE_CONTEXT_ENV_VAR_NAME} is malformed:\n${formatSchemaError(e.issue)}\n${usage(command)}`),
+  );
 }
 
 export function* readDeployEnvironment(command: string): EffectGen<string, string> {
-  const environment = process.env[DEPLOY_ENVIRONMENT_ENV_VAR_NAME];
-  if (!environment) {
+  const maybeEnvironment = yield* Effect.sync(() => environmentVariable(DEPLOY_ENVIRONMENT_ENV_VAR_NAME));
+  if (Option.isNone(maybeEnvironment)) {
     return yield* Effect.fail(
       `${DEPLOY_ENVIRONMENT_ENV_VAR_NAME} is not set — it names the deploy target, e.g. "latest".\n`
       + `Jive's reusable pipeline sets it for deploy hooks. To run this one by hand:\n\n`
       + `  ${DEPLOY_ENVIRONMENT_ENV_VAR_NAME}=latest ${CLI_CMD_NAME} cicd ${command}`,
     );
   }
-  return environment;
+  return maybeEnvironment.value;
 }

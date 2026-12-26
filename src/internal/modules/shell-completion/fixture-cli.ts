@@ -12,14 +12,15 @@ const fixture = Cli.make("fixturecli", {
     description: "Clone a repo",
     *choices() { return yield* Effect.succeed(["chaine-dance", "jive-sh"]); },
     next: (org) => Cli.command({
+      description: `Clone a repo of ${org}`,
       flags: {
         shallow: Cli.flag.boolean({ description: "Clone without history" }),
-        branch: Cli.flag.string({ *choices() { return [`${org}-main`, `${org}-next`]; } }),
+        branch: Cli.flag.stringWithChoices({ description: "Branch to check out", *choices() { return [`${org}-main`, `${org}-next`]; } }),
       },
       *run() {},
     }),
   }),
-  provision: { package: Cli.command({ description: "Provision a package", *run() {} }) },
+  provision: { package: Cli.command({ description: "Provision a package", flags: {}, *run() {} }) },
 });
 
 BunRuntime.runMain(pipe(Cli.run(fixture, { version: "0.0.0" }), Effect.provide(BunServices.layer)));

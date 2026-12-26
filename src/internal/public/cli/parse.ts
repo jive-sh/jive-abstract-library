@@ -1,4 +1,4 @@
-import { Data, Option } from "effect";
+import { Array as Arr, Data, Option, Record, String as Str } from "effect";
 import { SHELLS, type Shell } from "../../modules/shell-completion/interface";
 import { isChoice, isCommand, type Choice, type Cli, type Command, type FlagSet, type Group, type Node } from "./tree";
 
@@ -8,7 +8,8 @@ import { isChoice, isCommand, type Choice, type Cli, type Command, type FlagSet,
  * would have been listed (the list is a suggestion for Tab, and may be slow or offline).
  */
 
-export const HELP_FLAGS: ReadonlyArray<string> = ["--help", "-h"];
+export const HELP_FLAG = "--help";
+export const HELP_FLAGS: ReadonlyArray<string> = [HELP_FLAG, "-h"];
 export const VERSION_FLAG = "--version";
 export const SET_UP_COMPLETION_FLAG = "--setup-completion";
 export const REMOVE_COMPLETION_FLAG = "--remove-completion";
@@ -45,15 +46,16 @@ const ROOT_ACTION_FLAGS: ReadonlyArray<string> = [
 
 export type FlagValue = boolean | Option.Option<string>;
 
-export type Invocation = Data.TaggedEnum<{
+/** The one thing the typed words ask of a CLI whose commands can fail with `E` and need the services `R`. */
+export type Invocation<E, R> = Data.TaggedEnum<{
   Execute: {
-    readonly command: Command<any, any, any>;
+    readonly command: Command<FlagSet<R>, E, R>;
     readonly path: ReadonlyArray<string>;
     readonly flags: Readonly<Record<string, FlagValue>>;
     readonly args: ReadonlyArray<string>;
   };
   /** `--help` was given, or the words stopped before reaching a command. */
-  Help: { readonly node: Node; readonly path: ReadonlyArray<string> };
+  Help: { readonly node: Node<E, R>; readonly path: ReadonlyArray<string> };
   Version: {};
   /** Tab was pressed; `words` are those typed after the CLI's name, the last being the one being completed. */
   Complete: { readonly words: ReadonlyArray<string> };
@@ -64,27 +66,32 @@ export type Invocation = Data.TaggedEnum<{
   CompletionScript: { readonly shell: Shell };
   CompletionProtocol: {};
   /** The words cannot be run; `node` and `path` are where reading stopped, whose help is shown with the message. */
-  UsageError: { readonly message: string; readonly node: Node; readonly path: ReadonlyArray<string> };
+  UsageError: { readonly message: string; readonly node: Node<E, R>; readonly path: ReadonlyArray<string> };
   /** The CLI's own definition is wrong, which no input can fix. */
   InvalidDefinition: { readonly message: string };
 }>;
-export const Invocation = Data.taggedEnum<Invocation>();
+interface InvocationOf extends Data.TaggedEnum.WithGenerics<2> {
+  readonly taggedEnum: Invocation<this["A"], this["B"]>;
+}
+export const Invocation = Data.taggedEnum<InvocationOf>();
 
-export function parseInvocation(cli: Cli<any, any>, words: ReadonlyArray<string>): Invocation {
+export function parseInvocation<E, R>(cli: Cli<E, R>, words: ReadonlyArray<string>): Invocation<E, R> {
+  const rootPath = [cli.name];
+  if (!Arr.isReadonlyArrayNonEmpty(words)) return Invocation.Help({ node: cli.commands, path: rootPath });
   const [first, ...rest] = words;
   if (first === COMPGEN_FLAG) {
     const last = rest.length - 1;
     return Invocation.Complete({ words: rest.map((word, i) => i === last && word === EMPTY_WORD_FROM_POWERSHELL ? "" : word) });
   }
 
-  const rootPath = [cli.name];
   if (first === COMPLETION_SCRIPT_FLAG) {
-    const shell = SHELLS.find((candidate) => candidate === rest[0]);
-    return shell !== undefined && rest.length === 1
-      ? Invocation.CompletionScript({ shell })
+    const maybeOnlyWord = rest.length === 1 ? Arr.head(rest) : Option.none();
+    const maybeShell = Option.flatMap(maybeOnlyWord, (word) => Arr.findFirst(SHELLS, (shell) => shell === word));
+    return Option.isSome(maybeShell)
+      ? Invocation.CompletionScript({ shell: maybeShell.value })
       : Invocation.UsageError({ message: `${first} takes one shell: ${SHELLS.join(", ")}.`, node: cli.commands, path: rootPath });
   }
-  if (first !== undefined && ROOT_ACTION_FLAGS.includes(first)) {
+  if (ROOT_ACTION_FLAGS.includes(first)) {
     if (rest.length > 0) {
       return Invocation.UsageError({ message: `${first} takes nothing after it.`, node: cli.commands, path: rootPath });
     }
@@ -95,12 +102,12 @@ export function parseInvocation(cli: Cli<any, any>, words: ReadonlyArray<string>
       : Invocation.SetUpMissingCompletion();
   }
 
-  let node: Node = cli.commands;
+  let node: Node<E, R> = cli.commands;
   const path = [...rootPath];
-  let index = 0;
+  let remaining: ReadonlyArray<string> = words;
   while (!isCommand(node)) {
-    const word = words[index];
-    if (word === undefined) return Invocation.Help({ node, path });
+    if (!Arr.isReadonlyArrayNonEmpty(remaining)) return Invocation.Help({ node, path });
+    const [word, ...after] = remaining;
     if (HELP_FLAGS.includes(word)) return Invocation.Help({ node, path });
     if (word.startsWith("-")) {
       const message = isChoice(node)
@@ -108,33 +115,31 @@ export function parseInvocation(cli: Cli<any, any>, words: ReadonlyArray<string>
         : `Unknown flag '${word}' for '${path.join(" ")}'. Flags go after the command.`;
       return Invocation.UsageError({ message, node, path });
     }
-    const maybeChild = descend(node, word);
+    const maybeChild: Option.Option<Node<E, R>> = descend(node, word);
     if (Option.isNone(maybeChild)) {
       return Invocation.UsageError({ message: `Unknown command '${word}' for '${path.join(" ")}'.`, node, path });
     }
     node = maybeChild.value;
     path.push(word);
-    index++;
+    remaining = after;
   }
 
   const command = node;
   if (command.passesWordsThrough) {
-    const first = words[index];
-    return first !== undefined && HELP_FLAGS.includes(first)
+    return Option.exists(Arr.head(remaining), (word) => HELP_FLAGS.includes(word))
       ? Invocation.Help({ node: command, path })
-      : Invocation.Execute({ command, path, flags: {}, args: words.slice(index) });
+      : Invocation.Execute({ command, path, flags: {}, args: remaining });
   }
   const maybeInvalid = invalidFlagNames(command);
   if (Option.isSome(maybeInvalid)) return Invocation.InvalidDefinition({ message: maybeInvalid.value });
 
-  const flags: Record<string, FlagValue> = {};
-  const given = new Set<string>();
+  const given = new Map<string, FlagValue>();
   const args: Array<string> = [];
-  const remaining = words.slice(index);
-  for (let i = 0; i < remaining.length; i++) {
-    const word = remaining[i]!;
+  while (Arr.isReadonlyArrayNonEmpty(remaining)) {
+    const [word, ...after] = remaining;
+    remaining = after;
     if (word === END_OF_FLAGS) {
-      args.push(...remaining.slice(i + 1));
+      args.push(...after);
       break;
     }
     if (HELP_FLAGS.includes(word)) return Invocation.Help({ node: command, path });
@@ -145,46 +150,47 @@ export function parseInvocation(cli: Cli<any, any>, words: ReadonlyArray<string>
 
     const usageError = (message: string) => Invocation.UsageError({ message, node: command, path });
     if (!word.startsWith("--")) return usageError(`Unknown flag '${word}' for '${path.join(" ")}'.`);
-    const equals = word.indexOf("=");
-    const name = equals === -1 ? word.slice(2) : word.slice(2, equals);
-    if (!Object.hasOwn(command.flags, name)) return usageError(`Unknown flag '--${name}' for '${path.join(" ")}'.`);
+    const { name, maybeInlineValue } = splitFlag(word);
+    const maybeFlag = Record.get(command.flags, name);
+    if (Option.isNone(maybeFlag)) return usageError(`Unknown flag '--${name}' for '${path.join(" ")}'.`);
     if (given.has(name)) return usageError(`--${name} was given more than once.`);
-    given.add(name);
 
-    const flag = command.flags[name]!;
-    if (flag._tag === "BooleanFlag") {
-      if (equals !== -1) return usageError(`--${name} takes no value.`);
-      flags[name] = true;
+    if (maybeFlag.value._tag === "BooleanFlag") {
+      if (Option.isSome(maybeInlineValue)) return usageError(`--${name} takes no value.`);
+      given.set(name, true);
       continue;
     }
-    if (equals !== -1) {
-      flags[name] = Option.some(word.slice(equals + 1));
+    if (Option.isSome(maybeInlineValue)) {
+      given.set(name, maybeInlineValue);
       continue;
     }
-    const value = remaining[i + 1];
-    if (value === undefined || value.startsWith("-")) {
+    const maybeValue = Option.filter(Arr.head(after), (value) => !value.startsWith("-"));
+    if (Option.isNone(maybeValue)) {
       return usageError(`--${name} needs a value: --${name} <value> or --${name}=<value>.`);
     }
-    flags[name] = Option.some(value);
-    i++;
+    given.set(name, maybeValue);
+    remaining = after.slice(1);
   }
 
-  const declared: FlagSet = command.flags;
-  for (const [name, flag] of Object.entries(declared)) {
-    if (!given.has(name)) flags[name] = flag._tag === "BooleanFlag" ? false : Option.none();
-  }
-  return Invocation.Execute({ command, path, flags, args });
+  const notGiven = Record.map(command.flags, (flag): FlagValue => flag._tag === "BooleanFlag" ? false : Option.none());
+  return Invocation.Execute({ command, path, flags: { ...notGiven, ...Object.fromEntries(given) }, args });
 }
 
+/** A word starting with `--`, as the flag's name and the value given with it, as in `--branch=main`. */
+export const splitFlag = (word: string): { readonly name: string; readonly maybeInlineValue: Option.Option<string> } =>
+  Option.match(Str.indexOf("=")(word), {
+    onNone: () => ({ name: word.slice(2), maybeInlineValue: Option.none() }),
+    onSome: (equals) => ({ name: word.slice(2, equals), maybeInlineValue: Option.some(word.slice(equals + 1)) }),
+  });
+
 /** The node one word leads to from a group or a choice. */
-export function descend(node: Group | Choice<any, any>, word: string): Option.Option<Node> {
-  if (isChoice(node)) return Option.some(node.next(word));
+export function descend<E, R>(node: Group<E, R> | Choice<E, R>, word: string): Option.Option<Node<E, R>> {
   // Own keys only: a plain object inherits `constructor`, `toString` and the rest, none of them commands.
-  return Object.hasOwn(node, word) ? Option.some(node[word]!) : Option.none();
+  return isChoice(node) ? Option.some(node.next(word)) : Record.get<string, Node<E, R>>(node, word);
 }
 
 /** A flag name that could never be typed, or that `--help` would shadow, is a mistake in the CLI itself. */
-function invalidFlagNames(command: Command<any, any, any>): Option.Option<string> {
+function invalidFlagNames(command: Command<FlagSet, unknown, unknown>): Option.Option<string> {
   const invalid = Object.keys(command.flags).filter((name) => name === "help" || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name));
   return invalid.length === 0
     ? Option.none()

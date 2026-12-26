@@ -1,9 +1,9 @@
-import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { Effect, Layer, Logger, pipe } from "effect";
+import { Array as Arr, Effect, Layer, Logger, Option, Record, Schema, Struct, pipe } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { effunct } from "effective-modules";
 import { libraryModules } from "../modules";
@@ -22,21 +22,75 @@ import {
   REPAIR_ONLY_FLAG,
   WINDOWS_EXECUTABLE_SUFFIX,
 } from "./constants";
+import { currentEnvironment } from "./environment";
 import { COMMAND_LAUNCHER_SOURCE, POSTINSTALL_SOURCE } from "./postinstall-script";
 import { COMPGEN_FLAG, COMPLETION_SCRIPT_FLAG, SET_UP_COMPLETION_FLAG, SET_UP_MISSING_COMPLETION_FLAG } from "../public/cli/parse";
 
 // Tests here start several processes, which on a busy machine wait for a core longer than Bun's default 5 seconds.
 setDefaultTimeout(60_000);
 
+/** Every folder these tests make is in here, so one removal clears them all, whichever test failed. */
+const scratch = realpathSync(mkdtempSync(join(tmpdir(), "postinstall-test-")));
+afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+
 const PKG = "@test/demo";
 type PlatformId = (typeof PLATFORMS)[number]["id"];
 
+/** Runs a command to its end. `cwd` is this folder and `env` this process's own unless the test is about them. */
+const HERE = { cwd: import.meta.dir, env: currentEnvironment() };
+function run(input: { readonly cmd: ReadonlyArray<string>; readonly cwd: string; readonly env: Readonly<Record<string, string>> }) {
+  const { exitCode, stdout, stderr } = Bun.spawnSync({ ...input, cmd: [...input.cmd] });
+  return { status: exitCode, stdout: stdout.toString(), stderr: stderr.toString() };
+}
+
+const nodePrints = (expression: string) => run({ ...HERE, cmd: ["node", "-p", expression] }).stdout.trim();
+const platformWhere = (matches: (platform: (typeof PLATFORMS)[number]) => boolean) => Option.getOrThrow(Arr.findFirst(PLATFORMS, matches));
+
 /** The platform id that `node`, as run by these tests, reports. */
-const reported = (() => {
-  const result = spawnSync("node", ["-p", "process.platform + '-' + process.arch"], { encoding: "utf8" });
-  return PLATFORMS.find((platform) => `${platform.os}-${platform.cpu}` === result.stdout.trim())!.id;
-})();
-const other = PLATFORMS.find((platform) => platform.id !== reported)!.id;
+const reportedByNode = nodePrints("process.platform + '-' + process.arch");
+const reported = platformWhere((platform) => `${platform.os}-${platform.cpu}` === reportedByNode).id;
+const other = platformWhere((platform) => platform.id !== reported).id;
+
+/** What a package holds. Each test starts from `PLAIN` and says only what differs. */
+interface PackageContents {
+  readonly platforms: ReadonlyArray<PlatformId>;
+  readonly commands: ReadonlyArray<string>;
+  readonly completionCommands: ReadonlyArray<string>;
+  readonly daemons: ReadonlyArray<string>;
+}
+const PLAIN: PackageContents = { platforms: [reported], commands: ["demo"], completionCommands: [], daemons: [] };
+
+const PublishedManifest = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
+/** Makes a package's platform package a folder on disk, as a build installed from its own checkout names it. */
+function dependOnFolder(input: { readonly base: string; readonly platformFolder: string }) {
+  const manifestPath = join(input.base, "package.json");
+  const manifest = Schema.decodeUnknownSync(PublishedManifest)(readFileSync(manifestPath, "utf8"));
+  writeFileSync(manifestPath, JSON.stringify({ ...manifest, optionalDependencies: { [`${PKG}-${reported}`]: `file:${input.platformFolder}` } }));
+}
+
+/** A daemon's record, every field the installer writes. */
+const DaemonRecord = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  packageName: Schema.String,
+  packageDir: Schema.String,
+  workingDirectory: Schema.String,
+  executable: Schema.String,
+  executableDigest: Schema.String,
+  registeredAt: Schema.String,
+  searchPath: Schema.String,
+  kind: Schema.String,
+  unit: Schema.String,
+  logPath: Schema.String,
+  files: Schema.NonEmptyArray(Schema.String),
+  unregister: Schema.Array(Schema.String),
+});
+const readRecord = (path: string) => Schema.decodeUnknownSync(Schema.fromJsonString(DaemonRecord))(readFileSync(path, "utf8"));
+
+function only<A>(items: ReadonlyArray<A>): A {
+  expect(items).toHaveLength(1);
+  return Option.getOrThrow(Arr.head(items));
+}
 
 /**
  * A global install the way a package manager lays out a package the builder made: postinstall.cjs at the base package's
@@ -45,16 +99,11 @@ const other = PLATFORMS.find((platform) => platform.id !== reported)!.id;
  * manager chose to install. Each platform's program is a shell script that says which platform package it came from and
  * which command it was run as, and records each call when CALLS names a file.
  */
-function install(input: {
-  readonly platforms: ReadonlyArray<PlatformId>;
-  readonly commands?: ReadonlyArray<string>;
-  readonly completionCommands?: ReadonlyArray<string>;
-  readonly daemons?: ReadonlyArray<string>;
-}) {
-  const root = join(realpathSync(mkdtempSync(join(tmpdir(), "postinstall-test-"))), "node_modules");
+function install(contents: PackageContents) {
+  const root = join(mkdtempSync(join(scratch, "package-")), "node_modules");
   const base = join(root, PKG);
-  const daemons = input.daemons ?? [];
-  const commands = [...(input.commands ?? ["demo"]), ...daemons];
+  const { daemons, completionCommands } = contents;
+  const commands = [...contents.commands, ...daemons];
   mkdirSync(join(base, BIN_DIR), { recursive: true });
   writeFileSync(join(base, "package.json"), JSON.stringify({
     name: PKG,
@@ -63,7 +112,7 @@ function install(input: {
     scripts: { postinstall: `node ./${POSTINSTALL_SCRIPT}` },
     bin: Object.fromEntries(commands.map((command) => [command, `./${BIN_DIR}/${command}`])),
     optionalDependencies: Object.fromEntries(PLATFORMS.map((platform) => [`${PKG}-${platform.id}`, `1.0.0-${platform.id}`])),
-    jive: { daemons, completionCommands: input.completionCommands ?? [] },
+    jive: { daemons, completionCommands },
   }));
   writeFileSync(join(base, BIN_DIR, "package.json"), JSON.stringify({ type: "commonjs" }));
   for (const command of commands) {
@@ -72,18 +121,15 @@ function install(input: {
   }
   const installScript = join(base, POSTINSTALL_SCRIPT);
   writeFileSync(installScript, POSTINSTALL_SOURCE);
-  const binaries: Partial<Record<PlatformId, string>> = {};
-  for (const id of input.platforms) {
-    const platform = PLATFORMS.find((candidate) => candidate.id === id)!;
-    const dir = join(root, `${PKG}-${id}`);
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: PKG, version: `1.0.0-${id}`, os: [platform.os], cpu: [platform.cpu] }));
-    const binary = join(dir, platform.os === "win32" ? `${MULTI_CALL_BINARY}${WINDOWS_EXECUTABLE_SUFFIX}` : MULTI_CALL_BINARY);
-    writeFileSync(binary, `#!/bin/sh\n[ -n "$CALLS" ] && echo "$(basename "$0") $@" >> "$CALLS"\necho "${id} $@"\n`);
-    chmodSync(binary, 0o755);
-    binaries[id] = binary;
+  /** Where the package manager puts a platform's program. */
+  const binary = (id: PlatformId) => join(root, `${PKG}-${id}`, id === "windows-x64" ? `${MULTI_CALL_BINARY}${WINDOWS_EXECUTABLE_SUFFIX}` : MULTI_CALL_BINARY);
+  for (const { id, os, cpu } of PLATFORMS.filter((platform) => contents.platforms.includes(platform.id))) {
+    mkdirSync(dirname(binary(id)), { recursive: true });
+    writeFileSync(join(dirname(binary(id)), "package.json"), JSON.stringify({ name: PKG, version: `1.0.0-${id}`, os: [os], cpu: [cpu] }));
+    writeFileSync(binary(id), `#!/bin/sh\n[ -n "$CALLS" ] && echo "$(basename "$0") $@" >> "$CALLS"\necho "${id} $@"\n`);
+    chmodSync(binary(id), 0o755);
   }
-  return { base, installScript, binaries, launcher: (command: string) => join(base, BIN_DIR, command) };
+  return { base, installScript, binary, launcher: (command: string) => join(base, BIN_DIR, command) };
 }
 
 /**
@@ -92,7 +138,7 @@ function install(input: {
  * fake records its call, and when asked to start a unit, copies the daemon records as they are at that moment.
  */
 function scratchHome() {
-  const home = realpathSync(mkdtempSync(join(tmpdir(), "postinstall-home-")));
+  const home = mkdtempSync(join(scratch, "home-"));
   const fakeBin = join(home, "fake-bin");
   mkdirSync(fakeBin);
   for (const command of ["launchctl", "systemctl", "loginctl"]) {
@@ -104,43 +150,46 @@ function scratchHome() {
     ].join("\n"));
     chmodSync(join(fakeBin, command), 0o755);
   }
-  const node = spawnSync("node", ["-p", "process.execPath"], { encoding: "utf8" }).stdout.trim();
-  const searchPath = [fakeBin, dirname(node), dirname(process.execPath), "/usr/bin", "/bin"].join(":");
+  const searchPath = [fakeBin, dirname(nodePrints("process.execPath")), dirname(process.execPath), "/usr/bin", "/bin"].join(":");
   const calls = join(home, "calls");
+  const linesOf = (file: string) => existsSync(file) ? readFileSync(file, "utf-8").trim().split("\n") : [];
   return {
     home,
     env: { HOME: home, PATH: searchPath, CALLS: calls },
-    calls: () => existsSync(calls) ? readFileSync(calls, "utf-8").trim().split("\n") : [],
-    serviceManagerCalls: () => existsSync(join(home, "service-manager-calls"))
-      ? readFileSync(join(home, "service-manager-calls"), "utf-8").trim().split("\n")
-      : [],
-    records: () => {
-      const registry = join(home, DAEMON_HOME_DIR, DAEMON_REGISTRY_SUBDIR);
-      return existsSync(registry) ? readdirSync(registry).filter((entry) => entry.endsWith(".json")).map((entry) => join(registry, entry)) : [];
-    },
+    calls: () => linesOf(calls),
+    serviceManagerCalls: () => linesOf(join(home, "service-manager-calls")),
+    records: () => recordsIn(home),
   };
 }
 
-const SERVICE_MANAGER_KIND: Record<string, string> = { darwin: "launchd", linux: "systemd" };
+/** The daemon records under a home folder. */
+function recordsIn(home: string): ReadonlyArray<string> {
+  const registry = join(home, DAEMON_HOME_DIR, DAEMON_REGISTRY_SUBDIR);
+  return existsSync(registry) ? readdirSync(registry).filter((entry) => entry.endsWith(".json")).map((entry) => join(registry, entry)) : [];
+}
+
+/** The kind of service manager this machine has, when it is one the fakes stand in for. */
+const maybeServiceManager = Record.get<string, string>({ darwin: "launchd", linux: "systemd" }, process.platform);
 const sameFile = (a: string, b: string) => statSync(a).ino === statSync(b).ino && statSync(a).dev === statSync(b).dev;
 
 describe.skipIf(process.platform === "win32")("choosing the platform package", () => {
-  const run = (launcher: string) => spawnSync("node", [launcher, "hello"], { encoding: "utf8", env: scratchHome().env });
+  const hello = (platforms: ReadonlyArray<PlatformId>) =>
+    run({ ...HERE, cmd: ["node", install({ ...PLAIN, platforms }).launcher("demo"), "hello"], env: scratchHome().env });
 
   test("uses the one installed platform package, even when it is not the one Node reports", () => {
     // Panda: bun (native arm64) installed darwin-arm64, and the launcher ran under Node reporting "x64".
-    const result = run(install({ platforms: [other] }).launcher("demo"));
+    const result = hello([other]);
     expect(result.stderr).toBe("");
     expect(result.stdout.trim()).toBe(`${other} hello`);
   });
 
   test("uses the installed package whose os and cpu match Node when there are several", () => {
-    const result = run(install({ platforms: [other, reported] }).launcher("demo"));
+    const result = hello([other, reported]);
     expect(result.stdout.trim()).toBe(`${reported} hello`);
   });
 
   test("names every platform package in optionalDependencies when none is installed", () => {
-    const result = run(install({ platforms: [] }).launcher("demo"));
+    const result = hello([]);
     expect(result.status).toBe(1);
     expect(result.stderr).toContain(`None of ${PKG}'s platform packages is installed`);
     expect(result.stderr).toContain(`${PKG}-darwin-arm64`);
@@ -149,45 +198,55 @@ describe.skipIf(process.platform === "win32")("choosing the platform package", (
 
   test("refuses to guess between several when none matches Node", () => {
     const others = PLATFORMS.filter((platform) => platform.id !== reported && platform.os !== "win32").slice(0, 2).map((platform) => platform.id);
-    const result = run(install({ platforms: others }).launcher("demo"));
+    const result = hello(others);
     expect(result.status).toBe(1);
     expect(result.stderr).toContain(`Several of ${PKG}'s platform packages are installed`);
   });
+
+  test.each(["node", process.execPath])("%s says which platform package it leaves out for a manifest it can't read, not only that none is installed", (runtime) => {
+    const { binary, launcher } = install(PLAIN);
+    const manifestPath = join(dirname(binary(reported)), "package.json");
+    writeFileSync(manifestPath, "{ not json");
+    const result = run({ ...HERE, cmd: [runtime, launcher("demo")], env: scratchHome().env });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toStartWith(`Leaving out ${PKG}-${reported}: `);
+    expect(result.stderr).toContain(manifestPath);
+    expect(result.stderr).toContain(`\nNone of ${PKG}'s platform packages is installed`);
+  });
 });
 
-describe.skipIf(!(process.platform in SERVICE_MANAGER_KIND))("postinstall.cjs", () => {
+describe.skipIf(Option.isNone(maybeServiceManager))("postinstall.cjs", () => {
   test("replaces every command in bin with a hard link to the platform package's program", () => {
-    const { installScript, binaries, launcher } = install({ platforms: [reported], commands: ["demo", "other"], daemons: ["demo-daemon"] });
+    const { installScript, binary, launcher } = install({ ...PLAIN, commands: ["demo", "other"], daemons: ["demo-daemon"] });
     const { env } = scratchHome();
-    expect(spawnSync("node", [installScript], { encoding: "utf8", env }).status).toBe(0);
+    expect(run({ ...HERE, cmd: ["node", installScript], env }).status).toBe(0);
 
     for (const command of ["demo", "other", "demo-daemon"]) {
-      expect(sameFile(launcher(command), binaries[reported]!)).toBe(true);
+      expect(sameFile(launcher(command), binary(reported))).toBe(true);
     }
     // Run directly, as a shell would: the program itself answers, under the command's own name.
-    expect(spawnSync(launcher("other"), ["hello"], { encoding: "utf8" }).stdout.trim()).toBe(`${reported} hello`);
+    expect(run({ ...HERE, cmd: [launcher("other"), "hello"] }).stdout.trim()).toBe(`${reported} hello`);
   });
 
   test("registers each daemon its package.json's jive field lists, under the scratch HOME, and asks only its completion commands to set up completion", () => {
     const { base, installScript, launcher } = install({
-      platforms: [reported],
+      ...PLAIN,
       commands: ["demo", "other"],
       completionCommands: ["other"],
       daemons: ["demo-daemon"],
     });
     const { home, env, calls, records, serviceManagerCalls } = scratchHome();
-    const result = spawnSync("node", [installScript], { encoding: "utf8", env });
+    const result = run({ ...HERE, cmd: ["node", installScript], env });
 
     expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: "" });
     expect(calls()).toEqual([`other ${SET_UP_MISSING_COMPLETION_FLAG}`]);
-    expect(records()).toHaveLength(1);
-    const record = JSON.parse(readFileSync(records()[0]!, "utf8"));
+    const record = readRecord(only(records()));
     expect(record).toMatchObject({
       name: "demo-daemon",
       packageName: PKG,
       packageDir: base,
       executable: launcher("demo-daemon"),
-      kind: SERVICE_MANAGER_KIND[process.platform],
+      kind: Option.getOrThrow(maybeServiceManager),
       logPath: join(home, DAEMON_HOME_DIR, DAEMON_LOG_SUBDIR, `${record.id}.log`),
     });
     expect(record.id).toStartWith(`${DAEMON_ID_PREFIX}.test.demo.demo-daemon.`);
@@ -200,88 +259,129 @@ describe.skipIf(!(process.platform in SERVICE_MANAGER_KIND))("postinstall.cjs", 
    * the same scratch HOME, lists the daemon postinstall.cjs registered.
    */
   test("the library's daemon listing finds the daemon postinstall.cjs registered, with its log where the library expects", () => {
-    const { base, installScript, launcher } = install({ platforms: [reported], daemons: ["demo-daemon"] });
+    const { base, installScript, launcher } = install({ ...PLAIN, daemons: ["demo-daemon"] });
     const { home, env } = scratchHome();
-    expect(spawnSync("node", [installScript], { encoding: "utf8", env }).status).toBe(0);
+    expect(run({ ...HERE, cmd: ["node", installScript], env }).status).toBe(0);
 
     const library = join(import.meta.dir, "..", "public", "daemon.ts");
-    const listing = spawnSync(process.execPath, ["-e", `import { Effect } from "effect";
+    const listing = run({ ...HERE, env, cmd: [process.execPath, "-e", `import { Effect } from "effect";
       import { daemonStatuses } from ${JSON.stringify(library)};
       const statuses = await Effect.runPromise(daemonStatuses);
-      console.log(JSON.stringify(statuses.map(({ registration }) => registration)));`], { encoding: "utf8", env, cwd: import.meta.dir });
+      console.log(JSON.stringify(statuses.map(({ registration }) => registration)));`] });
     expect({ status: listing.status, stderr: listing.stderr }).toEqual({ status: 0, stderr: "" });
 
-    const registrations = JSON.parse(listing.stdout);
-    expect(registrations).toHaveLength(1);
-    const [registration] = registrations;
+    const listed = Schema.Array(Schema.Struct(Struct.omit(DaemonRecord.fields, ["executableDigest"])));
+    const registration = only(Schema.decodeUnknownSync(Schema.fromJsonString(listed))(listing.stdout));
     expect(registration).toMatchObject({
       name: "demo-daemon",
       packageName: PKG,
       packageDir: base,
       executable: launcher("demo-daemon"),
-      kind: SERVICE_MANAGER_KIND[process.platform],
+      kind: Option.getOrThrow(maybeServiceManager),
       logPath: join(home, DAEMON_HOME_DIR, DAEMON_LOG_SUBDIR, `${registration.id}.log`),
     });
     expect(registration.id).toStartWith(`${DAEMON_ID_PREFIX}.test.demo.demo-daemon.`);
   });
 
   test("runs every time, stays in place, and keeps its unchanged daemon's registration", () => {
-    const { installScript, launcher } = install({ platforms: [reported], daemons: ["demo-daemon"] });
+    const { installScript, launcher } = install({ ...PLAIN, daemons: ["demo-daemon"] });
     const { env, records } = scratchHome();
-    const runs = [1, 2].map(() => spawnSync("node", [installScript], { encoding: "utf8", env }));
+    const runs = ["Creating", "Keeping"].map((does) => ({ does, result: run({ ...HERE, cmd: ["node", installScript], env }) }));
 
-    expect(runs.map((result) => ({ status: result.status, stderr: result.stderr })))
-      .toEqual([{ status: 0, stderr: "" }, { status: 0, stderr: "" }]);
-    expect(runs[0]!.stdout).toContain(`Creating daemon ${DAEMON_ID_PREFIX}.test.demo.demo-daemon.`);
-    expect(runs[1]!.stdout).toContain(`Keeping daemon ${DAEMON_ID_PREFIX}.test.demo.demo-daemon.`);
+    for (const { does, result } of runs) {
+      expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: "" });
+      expect(result.stdout).toContain(`${does} daemon ${DAEMON_ID_PREFIX}.test.demo.demo-daemon.`);
+    }
     expect(existsSync(installScript)).toBe(true);
-    expect(spawnSync(launcher("demo"), ["hello"], { encoding: "utf8" }).stdout.trim()).toBe(`${reported} hello`);
+    expect(run({ ...HERE, cmd: [launcher("demo"), "hello"] }).stdout.trim()).toBe(`${reported} hello`);
     expect(records()).toHaveLength(1);
   });
 
   test("has written the whole daemon record, kind and unit included, by the time the unit starts", () => {
-    const { installScript } = install({ platforms: [reported], daemons: ["demo-daemon"] });
+    const { installScript } = install({ ...PLAIN, daemons: ["demo-daemon"] });
     const { home, env } = scratchHome();
-    expect(spawnSync("node", [installScript], { encoding: "utf8", env }).status).toBe(0);
+    expect(run({ ...HERE, cmd: ["node", installScript], env }).status).toBe(0);
 
-    const recordWhenStarted = JSON.parse(readFileSync(join(home, "records-when-started"), "utf8"));
-    expect(recordWhenStarted).toMatchObject({
+    expect(readRecord(join(home, "records-when-started"))).toMatchObject({
       name: "demo-daemon",
       packageName: PKG,
-      kind: SERVICE_MANAGER_KIND[process.platform],
+      kind: Option.getOrThrow(maybeServiceManager),
       unit: expect.stringContaining(`${DAEMON_ID_PREFIX}.test.demo.demo-daemon.`),
       logPath: expect.stringContaining(join(home, DAEMON_HOME_DIR, DAEMON_LOG_SUBDIR)),
     });
   });
 
   test(`with ${REPAIR_ONLY_FLAG}, links the commands, registers nothing and removes this copy's earlier registration`, () => {
-    const { installScript, binaries, launcher } = install({ platforms: [reported], completionCommands: ["demo"], daemons: ["demo-daemon"] });
+    const { installScript, binary, launcher } = install({ ...PLAIN, completionCommands: ["demo"], daemons: ["demo-daemon"] });
     const { env, calls, records } = scratchHome();
-    expect(spawnSync("node", [installScript], { encoding: "utf8", env }).status).toBe(0);
+    expect(run({ ...HERE, cmd: ["node", installScript], env }).status).toBe(0);
     expect(records()).toHaveLength(1);
 
-    const repair = spawnSync("node", [installScript, REPAIR_ONLY_FLAG], { encoding: "utf8", env });
+    const repair = run({ ...HERE, cmd: ["node", installScript, REPAIR_ONLY_FLAG], env });
     expect(repair.status).toBe(0);
     expect(repair.stdout).toContain(`${REPAIR_ONLY_FLAG} was passed: not registering demo-daemon`);
     expect(records()).toEqual([]);
-    expect(sameFile(launcher("demo"), binaries[reported]!)).toBe(true);
+    expect(sameFile(launcher("demo"), binary(reported))).toBe(true);
     // Completion was set up by the first run only.
     expect(calls()).toEqual([`demo ${SET_UP_MISSING_COMPLETION_FLAG}`]);
   });
+
+  test("in CI, links the commands, registers nothing and starts nothing", () => {
+    const { installScript, binary, launcher } = install({ ...PLAIN, daemons: ["demo-daemon"] });
+    const { env, records, serviceManagerCalls } = scratchHome();
+    const result = run({ ...HERE, cmd: ["node", installScript], env: { ...env, CI: "true" } });
+    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: "" });
+    expect(result.stdout).toBe("CI is set: not registering demo-daemon\n");
+    expect({ records: records(), calls: serviceManagerCalls() }).toEqual({ records: [], calls: [] });
+    expect(sameFile(launcher("demo"), binary(reported))).toBe(true);
+  });
+
+  test("removes the registration of a daemon the package no longer has, and of no other package", () => {
+    const { base, installScript } = install({ ...PLAIN, daemons: ["demo-daemon"] });
+    const { env, records } = scratchHome();
+    expect(run({ ...HERE, cmd: ["node", installScript], env }).status).toBe(0);
+    const recordPath = only(records());
+    const record = readRecord(recordPath);
+    const [unitFile] = record.files;
+    const anothers = join(dirname(recordPath), "another.json");
+    writeFileSync(anothers, JSON.stringify({ ...record, packageName: "@test/another" }));
+
+    const manifest = Schema.decodeUnknownSync(PublishedManifest)(readFileSync(join(base, "package.json"), "utf8"));
+    writeFileSync(join(base, "package.json"), JSON.stringify({ ...manifest, jive: { daemons: [], completionCommands: [] } }));
+    const upgraded = run({ ...HERE, cmd: ["node", installScript], env });
+    expect(upgraded.stdout).toBe(`Removing daemon ${record.id} (no longer part of ${PKG})\n`);
+    expect({ records: records(), unitFileLeft: existsSync(unitFile) }).toEqual({ records: [anothers], unitFileLeft: false });
+  });
+
+  test("replaces a daemon's own record that can't be read, saying so, and leaves alone one it can't tell is its package's", () => {
+    const { installScript } = install({ ...PLAIN, daemons: ["demo-daemon"] });
+    const { env, records } = scratchHome();
+    expect(run({ ...HERE, cmd: ["node", installScript], env }).status).toBe(0);
+    const recordPath = only(records());
+    const unreadable = join(dirname(recordPath), "another.json");
+    for (const path of [recordPath, unreadable]) writeFileSync(path, "{ not json");
+
+    const second = run({ ...HERE, cmd: ["node", installScript], env });
+    expect(second.status).toBe(0);
+    expect(second.stderr).toStartWith(`Replacing ${recordPath}, which could not be read: `);
+    expect(second.stdout).toContain(`Creating daemon ${DAEMON_ID_PREFIX}.test.demo.demo-daemon.`);
+    expect(readRecord(recordPath).name).toBe("demo-daemon");
+    expect(readFileSync(unreadable, "utf8")).toBe("{ not json");
+  });
 });
 
-describe.skipIf(!(process.platform in SERVICE_MANAGER_KIND))("a command's first run, when the package manager skipped postinstall.cjs", () => {
+describe.skipIf(Option.isNone(maybeServiceManager))("a command's first run, when the package manager skipped postinstall.cjs", () => {
   test("sets the package up as postinstall.cjs would, then runs what was typed", () => {
-    const { binaries, launcher } = install({ platforms: [reported], commands: ["demo", "other"], completionCommands: ["demo"], daemons: ["demo-daemon"] });
+    const { binary, launcher } = install({ ...PLAIN, commands: ["demo", "other"], completionCommands: ["demo"], daemons: ["demo-daemon"] });
     const { env, calls, records } = scratchHome();
-    const result = spawnSync("node", [launcher("other"), "hello"], { encoding: "utf8", env });
+    const result = run({ ...HERE, cmd: ["node", launcher("other"), "hello"], env });
 
     expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: "" });
     // The command's own stdout reaches the caller; what completion setup printed does not.
-    expect(result.stdout.trim().split("\n").at(-1)).toBe(`${reported} hello`);
+    expect(result.stdout).toEndWith(`\n${reported} hello\n`);
     expect(calls()).toEqual([`demo ${SET_UP_MISSING_COMPLETION_FLAG}`, "other hello"]);
     for (const command of ["demo", "other", "demo-daemon"]) {
-      expect(sameFile(launcher(command), binaries[reported]!)).toBe(true);
+      expect(sameFile(launcher(command), binary(reported))).toBe(true);
     }
     expect(records()).toHaveLength(1);
   });
@@ -289,7 +389,7 @@ describe.skipIf(!(process.platform in SERVICE_MANAGER_KIND))("a command's first 
   test("leaves completion alone for a shell's or launcher's own call, and for a command not built with Cli", () => {
     const launch = (completionCommands: ReadonlyArray<string>, ...args: Array<string>) => {
       const { env, calls } = scratchHome();
-      spawnSync("node", [install({ platforms: [reported], completionCommands }).launcher("demo"), ...args], { encoding: "utf8", env });
+      run({ ...HERE, cmd: ["node", install({ ...PLAIN, completionCommands }).launcher("demo"), ...args], env });
       return calls();
     };
     expect(launch(["demo"], COMPGEN_FLAG, "")).toEqual([`demo ${COMPGEN_FLAG}`]);
@@ -299,28 +399,32 @@ describe.skipIf(!(process.platform in SERVICE_MANAGER_KIND))("a command's first 
   });
 
   test("passes the program's exit status on", () => {
-    const { launcher, binaries } = install({ platforms: [reported] });
-    writeFileSync(binaries[reported]!, "#!/bin/sh\nexit 7\n");
-    expect(spawnSync("node", [launcher("demo")], { encoding: "utf8", env: scratchHome().env }).status).toBe(7);
+    const { launcher, binary } = install(PLAIN);
+    writeFileSync(binary(reported), "#!/bin/sh\nexit 7\n");
+    expect(run({ ...HERE, cmd: ["node", launcher("demo")], env: scratchHome().env }).status).toBe(7);
+  });
+
+  test("exits 1 when a signal stops the program, which then has no exit status", () => {
+    const { launcher, binary } = install(PLAIN);
+    writeFileSync(binary(reported), "#!/bin/sh\nkill -KILL $$\n");
+    expect(run({ ...HERE, cmd: ["node", launcher("demo")], env: scratchHome().env }).status).toBe(1);
   });
 });
 
-describe.skipIf(!(process.platform in SERVICE_MANAGER_KIND))("a bun global install from a local folder", () => {
+describe.skipIf(Option.isNone(maybeServiceManager))("a bun global install from a local folder", () => {
   /**
    * The setup agenticloud-connect runs: `bun add -g --trust <checkout>/dist/base`, whose postinstall is
    * `node ./postinstall.cjs`, then any other global install, which may rerun that trusted postinstall.
    */
   test("leaves later global installs of other packages working", () => {
-    const { base, binaries } = install({ platforms: [reported] });
+    const { base, binary } = install(PLAIN);
     const { home, env } = scratchHome();
-    const manifest = JSON.parse(readFileSync(join(base, "package.json"), "utf8"));
-    manifest.optionalDependencies = { [`${PKG}-${reported}`]: `file:${dirname(binaries[reported]!)}` };
-    writeFileSync(join(base, "package.json"), JSON.stringify(manifest));
+    dependOnFolder({ base, platformFolder: dirname(binary(reported)) });
     const other = join(home, "other");
     mkdirSync(other);
     writeFileSync(join(other, "package.json"), JSON.stringify({ name: "@test/other", version: "1.0.0" }));
     const bunEnv = { ...env, BUN_INSTALL: join(home, ".bun") };
-    const bunAdd = (...args: Array<string>) => spawnSync(process.execPath, ["add", "-g", ...args], { encoding: "utf8", env: bunEnv });
+    const bunAdd = (...args: ReadonlyArray<string>) => run({ ...HERE, cmd: [process.execPath, "add", "-g", ...args], env: bunEnv });
 
     const first = bunAdd("--trust", base);
     expect({ status: first.status, stderr: first.stderr }).toMatchObject({ status: 0 });
@@ -340,10 +444,10 @@ describe.skipIf(!(process.platform in SERVICE_MANAGER_KIND))("a bun global insta
  * any macOS or Linux machine, CI's included.
  */
 function serviceManagerHome(input: { readonly platform: "darwin" | "linux" }) {
-  const home = realpathSync(mkdtempSync(join(tmpdir(), "postinstall-service-manager-")));
+  const home = mkdtempSync(join(scratch, "service-manager-"));
   const fakeBin = join(home, "fake-bin");
   mkdirSync(fakeBin);
-  const realNode = spawnSync("node", ["-p", "process.execPath"], { encoding: "utf8" }).stdout.trim();
+  const realNode = nodePrints("process.execPath");
   const reportPlatform = join(home, "report-platform.cjs");
   writeFileSync(reportPlatform, `Object.defineProperty(process, "platform", { value: ${JSON.stringify(input.platform)} });\n`);
   const scripts: Record<string, ReadonlyArray<string>> = {
@@ -380,20 +484,13 @@ function serviceManagerHome(input: { readonly platform: "darwin" | "linux" }) {
     chmodSync(join(fakeBin, command), 0o755);
   }
   const lines = (file: string) => existsSync(join(home, file)) ? readFileSync(join(home, file), "utf-8").trim().split("\n") : [];
-  const records = () => {
-    const registry = join(home, DAEMON_HOME_DIR, DAEMON_REGISTRY_SUBDIR);
-    return existsSync(registry) ? readdirSync(registry).filter((entry) => entry.endsWith(".json")).map((entry) => join(registry, entry)) : [];
-  };
   return {
     home,
     env: { HOME: home, PATH: [fakeBin, dirname(process.execPath), "/usr/bin", "/bin"].join(":") },
     node: join(fakeBin, "node"),
     events: () => lines("daemon-events"),
     serviceManagerCalls: () => lines("service-manager-calls"),
-    record: () => {
-      expect(records()).toHaveLength(1);
-      return JSON.parse(readFileSync(records()[0]!, "utf8"));
-    },
+    record: () => readRecord(only(recordsIn(home))),
     /** The service manager forgets the unit, as after `launchctl bootout` or `systemctl --user stop` by hand. */
     unload: (unit: string) => rmSync(join(home, "service-manager-state", unit), { force: true }),
   };
@@ -411,15 +508,41 @@ describe.skipIf(process.platform === "win32").each([
   { kind: "systemd", platform: "linux" as const },
 ])("installing over a running $kind daemon", ({ platform }) => {
   const installed = () => {
-    const pkg = install({ platforms: [reported], daemons: ["demo-daemon"] });
+    const pkg = install({ ...PLAIN, daemons: ["demo-daemon"] });
     const machine = serviceManagerHome({ platform });
-    const runInstall = () => spawnSync(machine.node, [pkg.installScript], { encoding: "utf8", env: machine.env });
+    const runInstall = () => run({ ...HERE, cmd: [machine.node, pkg.installScript], env: machine.env });
     const first = runInstall();
     expect({ status: first.status, stderr: first.stderr }).toEqual({ status: 0, stderr: "" });
     const record = machine.record();
     expect(machine.events()).toEqual([`start ${record.unit}`]);
     return { pkg, machine, runInstall, record };
   };
+
+  /** Puts a program in place of a fake service manager's command. */
+  const replaceCommand = (input: { readonly home: string; readonly command: string; readonly script: string }) =>
+    replaceFile({ path: join(input.home, "fake-bin", input.command), contents: `#!/bin/sh\n${input.script}\n` });
+
+  test("says why a daemon this version no longer has could not be stopped, and removes its registration all the same", () => {
+    const { pkg, machine, runInstall, record } = installed();
+    const manifestPath = join(pkg.base, "package.json");
+    const manifest = Schema.decodeUnknownSync(PublishedManifest)(readFileSync(manifestPath, "utf8"));
+    writeFileSync(manifestPath, JSON.stringify({ ...manifest, jive: { daemons: [], completionCommands: [] } }));
+    replaceCommand({ home: machine.home, command: platform === "darwin" ? "launchctl" : "systemctl", script: "echo refused >&2; exit 1" });
+
+    const { status, stderr } = runInstall();
+    expect({ status, stderr }).toEqual({ status: 0, stderr: `  ${record.unregister.join(" ")} failed: refused\n` });
+    expect(recordsIn(machine.home)).toEqual([]);
+  });
+
+  test("records the SHA-256 of a program too large to read at once", () => {
+    const pkg = install({ ...PLAIN, daemons: ["demo-daemon"] });
+    const machine = serviceManagerHome({ platform });
+    writeFileSync(pkg.binary(reported), `#!/bin/sh\nexit 0\n${Array.from({ length: 300_000 }, (_, line) => `# ${line}\n`).join("")}`);
+    expect(run({ ...HERE, cmd: [machine.node, pkg.installScript], env: machine.env }).status).toBe(0);
+    const program = readFileSync(pkg.binary(reported));
+    expect(program.length).toBeGreaterThan(2 * 1024 * 1024);
+    expect(machine.record().executableDigest).toBe(createHash("sha256").update(program).digest("hex"));
+  });
 
   test("leaves the daemon running when its unit file and executable are unchanged", () => {
     const { machine, runInstall, record } = installed();
@@ -433,19 +556,19 @@ describe.skipIf(process.platform === "win32").each([
 
   test("restarts the daemon on the new executable when the executable's content changed", () => {
     const { pkg, machine, runInstall, record } = installed();
-    replaceFile({ path: pkg.binaries[reported]!, contents: "#!/bin/sh\necho upgraded\n" });
+    replaceFile({ path: pkg.binary(reported), contents: "#!/bin/sh\necho upgraded\n" });
     const second = runInstall();
 
     expect({ status: second.status, stderr: second.stderr }).toEqual({ status: 0, stderr: "" });
     expect(second.stdout).toContain(`Replacing existing daemon ${record.id}`);
     expect(machine.events()).toEqual([`start ${record.unit}`, `stop ${record.unit}`, `start ${record.unit}`]);
     expect(machine.record().executableDigest).not.toBe(record.executableDigest);
-    expect(sameFile(pkg.launcher("demo-daemon"), pkg.binaries[reported]!)).toBe(true);
+    expect(sameFile(pkg.launcher("demo-daemon"), pkg.binary(reported))).toBe(true);
   });
 
   test("restarts the daemon and rewrites its unit file when the unit file on disk differs", () => {
     const { machine, runInstall, record } = installed();
-    const unitFile = record.files[0];
+    const [unitFile] = record.files;
     const rendered = readFileSync(unitFile, "utf8");
     writeFileSync(unitFile, `${rendered}\n# changed\n`);
     const second = runInstall();
@@ -470,16 +593,14 @@ describe.skipIf(process.platform === "win32").each([
    * itself with `bun add --no-cache -g @jive-sh/skill-sync@<version>`.
    */
   test("leaves a trusted folder package's daemon running through a bun global install of another package", () => {
-    const { base, binaries } = install({ platforms: [reported], daemons: ["demo-daemon"] });
+    const { base, binary } = install({ ...PLAIN, daemons: ["demo-daemon"] });
     const machine = serviceManagerHome({ platform });
-    const manifest = JSON.parse(readFileSync(join(base, "package.json"), "utf8"));
-    manifest.optionalDependencies = { [`${PKG}-${reported}`]: `file:${dirname(binaries[reported]!)}` };
-    writeFileSync(join(base, "package.json"), JSON.stringify(manifest));
+    dependOnFolder({ base, platformFolder: dirname(binary(reported)) });
     const other = join(machine.home, "other");
     mkdirSync(other);
     writeFileSync(join(other, "package.json"), JSON.stringify({ name: "@test/other", version: "1.0.0" }));
-    const bunAdd = (...args: Array<string>) =>
-      spawnSync(process.execPath, ["add", "-g", ...args], { encoding: "utf8", env: { ...machine.env, BUN_INSTALL: join(machine.home, ".bun") } });
+    const bunAdd = (...args: ReadonlyArray<string>) =>
+      run({ ...HERE, cmd: [process.execPath, "add", "-g", ...args], env: { ...machine.env, BUN_INSTALL: join(machine.home, ".bun") } });
 
     expect(bunAdd("--trust", base).status).toBe(0);
     const record = machine.record();
@@ -493,25 +614,32 @@ describe.skipIf(process.platform === "win32").each([
   }, 60_000);
 });
 
-describe.skipIf(!(process.platform in SERVICE_MANAGER_KIND))("repairing a half-written daemon record", () => {
+test.skipIf(process.platform === "win32")("says why systemd could not reload its units", () => {
+  const { installScript } = install({ ...PLAIN, daemons: ["demo-daemon"] });
+  const machine = serviceManagerHome({ platform: "linux" });
+  replaceFile({ path: join(machine.home, "fake-bin", "systemctl"), contents: '#!/bin/sh\ncase "$*" in *daemon-reload*) echo "no bus" >&2; exit 1;; esac\n' });
+  const { status, stderr } = run({ ...HERE, cmd: [machine.node, installScript], env: machine.env });
+  expect({ status, stderr }).toEqual({ status: 0, stderr: "  systemctl --user daemon-reload failed: no bus\n" });
+});
+
+describe.skipIf(Option.isNone(maybeServiceManager))("repairing a half-written daemon record", () => {
   /**
    * A registration made by postinstall.cjs, then cut back to what jive-abstract-library 0.14.1 and earlier left when an
    * install stopped after writing the record and before registering: no kind, unit or logPath.
    */
   test("deletes it, runs nothing, and warns that the package that wrote it must be reinstalled", async () => {
-    const { base, installScript } = install({ platforms: [reported], daemons: ["demo-daemon"] });
+    const { base, installScript } = install({ ...PLAIN, daemons: ["demo-daemon"] });
     const { home, env, records } = scratchHome();
-    expect(spawnSync("node", [installScript], { encoding: "utf8", env }).status).toBe(0);
-    const [recordPath] = records();
-    const { kind: _kind, unit: _unit, logPath: _logPath, ...half } = JSON.parse(readFileSync(recordPath!, "utf8"));
-    writeFileSync(recordPath!, JSON.stringify(half));
+    expect(run({ ...HERE, cmd: ["node", installScript], env }).status).toBe(0);
+    const recordPath = only(records());
+    writeFileSync(recordPath, JSON.stringify(Struct.omit(readRecord(recordPath), ["kind", "unit", "logPath"])));
 
     const logs: Array<{ readonly level: string; readonly message: string }> = [];
     const spawned: Array<string> = [];
     const osPlatform = OSPlatformImpl.mockLayer({
       *getHomeDirectory() { return home; },
       *spawnProcess(spawn: SpawnProcessInput) {
-        spawned.push([spawn.command, ...(spawn.args ?? [])].join(" "));
+        spawned.push(spawn.command);
         return { exitCode: 0, stdout: "", stderr: "" };
       },
     });

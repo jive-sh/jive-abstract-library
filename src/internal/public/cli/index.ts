@@ -19,12 +19,20 @@
  *     description: "Clone a repo into the workspace",
  *     *choices() { return yield* git.localOrgs(); },
  *     next: (org) => Cli.command({
+ *       description: `Clone a repo of ${org}`,
  *       flags: { shallow: Cli.flag.boolean({ description: "Clone without history" }) },
  *       *run({ flags }) { yield* workspace.load({ org, shallow: flags.shallow }); },
  *     }),
  *   }),
  * });
  * BunRuntime.runMain(pipe(Cli.run(jive, { version }), Effect.provide(AppLayer), Effect.provide(Cli.terminalLogger), Effect.provide(BunServices.layer)));
+ * ```
+ *
+ * A helper that takes part of a tree from its caller names that part's errors and services, so they reach `run`:
+ *
+ * ```ts
+ * const orgChoice = <E, R>(next: (org: string) => Cli.Node<E, R>) =>
+ *   Cli.choose({ description: "An organization", *choices() { return yield* git.localOrgs(); }, next });
  * ```
  */
 export { make, choose, command, passThroughCommand, flag, type Cli, type Choice, type Command, type CommandInput, type PassThroughWords, type Errors, type FlagValues, type Services, type Group, type Node } from "./tree";

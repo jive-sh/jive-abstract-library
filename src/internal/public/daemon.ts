@@ -19,7 +19,7 @@ const layer = pipe(
   DaemonImpl.Layer,
   Layer.provideMerge(OSPlatformImpl.Layer),
   Layer.provideMerge(BunFileSystem.layer),
-) satisfies Layer.Layer<any, any, never>;
+) satisfies Layer.Layer<never, unknown, never>;
 
 /**
  * The one thing every registered daemon has to do, offered as a single call so no daemon has to remember it.
@@ -54,14 +54,14 @@ function* supervise(): EffectGen<void, string, LibraryModules.Daemon | FileSyste
 
   yield* Effect.forever(Effect.gen(function* () {
     yield* Effect.sleep(CHECK_INTERVAL);
-    const registration = yield* daemon.currentRegistration();
-    if (Option.isNone(registration)) return;
+    const maybeRegistration = yield* daemon.currentRegistration();
+    if (Option.isNone(maybeRegistration)) return;
 
-    const executable = registration.value.executable;
+    const executable = maybeRegistration.value.executable;
     if (yield* Effect.orDie(fs.exists(executable))) return;
 
     yield* Effect.log(`${executable} no longer exists — removing this daemon's registration`);
-    yield* daemon.deregister(registration.value);
+    yield* daemon.deregister(maybeRegistration.value);
     yield* Effect.sync(() => process.exit(0));
   }));
 }

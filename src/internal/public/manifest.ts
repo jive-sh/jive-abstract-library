@@ -1,4 +1,4 @@
-import { Schema, SchemaTransformation } from "effect";
+import { Option, Schema, SchemaTransformation, Struct } from "effect";
 import { RESERVED_COPY_PATHS } from "./copy";
 
 /**
@@ -63,7 +63,7 @@ const EnvironmentName = Schema.NonEmptyString
     (name: string) =>
       RESERVED_ENVIRONMENTS.some((reserved) => isEnvironment(name, reserved))
         ? `"${name}": ${reservedEnvironmentMessage}`
-        : undefined,
+        : true,
     {
       toJsonSchema: () => ({
         pattern: reservedEnvironmentPattern.source,
@@ -153,15 +153,15 @@ const daemonsDescription =
   'Every `src/daemons/` entry, by file name without its extension, e.g. ["ozy-signing-agent"]. The build fails if this and the files disagree. Each installed copy of the package gets its own registration, so how many daemons run is decided by where the package is installed, not here.';
 
 /**
- * Whether a server URL may be called: https anywhere, or plain http to this machine, where a local Convex
+ * Why a server URL may not be called; none for https anywhere, and for plain http to this machine, where a local Convex
  * backend serves without TLS.
  */
-function serverUrlProblem(url: string): string | undefined {
-  if (!URL.canParse(url)) return `"${url}" is not an absolute URL`;
+function serverUrlProblem(url: string): Option.Option<string> {
+  if (!URL.canParse(url)) return Option.some(`"${url}" is not an absolute URL`);
   const { protocol, hostname } = new URL(url);
-  if (protocol === "https:") return undefined;
-  if (protocol === "http:" && (hostname === "localhost" || hostname === "127.0.0.1")) return undefined;
-  return `"${url}" must use https (plain http only to localhost or 127.0.0.1)`;
+  if (protocol === "https:") return Option.none();
+  if (protocol === "http:" && (hostname === "localhost" || hostname === "127.0.0.1")) return Option.none();
+  return Option.some(`"${url}" must use https (plain http only to localhost or 127.0.0.1)`);
 }
 
 /**
@@ -175,7 +175,7 @@ const ProvisionWithJive = Schema.Struct({
   // A description goes on before `check`: one set after it does not reach the generated JSON Schema.
   serverUrl: Schema.NonEmptyString
     .annotate({ description: 'The Jive server deployment\'s URL, e.g. "https://api.jive.sh".' })
-    .check(Schema.makeFilter(serverUrlProblem)),
+    .check(Schema.makeFilter((url) => Option.getOrElse(serverUrlProblem(url), () => true))),
 });
 export type ProvisionWithJive = Schema.Schema.Type<typeof ProvisionWithJive>;
 
@@ -219,7 +219,7 @@ export function makeLibrarySchema(input: LibrarySchemaInput): typeof LibrarySche
   return Schema.Struct({
     daemons: DaemonDeclarations
       .annotate({ description: daemonsDescription })
-      .check(Schema.makeFilter(() => undefined, {
+      .check(Schema.makeFilter(() => true, {
         toJsonSchema: () => ({
           items: { enum: [...input.daemonNames] },
           uniqueItems: true,
@@ -229,14 +229,14 @@ export function makeLibrarySchema(input: LibrarySchemaInput): typeof LibrarySche
       })),
     copy: CopyDeclarations
       .annotate({ description: copyDescription })
-      .check(Schema.makeFilter(() => undefined, {
+      .check(Schema.makeFilter(() => true, {
         toJsonSchema: () => ({
           items: { enum: [...input.copyablePaths] },
           uniqueItems: true,
         }),
       })),
     provisionWithJive: ProvisionWithJiveSchema,
-  }) as unknown as typeof LibrarySchema;
+  });
 }
 
 export const LibrarySchema = Schema.Struct({
@@ -256,13 +256,9 @@ export const JivePackageConfig = Schema.Struct({
 });
 export type JivePackageConfig = Schema.Schema.Type<typeof JivePackageConfig>;
 
-const requiredScriptFields = Object.fromEntries(
-  REQUIRED_SCRIPTS.map((script) => [script, Schema.NonEmptyString]),
-) as { readonly [Script in (typeof REQUIRED_SCRIPTS)[number]]: typeof Schema.NonEmptyString };
+const requiredScriptFields = Struct.Record(REQUIRED_SCRIPTS, Schema.NonEmptyString);
 
-const generatedFields = Object.fromEntries(
-  GENERATED_PACKAGE_JSON_FIELDS.map((field) => [field, Schema.optionalKey(Schema.Never)]),
-) as { readonly [Field in (typeof GENERATED_PACKAGE_JSON_FIELDS)[number]]: Schema.optionalKey<typeof Schema.Never> };
+const generatedFields = Struct.Record(GENERATED_PACKAGE_JSON_FIELDS, Schema.optionalKey(Schema.Never));
 
 /**
  * The package.json fields every package extending a Jive abstract has, with the abstract's own blocks
@@ -314,7 +310,7 @@ export function makeJivePackageJsonSchema<const AbstractFields extends Schema.St
  * only copyable paths.
  */
 export function makePackageJsonSchema(input: LibrarySchemaInput): typeof PackageJsonSchema {
-  return Schema.Struct(packageJsonFields(makeLibrarySchema(input))) as unknown as typeof PackageJsonSchema;
+  return Schema.Struct(packageJsonFields(makeLibrarySchema(input)));
 }
 
 export const PackageJsonSchema = Schema.Struct(packageJsonFields(LibrarySchema));

@@ -1,19 +1,25 @@
-import { describe, expect, test } from "bun:test";
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { afterAll, describe, expect, test } from "bun:test";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Effect, Option, Result } from "effect";
+import { Effect, Logger, Option, Result, pipe } from "effect";
 import { effunct, type EffectGen } from "effective-modules";
 import { installedPackageLayer } from "../../public/upgrade";
 import { libraryModules } from "../index";
-import type { IInstalledPackage, Install, PackageManagerName, PlatformPackage } from "./interface";
+import { jsonFileText } from "../../common/json";
+import { InstallRun, type IInstalledPackage, type Install, type PackageManagerName, type PlatformPackage } from "./interface";
+
+const scratch = realpathSync(mkdtempSync(join(tmpdir(), "installed-package-test-")));
+afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+/** Root can read and write everything, whatever a file's mode says. */
+const isRoot = Option.exists(Option.fromUndefinedOr(process.getuid), (getuid) => getuid() === 0);
 
 const PKG = "@jive-sh/skill-sync";
 const TAGS = { latest: "0.4.5", "latest-darwin-arm64": "0.4.5-latest-darwin-arm64" };
 
 /** A directory holding a fake `name` command that prints `stdout` and exits with `code`, as the only thing on PATH. */
 function fakeManager(name: PackageManagerName, stdout: string, code = 0): Install {
-  const dir = mkdtempSync(join(tmpdir(), "fake-manager-"));
+  const dir = mkdtempSync(join(scratch, "fake-manager-"));
   writeFileSync(join(dir, "out"), stdout);
   writeFileSync(join(dir, name), `#!/bin/sh\necho "$@" > "${dir}/args"\ncat "${dir}/out"\nexit ${code}\n`);
   chmodSync(join(dir, name), 0o755);
@@ -30,7 +36,7 @@ const distTags = (install: Install) => Effect.runPromise(Effect.result(Effect.pr
 describe.skipIf(process.platform === "win32")("distTags", () => {
   test("reads npm's, pnpm's and bun's JSON", async () => {
     for (const name of ["npm", "pnpm", "bun"] as const) {
-      expect(await distTags(fakeManager(name, JSON.stringify(TAGS, null, 2)))).toEqual(Result.succeed(TAGS));
+      expect(await distTags(fakeManager(name, jsonFileText(TAGS)))).toEqual(Result.succeed(TAGS));
     }
   });
 
@@ -42,6 +48,12 @@ describe.skipIf(process.platform === "win32")("distTags", () => {
   test("a yarn error is a failure even though yarn exits zero", async () => {
     const result = await distTags(fakeManager("yarn", `${JSON.stringify({ type: "error", data: "Received invalid response from npm." })}\n`));
     expect(Result.isFailure(result) && result.failure).toContain("Received invalid response from npm.");
+  });
+
+  test("yarn events that answer nothing are a failure with all it printed", async () => {
+    const stdout = `${JSON.stringify({ type: "info", data: "nothing" })}\nnot an event\n${JSON.stringify({ type: "inspect" })}\n`;
+    const result = await distTags(fakeManager("yarn", stdout));
+    expect(Result.isFailure(result) && result.failure).toEndWith(stdout.trim());
   });
 
   test("a failing manager's output is in the failure", async () => {
@@ -59,7 +71,7 @@ describe("platform", () => {
   ));
 
   test("is the platform package installed beside the package, with the program its commands run", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "platform-test-")));
+    const root = mkdtempSync(join(scratch, "platform-"));
     for (const dir of [PKG, `${PKG}-linux-arm64`]) {
       mkdirSync(join(root, "node_modules", dir), { recursive: true });
       writeFileSync(join(root, "node_modules", dir, "package.json"), JSON.stringify({ name: PKG }));
@@ -72,24 +84,27 @@ describe("platform", () => {
   });
 
   test("is none when no platform package is installed", async () => {
-    const root = mkdtempSync(join(tmpdir(), "platform-test-"));
+    const root = mkdtempSync(join(scratch, "platform-"));
     mkdirSync(join(root, "node_modules", PKG), { recursive: true });
     const install: Install = { packageManager: "bun", scope: "global", cwd: root, packageDir: join(root, "node_modules", PKG), env: {} };
     expect(await platformOf(install)).toEqual(Option.none());
   });
 });
 
-const onInstalledPackage = <A>(use: (installedPackage: IInstalledPackage) => EffectGen<A, string>) => Effect.runPromise(Effect.provide(
+const resultOnInstalledPackage = <A>(use: (installedPackage: IInstalledPackage) => EffectGen<A, string>) => Effect.runPromise(pipe(
   effunct(function* () {
     return yield* use(yield* libraryModules.InstalledPackage);
   })(),
-  installedPackageLayer,
+  Effect.result,
+  Effect.provide(installedPackageLayer),
+  Effect.provide(Logger.layer([])),
 ));
+const onInstalledPackage = async <A>(use: (installedPackage: IInstalledPackage) => EffectGen<A, string>) => Result.getOrThrow(await resultOnInstalledPackage(use));
 
 describe.skipIf(process.platform === "win32")("installedProgram", () => {
   /** A command and the platform package's program, as separate files until a test links them. */
   function files() {
-    const dir = mkdtempSync(join(tmpdir(), "installed-program-test-"));
+    const dir = mkdtempSync(join(scratch, "installed-program-"));
     const platformPackage: PlatformPackage = { id: "linux-x64", programPath: join(dir, "multi-call-binary") };
     writeFileSync(platformPackage.programPath, "program");
     return { commandPath: join(dir, "command"), platformPackage };
@@ -111,10 +126,84 @@ describe.skipIf(process.platform === "win32")("installedProgram", () => {
   });
 });
 
-describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)("unwritableInstallDirectory", () => {
+describe.skipIf(process.platform === "win32" || isRoot)("a file that is there but can't be looked at", () => {
+  /** Runs `use` with `directory` closed to this process, and opens it again however that ends. */
+  async function whileClosed<A>(directory: string, use: () => Promise<A>): Promise<A> {
+    chmodSync(directory, 0o000);
+    try {
+      return await use();
+    } finally {
+      chmodSync(directory, 0o755);
+    }
+  }
+
+  test("fails installedProgram, rather than looking like an install that is replacing the command", async () => {
+    const closed = mkdtempSync(join(scratch, "closed-"));
+    const commandPath = join(closed, "command");
+    writeFileSync(commandPath, "");
+    const looked = await whileClosed(closed, () => resultOnInstalledPackage((installedPackage) =>
+      installedPackage.installedProgram({ commandPath, platformPackage: { id: "linux-x64", programPath: commandPath } })));
+    expect(looked).toEqual(expect.objectContaining({ _tag: "Failure", failure: expect.stringMatching(new RegExp(`^Cannot look at ${commandPath}: PermissionDenied`)) }));
+  });
+
+  test("fails an install whose install script can't be looked for, rather than skipping the script", async () => {
+    const install = fakeManager("bun", "");
+    const modules = join(install.cwd, "node_modules");
+    mkdirSync(modules);
+    const result = await whileClosed(modules, () => installVersion(install));
+    expect(result).toEqual(expect.objectContaining({
+      _tag: "Failure",
+      failure: expect.stringMatching(new RegExp(`^Cannot tell whether to run bun ${join(modules, PKG, "postinstall.cjs")}: PermissionDenied`)),
+    }));
+  });
+});
+
+/** Installs 1.0.0: in a child of this process, as `upgrade` does, unless told otherwise. */
+const installVersion = (install: Install, run: InstallRun = InstallRun.Attached()) => resultOnInstalledPackage((installedPackage) =>
+  installedPackage.installVersion({ packageName: PKG, install, version: "1.0.0", run }));
+
+describe.skipIf(process.platform === "win32")("a failed install in a process of its own", () => {
+  /** Installs with a manager that runs `script`; returns the failure and the record it names. */
+  async function failInstall(script: (outputDirectory: string) => ReadonlyArray<string>) {
+    const install = fakeManager("bun", "");
+    const outputDirectory = join(install.cwd, "output");
+    writeFileSync(join(install.cwd, "bun"), ["#!/bin/sh", ...script(outputDirectory), "exit 5"].join("\n"));
+    const result = await installVersion(install, InstallRun.Detached({ systemdUnit: false, outputDirectory }));
+    const failure = Option.getOrThrow(Result.getFailure(result));
+    return { failure, record: readFileSync(failure.slice(failure.lastIndexOf(" ") + 1), "utf8") };
+  }
+
+  test("keeps what it printed, and names its last error", async () => {
+    const { failure, record } = await failInstall(() => ["echo resolving", "echo 'error: EACCES' >&2"]);
+    expect(failure).toStartWith(`installing ${PKG}@1.0.0 exited with code 5: error: EACCES; its output is in `);
+    expect(record).toEndWith(`\n\nStandard output:\nRunning: bun add --no-cache -g ${PKG}@1.0.0\nresolving\n\nStandard error:\nerror: EACCES\n`);
+  });
+
+  test.skipIf(isRoot)("says which output it could not read, rather than that the install printed nothing", async () => {
+    const { failure, record } = await failInstall((outputDirectory) => ["echo lost >&2", `chmod 000 "${outputDirectory}/last-install.stderr"`]);
+    expect(failure).toStartWith(`installing ${PKG}@1.0.0 exited with code 5; its output is in `);
+    expect(record).toMatch(/\n\nStandard error:\n\(it could not be read: PermissionDenied.*\)\n$/);
+  });
+});
+
+describe.skipIf(process.platform === "win32")("installing in a child of this process", () => {
+  test("runs the manager, then the install script it left, and stops at a failure", async () => {
+    const install = fakeManager("bun", "");
+    writeFileSync(join(install.cwd, "bun"), `#!/bin/sh\necho "$@" >> "${install.cwd}/calls"\n[ "$1" = add ] || exit 6\n`);
+    expect(Result.isSuccess(await installVersion(install))).toBe(true);
+    expect(readFileSync(join(install.cwd, "calls"), "utf8")).toBe(`add --no-cache -g ${PKG}@1.0.0\n`);
+
+    const script = join(install.cwd, "node_modules", PKG, "postinstall.cjs");
+    mkdirSync(join(script, ".."), { recursive: true });
+    writeFileSync(script, "");
+    expect(await installVersion(install)).toEqual(Result.fail(`bun ${script} exited with code 6`));
+  });
+});
+
+describe.skipIf(process.platform === "win32" || isRoot)("unwritableInstallDirectory", () => {
   const unwritableOf = (install: Install) => onInstalledPackage((installedPackage) => installedPackage.unwritableInstallDirectory(install));
   function install() {
-    const root = mkdtempSync(join(tmpdir(), "unwritable-install-test-"));
+    const root = mkdtempSync(join(scratch, "unwritable-install-"));
     mkdirSync(join(root, "node_modules", PKG), { recursive: true });
     return { packageManager: "bun", scope: "local", cwd: root, packageDir: join(root, "node_modules", PKG), env: {} } satisfies Install;
   }
@@ -127,10 +216,14 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)("unwri
     const unwritableRoot = install();
     chmodSync(unwritableRoot.cwd, 0o555);
     const unwritableScope = install();
-    chmodSync(join(unwritableScope.cwd, "node_modules", "@jive-sh"), 0o555);
-    const found = [await unwritableOf(unwritableRoot), await unwritableOf(unwritableScope)];
-    chmodSync(unwritableRoot.cwd, 0o755);
-    chmodSync(join(unwritableScope.cwd, "node_modules", "@jive-sh"), 0o755);
-    expect(found).toEqual([Option.some(unwritableRoot.cwd), Option.some(join(unwritableScope.cwd, "node_modules", "@jive-sh"))]);
+    const scope = join(unwritableScope.cwd, "node_modules", "@jive-sh");
+    chmodSync(scope, 0o555);
+    try {
+      expect(await unwritableOf(unwritableRoot)).toEqual(Option.some(unwritableRoot.cwd));
+      expect(await unwritableOf(unwritableScope)).toEqual(Option.some(scope));
+    } finally {
+      chmodSync(unwritableRoot.cwd, 0o755);
+      chmodSync(scope, 0o755);
+    }
   });
 });

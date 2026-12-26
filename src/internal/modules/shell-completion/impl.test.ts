@@ -1,9 +1,9 @@
-import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { afterAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BunFileSystem } from "@effect/platform-bun";
-import { Effect, Layer, Option, Result, pipe } from "effect";
+import { Effect, Layer, Option, Record, Result, pipe } from "effect";
 import { effunct, type EffectGen } from "effective-modules";
 import { libraryModules, type LibraryModules } from "../index";
 import type { ProcessResult, SpawnProcessInput } from "../os-platform/interface";
@@ -12,38 +12,38 @@ import { ShellCompletionImpl } from "./impl";
 import { MissingCompletion, type IShellCompletion } from "./interface";
 import { startupBlock } from "./scripts";
 
+const scratch = mkdtempSync(join(tmpdir(), "shell-completion-test-"));
+afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+
 interface Machine {
-  readonly env?: Record<string, string>;
-  readonly os?: string;
-  /** What `findExecutable` finds, by command name; a `searchPath` lookup sees only names whose path is in it. */
-  readonly executables?: Record<string, string>;
+  readonly env: Readonly<Record<string, string>>;
+  readonly os: string;
+  /** What is installed, by command name; a lookup on a search path sees only those whose path is in it. */
+  readonly executables: Readonly<Record<string, string>>;
   /** This process's own executable. */
-  readonly executablePath?: string;
-  /** Answers to `spawnProcess`, by command. */
-  readonly answers?: Record<string, ProcessResult>;
+  readonly executablePath: string;
+  /** Answers to `spawnProcess`, by command; one with none can't be started. */
+  readonly answers: Readonly<Record<string, ProcessResult>>;
 }
+/** A Linux machine with nothing set or installed. Each test starts from it and says only what differs. */
+const BARE: Machine = { env: {}, os: "linux", executables: {}, executablePath: "/nowhere/self", answers: {} };
+const answering = (exitCode: number, stdout: string): ProcessResult => ({ exitCode, stdout, stderr: "" });
 
 /** Runs the real module against a fresh home and a fake host, recording every process it starts. */
-function onMachine(home: string, machine: Machine = {}) {
-  const env = machine.env ?? {};
+function onMachine(home: string, machine: Machine) {
   const spawned: Array<SpawnProcessInput> = [];
   const osPlatform = OSPlatformImpl.mockLayer({
-    *readEnv(name: string) { return Option.fromUndefinedOr(env[name]); },
+    *readEnv(name: string) { return Record.get(machine.env, name); },
     *getHomeDirectory() { return home; },
-    *getCurrentPlatform() { return { os: machine.os ?? "linux", cpu: "x64" }; },
-    *getExecutablePath() { return machine.executablePath ?? "/nowhere/self"; },
-    *findExecutable(command: string, options?: { readonly searchPath?: string }) {
-      const found = machine.executables?.[command];
-      if (found === undefined) return Option.none();
-      const searchPath = options?.searchPath;
-      const visible = searchPath === undefined || searchPath.split(":").some((dir) => found.startsWith(`${dir}/`));
-      return visible ? Option.some(found) : Option.none();
+    *getCurrentPlatform() { return { os: machine.os, cpu: "x64" }; },
+    *getExecutablePath() { return machine.executablePath; },
+    *findExecutable(command: string) { return Record.get(machine.executables, command); },
+    *findExecutableOnSearchPath({ command, searchPath }: { readonly command: string; readonly searchPath: string }) {
+      return Option.filter(Record.get(machine.executables, command), (found) => searchPath.split(":").some((dir) => found.startsWith(`${dir}/`)));
     },
     *spawnProcess(input: SpawnProcessInput) {
       spawned.push(input);
-      const answer = machine.answers?.[input.command];
-      if (answer === undefined) return yield* Effect.fail(`Failed to run ${input.command}: not found`);
-      return answer;
+      return yield* Effect.fromOption(Record.get(machine.answers, input.command), () => `Failed to run ${input.command}: not found`);
     },
   });
   const layer = pipe(ShellCompletionImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer));
@@ -61,14 +61,14 @@ function onMachine(home: string, machine: Machine = {}) {
   };
 }
 
-const freshHome = () => mkdtempSync(join(tmpdir(), "shell-completion-home-"));
+const freshHome = () => mkdtempSync(join(scratch, "home-"));
 const ZSH_LINE = `# begin jive completion\ncommand -v 'jive' >/dev/null 2>&1 && eval "$('jive' --completion zsh)"\n# end jive completion\n`;
 
 describe("setting up and removing Tab completion", () => {
   test("zsh: one guarded line in .zshrc that evaluates the installed command's script, keeping what was there", async () => {
     const home = freshHome();
     writeFileSync(join(home, ".zshrc"), "export EDITOR=vim\n");
-    const { setUp, remove } = onMachine(home, { env: { SHELL: "/bin/zsh" } });
+    const { setUp, remove } = onMachine(home, { ...BARE, env: { SHELL: "/bin/zsh" } });
 
     expect(await setUp()).toEqual(Result.succeed({ shell: "zsh", files: [join(home, ".zshrc")], warnings: [] }));
     expect(startupBlock("zsh", "jive")).toBe(ZSH_LINE);
@@ -88,24 +88,24 @@ describe("setting up and removing Tab completion", () => {
 
   test("zsh: honours ZDOTDIR", async () => {
     const home = freshHome();
-    const zdotdir = mkdtempSync(join(tmpdir(), "zdotdir-"));
-    await onMachine(home, { env: { SHELL: "/usr/bin/zsh", ZDOTDIR: zdotdir } }).setUp();
+    const zdotdir = mkdtempSync(join(scratch, "zdotdir-"));
+    await onMachine(home, { ...BARE, env: { SHELL: "/usr/bin/zsh", ZDOTDIR: zdotdir } }).setUp();
     expect(readFileSync(join(zdotdir, ".zshrc"), "utf-8")).toBe(ZSH_LINE);
     expect(existsSync(join(home, ".zshrc"))).toBe(false);
   });
 
   test("bash: .bash_profile on macOS, .bashrc elsewhere, created when missing", async () => {
     const mac = freshHome();
-    await onMachine(mac, { env: { SHELL: "/bin/bash" }, os: "darwin" }).setUp();
+    await onMachine(mac, { ...BARE, env: { SHELL: "/bin/bash" }, os: "darwin" }).setUp();
     expect(readFileSync(join(mac, ".bash_profile"), "utf-8")).toBe(startupBlock("bash", "jive"));
     const linux = freshHome();
-    await onMachine(linux, { env: { SHELL: "/usr/bin/bash" } }).setUp();
+    await onMachine(linux, { ...BARE, env: { SHELL: "/usr/bin/bash" } }).setUp();
     expect(readFileSync(join(linux, ".bashrc"), "utf-8")).toBe(startupBlock("bash", "jive"));
   });
 
   test("fish: a file of its own in fish's completions directory, deleted on removal", async () => {
     const home = freshHome();
-    const { setUp, remove } = onMachine(home, { env: { SHELL: "/opt/homebrew/bin/fish" } });
+    const { setUp, remove } = onMachine(home, { ...BARE, env: { SHELL: "/opt/homebrew/bin/fish" } });
     const file = join(home, ".config", "fish", "completions", "jive.fish");
     expect(await setUp()).toEqual(Result.succeed({ shell: "fish", files: [file], warnings: [] }));
     expect(readFileSync(file, "utf-8")).toBe(`# begin jive completion\ncommand -q 'jive'; and 'jive' --completion fish | source\n# end jive completion\n`);
@@ -118,6 +118,7 @@ describe("setting up and removing Tab completion", () => {
     const pwshProfile = join(home, "Documents", "PowerShell", "Profile.ps1");
     const windowsProfile = join(home, "OneDrive", "Documents", "WindowsPowerShell", "profile.ps1");
     const machine = onMachine(home, {
+      ...BARE,
       os: "win32",
       executables: { pwsh: "C:/Program Files/PowerShell/7/pwsh.exe", powershell: "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" },
       answers: {
@@ -132,13 +133,17 @@ describe("setting up and removing Tab completion", () => {
       warnings: [`powershell's execution policy is Restricted, which stops it running ${windowsProfile}; completion loads once it allows local scripts (Set-ExecutionPolicy -Scope CurrentUser RemoteSigned).`],
     }));
     for (const profile of [pwshProfile, windowsProfile]) expect(readFileSync(profile, "utf-8")).toBe(startupBlock("powershell", "jive"));
-    expect(machine.spawned[0]!.args).toEqual(["-NoProfile", "-NonInteractive", "-Command", "$PROFILE.CurrentUserAllHosts; Get-ExecutionPolicy"]);
+    for (const spawned of machine.spawned) {
+      expect(spawned).toMatchObject({ args: ["-NoProfile", "-NonInteractive", "-Command", "$PROFILE.CurrentUserAllHosts; Get-ExecutionPolicy"] });
+    }
+    expect(machine.spawned).toHaveLength(2);
   });
 
   test("PowerShell elsewhere: pwsh only, chosen when SHELL names it", async () => {
     const home = freshHome();
     const profile = join(home, ".config", "powershell", "profile.ps1");
     const setup = await onMachine(home, {
+      ...BARE,
       env: { SHELL: "/usr/local/bin/pwsh" },
       executables: { pwsh: "/usr/local/bin/pwsh", powershell: "/usr/local/bin/powershell" },
       answers: { "/usr/local/bin/pwsh": { exitCode: 0, stdout: `${profile}\nUnrestricted\n`, stderr: "" } },
@@ -149,17 +154,31 @@ describe("setting up and removing Tab completion", () => {
   test("removing what was never set up changes nothing and succeeds", async () => {
     const home = freshHome();
     writeFileSync(join(home, ".zshrc"), "untouched\n");
-    expect(Result.isSuccess(await onMachine(home, { env: { SHELL: "/bin/zsh" } }).remove())).toBe(true);
+    expect(Result.isSuccess(await onMachine(home, { ...BARE, env: { SHELL: "/bin/zsh" } }).remove())).toBe(true);
     expect(readFileSync(join(home, ".zshrc"), "utf-8")).toBe("untouched\n");
+  });
+
+  test("PowerShell that names no profile is a failure with what it said", async () => {
+    const asked = { exitCode: 0, stdout: "\r\n", stderr: "profile error\n" };
+    const machine = { ...BARE, env: { SHELL: "/usr/bin/pwsh" }, executables: { pwsh: "/usr/bin/pwsh" }, answers: { "/usr/bin/pwsh": asked } };
+    expect(await onMachine(freshHome(), machine).setUp()).toEqual(Result.fail("Could not ask /usr/bin/pwsh where its profile is: profile error"));
+  });
+
+  test("a startup file that can't be read is a failure, rather than one with nothing in it, and is left as it was", async () => {
+    const home = freshHome();
+    mkdirSync(join(home, ".zshrc"));
+    expect(await onMachine(home, { ...BARE, env: { SHELL: "/bin/zsh" } }).setUp()).toEqual(expect.objectContaining({
+      _tag: "Failure", failure: expect.stringMatching(new RegExp(`^Could not read ${join(home, ".zshrc")}: `)),
+    }));
   });
 
   test("refuses an unknown or missing shell, a missing PowerShell, and a name a shell cannot complete", async () => {
     const home = freshHome();
-    expect(await onMachine(home, { env: { SHELL: "/usr/bin/nu" } }).setUp())
+    expect(await onMachine(home, { ...BARE, env: { SHELL: "/usr/bin/nu" } }).setUp())
       .toEqual(Result.fail("Tab completion supports bash, zsh, fish and PowerShell; SHELL is /usr/bin/nu."));
-    expect(await onMachine(home).setUp()).toEqual(Result.fail("SHELL is not set, so there is no shell to set up."));
-    expect(await onMachine(home, { os: "win32" }).setUp()).toEqual(Result.fail("No PowerShell is installed: looked for pwsh and powershell on PATH."));
-    expect(await onMachine(home, { env: { SHELL: "/bin/zsh" } }).setUp("a b")).toEqual(Result.fail("'a b' is not a command name a shell can complete."));
+    expect(await onMachine(home, BARE).setUp()).toEqual(Result.fail("SHELL is not set, so there is no shell to set up."));
+    expect(await onMachine(home, { ...BARE, os: "win32" }).setUp()).toEqual(Result.fail("No PowerShell is installed: looked for pwsh and powershell on PATH."));
+    expect(await onMachine(home, { ...BARE, env: { SHELL: "/bin/zsh" } }).setUp("a b")).toEqual(Result.fail("'a b' is not a command name a shell can complete."));
   });
 });
 
@@ -173,7 +192,7 @@ describe("setting up missing Tab completion", () => {
     mkdirSync(join(home, "bin"));
     symlinkSync(self, join(home, "bin", "jive"));
     const env = { SHELL: "/bin/zsh", PATH: `${home}/project/node_modules/.bin:${home}/bin`, ...extraEnv };
-    return { home, self, machine: (more: Machine = {}) => onMachine(home, { env, executables: { jive: join(home, "bin", "jive") }, executablePath: self, ...more }) };
+    return { home, self, machine: () => onMachine(home, { ...BARE, env, executables: { jive: join(home, "bin", "jive") }, executablePath: self }) };
   }
 
   test("sets it up when the copy on the user's PATH is this one, then finds it already set up", async () => {
@@ -195,21 +214,17 @@ describe("setting up missing Tab completion", () => {
   test("a copy that is not the one on PATH asks that command which protocol it speaks", async () => {
     const home = freshHome();
     const env = { SHELL: "/bin/zsh", PATH: "/shims" };
-    const ask = (stdout: string, exitCode = 0) => onMachine(home, {
-      env,
-      executables: { jive: "/shims/jive.cmd" },
-      answers: { "/shims/jive.cmd": { exitCode, stdout, stderr: "" } },
-    });
-    const speaks = ask("1\n");
+    const executables = { jive: "/shims/jive.cmd" };
+    const speaks = onMachine(home, { ...BARE, env, executables, answers: { "/shims/jive.cmd": answering(0, "1\n") } });
     expect(Result.isSuccess(await speaks.setUpMissing()) && existsSync(join(home, ".zshrc"))).toBe(true);
-    expect(speaks.spawned.map((input) => [input.command, input.args, input.timeoutMs])).toEqual([["/shims/jive.cmd", ["--completion-protocol"], 5000]]);
+    expect(speaks.spawned).toEqual([expect.objectContaining({ command: "/shims/jive.cmd", args: ["--completion-protocol"], maybeTimeoutMs: Option.some(5000) })]);
 
     const other = freshHome();
-    for (const answer of [{ stdout: "2\n" }, { stdout: "usage: jive …\n", exitCode: 2 }]) {
-      const machine = onMachine(other, { env, executables: { jive: "/shims/jive.cmd" }, answers: { "/shims/jive.cmd": { exitCode: answer.exitCode ?? 0, stdout: answer.stdout, stderr: "" } } });
+    for (const answer of [answering(0, "2\n"), answering(2, "usage: jive …\n")]) {
+      const machine = onMachine(other, { ...BARE, env, executables, answers: { "/shims/jive.cmd": answer } });
       expect(await machine.setUpMissing()).toEqual(Result.succeed(MissingCompletion.NotOnPath()));
     }
-    expect(await onMachine(other, { env, executables: { jive: "/shims/jive.cmd" } }).setUpMissing())
+    expect(await onMachine(other, { ...BARE, env, executables }).setUpMissing())
       .toEqual(Result.succeed(MissingCompletion.NotOnPath()));
     expect(existsSync(join(other, ".zshrc"))).toBe(false);
   });
@@ -218,6 +233,7 @@ describe("setting up missing Tab completion", () => {
     const home = freshHome();
     // The only `jive` is in the project's node_modules/.bin, which the package manager put first on PATH.
     const machine = onMachine(home, {
+      ...BARE,
       env: { SHELL: "/bin/zsh", PATH: `${home}/project/node_modules/.bin:/usr/bin` },
       executables: { jive: `${home}/project/node_modules/.bin/jive` },
       answers: { [`${home}/project/node_modules/.bin/jive`]: { exitCode: 0, stdout: "1\n", stderr: "" } },

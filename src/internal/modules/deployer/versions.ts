@@ -1,3 +1,4 @@
+import { Option } from "effect";
 import { LATEST_ENVIRONMENT, LOCAL_ENVIRONMENT, PREVIEW_ENVIRONMENT, isEnvironment } from "../../public/manifest";
 
 /**
@@ -7,44 +8,34 @@ import { LATEST_ENVIRONMENT, LOCAL_ENVIRONMENT, PREVIEW_ENVIRONMENT, isEnvironme
 
 export const PREVIEW_SHA_LENGTH = 8;
 
-/** The `X.Y.Z` a build's folders were stamped from, recovered from the base package's local version. */
-export function baseVersionOf(localVersion: string): string | undefined {
+/**
+ * The `X.Y.Z` a build's folders were stamped from, recovered from the base package's local version; none for a version no
+ * build stamped.
+ */
+export function baseVersionOf(localVersion: string): Option.Option<string> {
   const suffix = `-${LOCAL_ENVIRONMENT}`;
-  return localVersion.endsWith(suffix) ? localVersion.slice(0, -suffix.length) : undefined;
+  return localVersion.endsWith(suffix) ? Option.some(localVersion.slice(0, -suffix.length)) : Option.none();
 }
 
 /**
  * The prerelease identifier every package in a release shares. `latest` is the one environment with
  * none on the base package; `preview` pins to the commit so each run publishes a distinct version.
  */
-function releaseTag(environment: string, sourceCommitSha: string): string | undefined {
-  if (isEnvironment(environment, LATEST_ENVIRONMENT)) return undefined;
+export function prereleaseOf(environment: string, sourceCommitSha: string): Option.Option<string> {
+  if (isEnvironment(environment, LATEST_ENVIRONMENT)) return Option.none();
   if (isEnvironment(environment, PREVIEW_ENVIRONMENT)) {
-    return `${PREVIEW_ENVIRONMENT}-${sourceCommitSha.slice(0, PREVIEW_SHA_LENGTH)}`;
+    return Option.some(`${PREVIEW_ENVIRONMENT}-${sourceCommitSha.slice(0, PREVIEW_SHA_LENGTH)}`);
   }
-  return environment;
+  return Option.some(environment);
 }
 
-export function baseVersion(baseVersion: string, environment: string, sourceCommitSha: string): string {
-  const tag = releaseTag(environment, sourceCommitSha);
-  return tag === undefined ? baseVersion : `${baseVersion}-${tag}`;
-}
-
-export function platformVersion(
-  version: string,
-  environment: string,
-  sourceCommitSha: string,
-  platform: string,
-): string {
-  const tag = releaseTag(environment, sourceCommitSha) ?? LATEST_ENVIRONMENT;
-  return `${version}-${tag}-${platform}`;
-}
+export const baseVersion = (version: string, maybePrerelease: Option.Option<string>): string =>
+  Option.match(maybePrerelease, { onNone: () => version, onSome: (identifier) => `${version}-${identifier}` });
 
 /** npm dist-tag a package is published under, which always mirrors its own prerelease. */
-export function baseDistTag(environment: string, sourceCommitSha: string): string {
-  return releaseTag(environment, sourceCommitSha) ?? LATEST_ENVIRONMENT;
-}
+export const baseDistTag = (maybePrerelease: Option.Option<string>): string => Option.getOrElse(maybePrerelease, () => LATEST_ENVIRONMENT);
 
-export function platformDistTag(environment: string, sourceCommitSha: string, platform: string): string {
-  return `${baseDistTag(environment, sourceCommitSha)}-${platform}`;
-}
+export const platformVersion = (version: string, maybePrerelease: Option.Option<string>, platform: string): string =>
+  `${version}-${platformDistTag(maybePrerelease, platform)}`;
+
+export const platformDistTag = (maybePrerelease: Option.Option<string>, platform: string): string => `${baseDistTag(maybePrerelease)}-${platform}`;

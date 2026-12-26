@@ -1,8 +1,7 @@
-import { Effect, Option } from "effect";
+import { Effect } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import type { EffectGen } from "effective-modules";
 import { PACKAGE_SCHEMA_FILE } from "../../common/constants";
-import { LOCAL_ENVIRONMENT } from "../../public/manifest";
 import { packageRootDir } from "../../public/daemons";
 import { genPackageJsonSchema } from "../../public/dev-server";
 import { libraryModules, type LibraryModules } from "../../modules";
@@ -17,12 +16,7 @@ export function* buildAndInstall(): EffectGen<void, string, LibraryModules.Build
     yield* Effect.log(`Updated ${PACKAGE_SCHEMA_FILE}`);
   }
   // Installing here means a later audit sees the package exactly as a consumer machine would.
-  yield* (yield* libraryModules.Deployer).deploy({
-    environment: LOCAL_ENVIRONMENT,
-    sourceCommitSha: "",
-    maybeJobSummaryPath: Option.none(),
-    provisionWithJive: Option.none(),
-  });
+  yield* (yield* libraryModules.Deployer).installLocally();
   yield* Effect.log("Build complete");
 }
 

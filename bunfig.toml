@@ -45,6 +45,7 @@ maxWarnings = 0 # a warning fails the audit too
   { selector = "LogicalExpression[operator='??']", message = "?? is banned: use Option.getOrElse." },
   { selector = "AssignmentExpression[operator='??=']", message = "??= is banned: use Option.getOrElse." },
   { selector = "TSNonNullExpression", message = "! is banned: use Option.fromNullishOr(value) and say what happens for none with Option.match." },
+  { selector = "VariableDeclarator[definite=true], PropertyDefinition[definite=true]", message = "A ! after a name hides that it may be undefined: give it a value where it is declared. For a promise's resolve, use Promise.withResolvers()." },
   { selector = "TSAsExpression:not([typeAnnotation.typeName.name='const'])", message = "Casts are banned, except as const: fix the type, or decode the value with Effect's Schema." },
   { selector = "TSTypeAssertion:not([typeAnnotation.typeName.name='const'])", message = "Casts are banned, except as const: fix the type, or decode the value with Effect's Schema." },
   { selector = "TSTypeLiteral[members.length=0]:not(TSIntersectionType > TSTypeLiteral):not(TSTypeReference:matches([typeName.name='TaggedEnum'], [typeName.right.name='TaggedEnum']) > TSTypeParameterInstantiation > TSTypeLiteral > TSPropertySignature > TSTypeAnnotation > TSTypeLiteral)", message = "{} accepts every value but null and undefined: name the properties, or use Record<string, never> for none." },

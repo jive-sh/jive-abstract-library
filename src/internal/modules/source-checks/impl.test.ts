@@ -160,6 +160,7 @@ const MAYBE_EMPTY_REST = "A rest parameter that may be empty is an optional para
 const EMPTY_OBJECT = "{} accepts every value but null and undefined: name the properties, or use Record<string, never> for none.";
 const COMPARISON = "Comparing with undefined is banned: use Option.isNone.";
 const CAST = "Casts are banned, except as const: fix the type, or decode the value with Effect's Schema.";
+const DEFINITE = "A ! after a name hides that it may be undefined: give it a value where it is declared. For a promise's resolve, use Promise.withResolvers().";
 const HIDDEN_TYPE_ERROR = "Comments that hide type errors are banned: fix the type, or decode the value with Effect's Schema.";
 const HIDDEN_FINDING = "Comments that hide lint findings are banned: fix the code.";
 const HIDDEN_FORMAT = "Comments that hide code from the formatter are banned: let it format the code.";
@@ -243,6 +244,8 @@ const BANNED: ReadonlyArray<{ readonly form: string; readonly code: string; read
     line: 1,
     refusal: "! is banned: use Option.fromNullishOr(value) and say what happens for none with Option.match.",
   },
+  { form: "definite-variable", code: 'let a!: string;\nexport const b = () => [a];\na = "set later";', line: 1, refusal: DEFINITE },
+  { form: "definite-class-property", code: "export class A {\n  label!: string;\n}", line: 2, refusal: DEFINITE },
   { form: "compare-null", code: `export const a = process.env["A"] === null;`, line: 1, refusal: NULL },
   { form: "compare-undefined", code: `export const a = process.env["A"] !== undefined;`, line: 1, refusal: UNDEFINED },
   { form: "compare-typeof", code: `export const a = typeof process.env["A"] === "undefined";`, line: 1, refusal: COMPARISON },

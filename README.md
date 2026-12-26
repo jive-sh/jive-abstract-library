@@ -257,6 +257,7 @@ TypeScript don't matter. A new version of `jive-abstract-library` can bring new 
 | `name ?? "none"` | `Option.getOrElse(maybeName, () => "none")` |
 | `name === undefined` | `Option.isNone(maybeName)` |
 | `ages.get("ann")!` | `Option.fromNullishOr(ages.get("ann"))`, then `Option.match` |
+| `let resolve!: () => void` | a value where it is declared, such as `Promise.withResolvers()` |
 
 Casts other than `as const` are banned too, since one can hide an `undefined`, and so are comments that hide a type
 error, a lint finding or unformatted code. Bun's default rules are on, except `require-yield`, and a warning fails the

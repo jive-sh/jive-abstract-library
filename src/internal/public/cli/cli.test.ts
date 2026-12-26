@@ -37,7 +37,7 @@ function fakeRepos(loaded: Array<unknown>): IRepos {
 
 const jive = Cli.make("jive", {
   load: Cli.choose({
-    description: "Clone a repo into the workspace",
+    description: "Clone a repo into the workspace\n\nChoose the organization first.",
     *choices() {
       return yield* (yield* Repos).orgs();
     },
@@ -68,10 +68,10 @@ const jive = Cli.make("jive", {
       }),
   }),
   provision: {
-    package: Cli.command({ description: "Provision a package", flags: {}, *run() {} }),
+    package: Cli.command({ description: "Provision a package\r\nSupply a package name.", flags: {}, *run() {} }),
   },
   make: Cli.passThroughCommand({
-    description: "Make something of a kind",
+    description: "Make something of a kind\n\nPass the kind as the first argument.",
     *run() {},
     maybeComplete: Option.some(function* ({ typed, current }) {
       if (typed.length === 0) return yield* (yield* Repos).orgs();
@@ -291,6 +291,13 @@ describe("help and version", () => {
 
   test("no words at all shows the root's help", async () => {
     expect((await invoke([])).stdout).toBe((await invoke(["-h"])).stdout);
+  });
+
+  test("only the command's own help includes the lines after its summary", async () => {
+    expect((await invoke(["load", "--help"])).stdout).toContain("Clone a repo into the workspace\n\nChoose the organization first.");
+    expect((await invoke(["make", "-h"])).stdout).toContain("Make something of a kind\n\nPass the kind as the first argument.");
+    expect((await invoke(["provision", "--help"])).stdout).not.toContain("Supply a package name.");
+    expect((await invoke(["provision", "package", "--help"])).stdout).toContain("Provision a package\r\nSupply a package name.");
   });
 
   test("a choice's help lists what its choices returns", async () => {

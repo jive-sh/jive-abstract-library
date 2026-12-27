@@ -151,7 +151,7 @@ describe.skipIf(missing("zsh"))("zsh", () => {
     const environment = await setUpFor("zsh");
     expect(await tab(environment, [""])).toEqual(["load:Clone a repo", "provision"]);
     expect(await tab(environment, ["load", ""])).toEqual(["chaine-dance", "jive-sh"]);
-    expect(await tab(environment, ["load", "jive-sh", "--b"])).toEqual(["--branch"]);
+    expect(await tab(environment, ["load", "jive-sh", "--b"])).toEqual(["--branch:Branch to check out"]);
   });
 });
 

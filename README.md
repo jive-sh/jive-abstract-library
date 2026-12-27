@@ -322,7 +322,9 @@ error: This can be undefined: pass it to Option.fromUndefinedOr right here.  no-
 Running bun fmt
 src/ages.ts
 ✗ bun lint failed: fix each finding above: it names the file, the line, the rule and what is wrong, and for a banned form what to use instead. For a no-unsafe rule, the value is any: decode it with Effect's Schema, or declare its type where it comes from. Where the type can't be resolved, nothing declares it: install the package that does, or add its library, such as DOM, to lib in tsconfig.json
+    Lint again, without the rest of the audit: node_modules/jive-abstract-library/bin/jive-library lint
 ✗ type-aware rules failed: fix each finding above: it names the file, the line, the rule and what to use instead
+    Lint again, without the rest of the audit: node_modules/jive-abstract-library/bin/jive-library lint
 ✗ bun fmt failed: the files listed above aren't formatted. Format them with:
     BUN_BE_BUN=1 node_modules/jive-abstract-library/bin/jive-library --config=node_modules/jive-abstract-library/bunfig.toml fmt --no-script --no-config --no-editorconfig
 ```
@@ -352,15 +354,26 @@ Two more cases leave files out of the rules that need types, and the audit says 
 those rules. The other is a package whose dependencies have no types until it turns `preserveSymlinks` off
 ([the shared tsconfig](#the-shared-tsconfig)): the type check fails naming that, and the findings it would cause are left out.
 
+**To lint a package while you work**, run this in its folder, with files or folders after it to lint only those:
+
+```sh
+node_modules/jive-abstract-library/bin/jive-library lint
+```
+
+It runs `bun lint` and the three type-aware rules with the audit's own code, so it finds what the audit's lint finds. The audit lints
+after the build and the tests, so if those write files that change a type, run them first. `--fix` first writes the fixes `bun lint`
+knows. No other flag of `bun lint` is taken, since some of them leave out rules.
+**Don't use `bun lint` itself for this, even with the settings here:** it can't run the three type-aware rules, and doesn't say that
+it left them out.
+
 **To format a package**, run this in its folder. The audit prints the command when a file needs it:
 
 ```sh
 BUN_BE_BUN=1 node_modules/.bin/jive-library --config=node_modules/jive-abstract-library/bunfig.toml fmt --no-script --no-config --no-editorconfig
 ```
 
-`BUN_BE_BUN=1` makes a compiled command act as the `bun` inside it. With `lint --no-script` in place of `fmt` and what
-follows it, the same command runs `bun lint` alone, without this package's own three rules. Lines are up to 160 characters,
-and the rest of the layout is Bun's default (2 spaces, double quotes, semicolons).
+`BUN_BE_BUN=1` makes a compiled command act as the `bun` inside it. Lines are up to 160 characters, and the rest of the layout
+is Bun's default (2 spaces, double quotes, semicolons).
 
 **Formatting changes a file's layout and leaves its strings alone, with three exceptions.** By default, Bun also formats the
 GraphQL, CSS, HTML and Markdown inside template literals, which changes the strings the program reads. The settings here turn
@@ -449,8 +462,9 @@ This package builds itself from source, then runs `jive-abstraction build-templa
 at `workspace:*`; the build's last step, `scripts/pin-template-version.ts`, puts the version of this package's own
 `package.json` in the built template.
 
-The audit lints and formats this package with the `bun` that runs it, which must be 1.5.0 or later. `bun lint` and
-`bun fmt` typed in its folder use the same settings, since `bunfig.toml` is its own.
+The audit lints and formats this package with the `bun` that runs it, which must be 1.5.0 or later. `bun fmt` typed in its
+folder uses the same settings, since `bunfig.toml` is its own. To lint it, run `bun src/entrypoints/jive-library.ts lint`: `bun lint`
+has the settings too, but not the three type-aware rules.
 
 Run tests and builds on a person's machine with `HOME` set to a scratch folder inside the package (`.scratch/` is
 gitignored): a build's local install sets up Tab completion in the home folder's shell files.

@@ -963,6 +963,29 @@ testBuilt(
   AUDIT_TIMEOUT_MS,
 );
 
+testBuilt.each([
+  { layout: "an install", make: makePackage },
+  { layout: "an isolated install that gets this library through another abstract", make: makeIsolatedPackage },
+])(
+  "names a command that finds alone what a type-aware rule found, in $layout",
+  ({ make }) => {
+    const dir = make({ "src/ages.ts": 'const ages = new Map([["ann", 41]]);\nexport const listed = [ages.get("ann")];\n' });
+    const { exitCode, output } = audit(dir);
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    const command = Option.getOrThrow(Arr.last(output.split("Lint again, without the rest of the audit: ")))
+      .split("\n", 1)
+      .join("");
+    const again = run({ cmd: ["sh", "-c", command], cwd: dir });
+    expect(again).toMatchObject({ exitCode: 1 });
+    expect(findingsAt(again.output, "src/ages.ts:2").map((finding) => finding.split("\n", 2))).toEqual([
+      ["error: This can be undefined: pass it to Option.fromUndefinedOr right here.  no-inferred-nullish", "    at src/ages.ts:2:24"],
+    ]);
+    writeFileSync(join(dir, "src", "ages.ts"), CLEAN);
+    expect(run({ cmd: ["sh", "-c", command], cwd: dir })).toMatchObject({ exitCode: 0 });
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
 /**
  * Code whose strings, keys, imports and comments hold what the formatter can rewrite, laid out as it lays code out. The
  * templates are in each language it knows, by each way it finds one.

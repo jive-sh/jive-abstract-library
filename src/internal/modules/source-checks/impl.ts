@@ -7,11 +7,11 @@ import { errorMessage } from "../../common/json";
 import { readManifestFile } from "../../common/manifest-file";
 import { runEvery } from "../../common/run-every";
 import { libraryModules, type LibraryModules } from "../index";
-import { SOURCE_CHECKS } from "./checks";
-import type { ISourceChecks } from "./interface";
+import { LINT_CHECKS, SOURCE_CHECKS, type SourceCheck } from "./checks";
+import type { ISourceChecks, LintInput } from "./interface";
 import { ESLINT_FILES, isSettingsFile, settingsInBunfig, settingsInPackageJson } from "./package-settings";
 import type { PackageFiles } from "./package-files";
-import { requireLintingBun, runBunTool, shippedSettingsPath, type BunToolInput } from "./shipped-bun";
+import { lintCommand, requireLintingBun, runBunTool, shippedSettingsPath, type BunToolInput } from "./shipped-bun";
 import { findUntypedFiles } from "./untyped-files";
 
 /** The files `bun lint` and `bun fmt` check. */
@@ -24,11 +24,27 @@ const refuse = (refusals: ReadonlyArray<string>): Effect.Effect<void, string> =>
     ? Effect.void
     : Effect.fail(`Every package is linted and formatted with ${PACKAGE_NAME}'s settings alone, so the audit refuses:\n  ${refusals.join("\n  ")}`);
 
+/** What one command checks: which checks, on which paths (every file, when there is none), and whether `bun lint` fixes. */
+interface Asked extends LintInput {
+  readonly checks: ReadonlyArray<SourceCheck>;
+  /** What to say after a failure of a check that lints. */
+  readonly afterLintFailure: string;
+}
+
 export class SourceChecksImpl
   extends implementing(libraryModules.SourceChecks).uses(libraryModules.OSPlatform, libraryModules.Git, FileSystem.FileSystem)
   implements ISourceChecks
 {
   *checkSource(): EffectGen<void, string> {
+    const afterLintFailure = `\n    Lint again, without the rest of the audit: ${yield* this.provided(lintCommand())}`;
+    yield* this.check({ checks: SOURCE_CHECKS, paths: [], fix: false, afterLintFailure });
+  }
+
+  *lintSource(input: LintInput): EffectGen<void, string> {
+    yield* this.check({ ...input, checks: LINT_CHECKS, afterLintFailure: "" });
+  }
+
+  private *check(asked: Asked): EffectGen<void, string> {
     yield* requireLintingBun(Bun.version);
     const settingsPath = yield* this.provided(shippedSettingsPath());
     if (!(yield* this.fsOp(this.getDependency(FileSystem.FileSystem).exists(settingsPath)))) {
@@ -40,33 +56,38 @@ export class SourceChecksImpl
     // The settings come first: `bun lint` can read them and fail on them, and what it then says makes sense only after this.
     yield* runEvery([
       Effect.flatMap(this.provided(this.findOwnSettings({ rootDir, settingsPath, trackedFiles })), refuse),
-      this.provided(this.checkFiles({ rootDir, settingsPath, trackedFiles })),
+      this.provided(this.checkFiles({ ...asked, rootDir, settingsPath, trackedFiles })),
     ]);
   }
 
-  /** Runs every check on the files `bun lint` reads, and fails on those it wrongly leaves out. */
-  private *checkFiles(input: {
-    readonly rootDir: string;
-    readonly settingsPath: string;
-    readonly trackedFiles: ReadonlyArray<string>;
-  }): EffectGen<void, string> {
-    const { rootDir, settingsPath, trackedFiles } = input;
-    const files = yield* this.listFiles({ rootDir, tool: "lint", args: [] });
-    const refuseHidden = Effect.flatMap(this.provided(this.findHiddenFiles({ rootDir, trackedFiles, files })), refuse);
+  /** Runs the checks on the files `bun lint` reads, and fails on those it wrongly leaves out of the whole package. */
+  private *checkFiles(
+    input: Asked & {
+      readonly rootDir: string;
+      readonly settingsPath: string;
+      readonly trackedFiles: ReadonlyArray<string>;
+    },
+  ): EffectGen<void, string> {
+    const { rootDir, settingsPath, trackedFiles, paths, fix } = input;
+    const everyFile = yield* this.listFiles({ rootDir, tool: "lint", args: ["--no-error-on-unmatched-pattern"] });
+    const partial = paths.length > 0;
+    const files = partial ? yield* this.listAt({ rootDir, paths }) : everyFile;
+    const refuseHidden = Effect.flatMap(this.provided(this.findHiddenFiles({ rootDir, trackedFiles, files: everyFile })), refuse);
     if (files.length === 0) {
       yield* Effect.log("Nothing to lint or format: the package has no JavaScript or TypeScript file");
       return yield* refuseHidden;
     }
 
     yield* Effect.log(`Checking ${files.length} files with the settings in ${settingsPath}`);
-    const leftOut = yield* this.provided(findUntypedFiles({ rootDir, files }));
+    // The whole package tells which types can't be known, whatever part of it is asked for.
+    const leftOut = (yield* this.provided(findUntypedFiles({ rootDir, files: everyFile }))).filter((each) => each.files.some((file) => files.includes(file)));
     for (const { description } of leftOut) yield* Effect.log(`The rules that need types leave out ${description}`);
-    const untyped = Arr.dedupe(leftOut.flatMap((each) => each.files));
-    const checks = SOURCE_CHECKS.map((check) =>
+    const untyped = Arr.dedupe(leftOut.flatMap((each) => each.files)).filter((file) => files.includes(file));
+    const checks = input.checks.map((check) =>
       pipe(
         Effect.log(`Running ${check.name}`),
-        Effect.andThen(this.provided(check.run({ rootDir, files, untyped }))),
-        Effect.mapError((reason) => `${check.name} failed: ${reason}`),
+        Effect.andThen(this.provided(check.run({ rootDir, files, untyped, partial, fix }))),
+        Effect.mapError((reason) => `${check.name} failed: ${reason}${LINT_CHECKS.includes(check) ? input.afterLintFailure : ""}`),
       ),
     );
     yield* runEvery([refuseHidden, ...checks]);
@@ -136,15 +157,29 @@ export class SourceChecksImpl
     const covered = yield* this.listFiles({
       rootDir,
       tool: "fmt",
-      args: ["--no-config", "--ignore-path=/dev/null", "--with-node-modules", ...skipped.map((file) => `./${file}`)],
+      args: ["--no-error-on-unmatched-pattern", "--no-config", "--ignore-path=/dev/null", "--with-node-modules", ...skipped.map((file) => `./${file}`)],
     });
     return covered.map((file) => `${file}: git tracks it but bun lint skips it, so move or rename it, or take it out of .gitignore`);
   }
 
-  /** The files a tool would check, by `/`-separated path from the package root. A path that isn't there is left out. */
+  /** The files `bun lint` reads at the paths a person gave. It refuses one that isn't there, and this one with nothing to lint. */
+  private *listAt(input: { readonly rootDir: string; readonly paths: ReadonlyArray<string> }): EffectGen<ReadonlyArray<string>, string> {
+    const { rootDir, paths } = input;
+    const perPath = yield* Effect.forEach(paths, (path) => Effect.gen(() => this.lintedAt({ rootDir, path })));
+    return Arr.dedupe(perPath.flat());
+  }
+
+  private *lintedAt({ rootDir, path }: { readonly rootDir: string; readonly path: string }): EffectGen<ReadonlyArray<string>, string> {
+    // As a path, whatever character it begins with.
+    const files = yield* this.listFiles({ rootDir, tool: "lint", args: [path.startsWith("-") ? `./${path}` : path] });
+    if (files.length === 0) return yield* Effect.fail(`${path} holds no file to lint`);
+    return files;
+  }
+
+  /** The files a tool would check, by `/`-separated path from the package root. */
   private *listFiles(input: { readonly rootDir: string } & Pick<BunToolInput, "tool" | "args">): EffectGen<ReadonlyArray<string>, string> {
     const { rootDir, tool, args } = input;
-    const listed = yield* this.provided(runBunTool({ tool, args: ["--list-files", "--no-error-on-unmatched-pattern", ...args], stdout: "pipe" }));
+    const listed = yield* this.provided(runBunTool({ tool, args: ["--list-files", ...args], stdout: "pipe" }));
     if (listed.exitCode !== 0) return yield* Effect.fail(`bun ${tool} --list-files exited ${listed.exitCode}`);
     return listed.stdout
       .split("\n")

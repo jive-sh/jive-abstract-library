@@ -37,24 +37,31 @@ export interface CicdCommandFactory<R> {
 }
 
 /**
- * Builds an abstract's hook commands against its own module graph. Each command runs its action with
- * `layer` provided, logs to stderr (two hooks' stdout is parsed by the pipeline), and on failure prints
- * `✗ <message>` and fails with `CliError` (exit code 1), so a failing hook fails its pipeline step.
+ * Runs a command's program with `layer` provided, logging to stderr. On failure it prints `✗ <message>` and fails with
+ * `CliError` (exit code 1).
+ */
+export function runWithLayer<R, E>(layer: Layer.Layer<R, E, never>, program: () => EffectGen<void, string, R>): Effect.Effect<void, CliError> {
+  return pipe(
+    effunct(program)(),
+    Effect.provide(layer),
+    Effect.provide(Logger.layer([stderrLogger])),
+    // The program's own message, or the layer failing to build.
+    Effect.catch((failure: unknown) =>
+      Effect.andThen(
+        Effect.sync(() => process.stderr.write(`✗ ${String(failure)}\n`)),
+        Effect.fail(new CliError({ message: String(failure), exitCode: 1 })),
+      ),
+    ),
+  );
+}
+
+/**
+ * Builds an abstract's hook commands against its own module graph. Each command runs its action with `runWithLayer`: two
+ * hooks' stdout is parsed by the pipeline, so all of them log to stderr, and a failing hook fails its pipeline step.
  */
 export function makeCicdCommandFactory<R, E>(layer: Layer.Layer<R, E, never>): CicdCommandFactory<R> {
   function hookCommand(description: string, program: () => EffectGen<void, string, R>): CicdCommand {
-    const hook: Effect.Effect<void, CliError> = pipe(
-      effunct(program)(),
-      Effect.provide(layer),
-      Effect.provide(Logger.layer([stderrLogger])),
-      // The action's own message, or the layer failing to build.
-      Effect.catch((failure: unknown) =>
-        Effect.andThen(
-          Effect.sync(() => process.stderr.write(`✗ ${String(failure)}\n`)),
-          Effect.fail(new CliError({ message: String(failure), exitCode: 1 })),
-        ),
-      ),
-    );
+    const hook = runWithLayer(layer, program);
     return command({
       description,
       flags: {},

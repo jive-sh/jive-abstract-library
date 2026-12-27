@@ -8,4 +8,16 @@ export interface ISourceChecks {
    * would leave out.
    */
   checkSource(): EffectGen<void, string>;
+
+  /**
+   * Lints as `checkSource` does, type-aware rules included, without the format check: the files at `paths`, or all of them when
+   * there is none. Fails on a path with nothing to lint. `fix` has `bun lint` write the fixes it knows first; the
+   * type-aware rules have none.
+   */
+  lintSource(input: LintInput): EffectGen<void, string>;
+}
+
+export interface LintInput {
+  readonly paths: ReadonlyArray<string>;
+  readonly fix: boolean;
 }

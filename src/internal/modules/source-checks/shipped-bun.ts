@@ -49,6 +49,14 @@ export function* runBunTool(input: BunToolInput): EffectGen<ProcessResult, strin
   });
 }
 
+/** `jive-library lint`, as a command to type in the package's folder: this process's own program, or its source. */
+export function* lintCommand(): EffectGen<string, never, LibraryModules.OSPlatform> {
+  const osPlatform = yield* libraryModules.OSPlatform;
+  const rootDir = yield* osPlatform.getCurrentDirectory();
+  const typed = (path: string) => Bun.$.escape(relative(rootDir, path));
+  return Bun.isStandaloneExecutable ? `${typed(yield* osPlatform.getExecutablePath())} lint` : `bun ${typed(Bun.main)} lint`;
+}
+
 /** The same run as a command to type in the package's folder. */
 export function* bunToolCommand(input: Pick<BunToolInput, "tool" | "args">): EffectGen<string, never, LibraryModules.OSPlatform> {
   const osPlatform = yield* libraryModules.OSPlatform;

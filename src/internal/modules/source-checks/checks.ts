@@ -11,6 +11,10 @@ import { findTypedProblems } from "./typed-rules";
 export interface CheckedPackage extends PackageFiles {
   /** Those among them whose types can't be known, which the rules that need types leave out. */
   readonly untyped: ReadonlyArray<string>;
+  /** Whether `files` is only part of what `bun lint` reads in the package, so that it has to be told which. */
+  readonly partial: boolean;
+  /** Whether `bun lint` writes the fixes it knows. */
+  readonly fix: boolean;
 }
 
 /** One check of a package's source. */
@@ -41,12 +45,12 @@ const named = (files: ReadonlyArray<string>): ReadonlyArray<string> => files.map
 
 const lint: SourceCheck = {
   name: "bun lint",
-  *run({ files, untyped }) {
+  *run({ files, untyped, partial, fix }) {
     // Without --all, more than 50 findings of one kind are printed as a count.
-    const args = ["--format=pretty", "--all"];
+    const args = ["--format=pretty", "--all", ...(fix ? ["--fix"] : [])];
     const typed = files.filter((file) => !untyped.includes(file));
     const runs = [
-      ...(typed.length === 0 ? [] : [[...args, ...(untyped.length === 0 ? [] : named(typed))]]),
+      ...(typed.length === 0 ? [] : [[...args, ...(untyped.length === 0 && !partial ? [] : named(typed))]]),
       ...(untyped.length === 0 ? [] : [[...args, "--no-type-aware", ...named(untyped)]]),
     ];
     const exitCodes: Array<number> = [];
@@ -99,5 +103,8 @@ const format: SourceCheck = {
   },
 };
 
+/** The checks that lint. `bun lint` alone isn't enough: it says nothing of what the type-aware rules would find. */
+export const LINT_CHECKS: ReadonlyArray<SourceCheck> = [lint, typedRules];
+
 /** Every check the audit runs on a package's source, in order. */
-export const SOURCE_CHECKS: ReadonlyArray<SourceCheck> = [lint, typedRules, format];
+export const SOURCE_CHECKS: ReadonlyArray<SourceCheck> = [...LINT_CHECKS, format];

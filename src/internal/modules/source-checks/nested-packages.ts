@@ -6,16 +6,18 @@ import { PACKAGE_JSON_FILE } from "../../common/constants";
 import { findPackage } from "../../common/find-package";
 import { errorMessage } from "../../common/json";
 import { readManifestFile } from "../../common/manifest-file";
-import { type PackageFiles, foldersOf } from "./package-files";
+import { TSCONFIG_FILE, filesReadBy, packageConfigsOf, readTsconfig } from "../../common/typescript";
+import { type PackageFiles, findTsconfigs, foldersOf } from "./package-files";
 
-/** The files of a folder with a package.json of its own whose types can't be known, because they import what isn't there. */
+/** The files of a folder with a package.json of its own whose types can't be known, for one reason. A folder can have two. */
 export interface UntypedFolder {
   /** From the package root, `/`-separated. */
   readonly folder: string;
   readonly files: ReadonlyArray<string>;
   /** How many of the package's files are in the folder, these included. */
   readonly total: number;
-  readonly missing: ReadonlyArray<string>;
+  /** What is missing there, as the audit says it. */
+  readonly reason: string;
 }
 
 const Dependencies = Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.String));
@@ -51,6 +53,22 @@ function* declaredPackages(folder: string): EffectGen<ReadonlyArray<string>, str
   );
 }
 
+/** Which of the packages a manifest declares a module or a config is from. */
+const declaredFor = (input: { readonly specifier: string; readonly declared: ReadonlyArray<string> }): ReadonlyArray<string> =>
+  input.declared.filter((each) => input.specifier === each || input.specifier.startsWith(`${each}/`));
+
+/** The packages whose config a tsconfig.json extends, that the manifest declares and nobody installed. */
+function* missingConfigs(input: {
+  readonly tsconfig: string;
+  readonly declared: ReadonlyArray<string>;
+}): EffectGen<ReadonlyArray<string>, string, FileSystem.FileSystem> {
+  const extended = packageConfigsOf(input.tsconfig).flatMap(({ specifier, from }) =>
+    declaredFor({ specifier, declared: input.declared }).map((name) => ({ name, from })),
+  );
+  const missing = yield* Effect.filter(extended, ({ name, from }) => Effect.map(findPackage({ name, folders: [from] }), Option.isNone));
+  return missing.map(({ name }) => name);
+}
+
 /** What a file imports that isn't there, itself or through other files of its folder. */
 function* missingImports(input: {
   readonly path: string;
@@ -77,7 +95,7 @@ function* missingImports(input: {
         });
         continue;
       }
-      for (const name of declared.filter((each) => specifier === each || specifier.startsWith(`${each}/`))) {
+      for (const name of declaredFor({ specifier, declared })) {
         if (Option.isNone(yield* findPackage({ name, folders: [dirname(path)] }))) missing.add(name);
       }
     }
@@ -86,12 +104,44 @@ function* missingImports(input: {
 }
 
 /**
+ * The files of a nested package that its own tsconfig.json covers when that extends a package nobody installed. TypeScript
+ * then reads them with other settings, under which even an installed package can have no types.
+ */
+function* findUnconfigured(
+  input: PackageFiles & { readonly folder: string; readonly declared: ReadonlyArray<string> },
+): EffectGen<{ readonly files: ReadonlyArray<string>; readonly missing: ReadonlyArray<string> }, string, FileSystem.FileSystem> {
+  const { rootDir, files, folder, declared } = input;
+  const covered = (yield* findTsconfigs({ rootDir, files })).flatMap(({ file, maybeTsconfig }) =>
+    Option.toArray(Option.map(maybeTsconfig, (tsconfig) => ({ file, tsconfig }))),
+  );
+  // One above the folder is the package's own, whose type check fails on what is missing.
+  const tsconfigs = Arr.dedupe(covered.map(({ tsconfig }) => tsconfig)).filter((tsconfig) => tsconfig.startsWith(`${folder}/`));
+  const incomplete = (yield* Effect.forEach(tsconfigs, (tsconfig) =>
+    Effect.gen(function* () {
+      return { tsconfig, missing: yield* missingConfigs({ tsconfig, declared }) };
+    }),
+  )).filter(({ missing }) => missing.length > 0);
+  if (incomplete.length === 0) return { files: [], missing: [] };
+  // What the package's own type check reads is its source, whatever package.json and tsconfig.json are put beside it.
+  const source = Option.isSome(yield* readTsconfig(rootDir)) ? yield* filesReadBy(resolve(rootDir, TSCONFIG_FILE)) : new Set<string>();
+  return {
+    files: covered
+      .filter(({ file, tsconfig }) => incomplete.some((each) => each.tsconfig === tsconfig) && !source.has(resolve(rootDir, file)))
+      .map(({ file }) => file),
+    missing: Arr.dedupe(incomplete.flatMap(({ missing }) => missing)),
+  };
+}
+
+/**
  * The files whose types can't be known because the folder they are in is a package of its own, a fixture or a template,
- * whose dependencies nobody installed: every import of one is `any`.
+ * whose dependencies nobody installed. There are two kinds:
  *
- * A file is only one of them if it can't run here either: it imports, for a value and not just a type, a package that its
- * folder's package.json declares and that isn't installed, or a file that isn't there. So giving a folder of a package's
- * own source a package.json hides nothing in it: source that runs has all it imports.
+ * - A file that can't run here either: it imports, for a value and not just a type, a package that its folder's package.json
+ *   declares and that isn't installed, or a file that isn't there. Every import of one is `any`.
+ * - One whose own tsconfig.json extends a package that the folder's package.json declares and that isn't installed.
+ *
+ * So giving a folder of a package's own source a package.json hides nothing in it: source that runs has all it imports, and
+ * a file that the package's own tsconfig.json reads is never of the second kind.
  */
 export function* findUntypedFolders(input: PackageFiles): EffectGen<ReadonlyArray<UntypedFolder>, string, FileSystem.FileSystem> {
   const { rootDir, files } = input;
@@ -115,14 +165,16 @@ export function* findUntypedFolders(input: PackageFiles): EffectGen<ReadonlyArra
           return { file, missing: yield* missingImports({ path: resolve(rootDir, file), folder, declared }) };
         }),
       );
-      const untyped = imports.filter(({ missing }) => missing.length > 0);
-      return {
-        folder: relative(rootDir, folder).replaceAll("\\", "/"),
-        files: untyped.map(({ file }) => file),
-        total: own.length,
-        missing: Arr.dedupe(untyped.flatMap(({ missing }) => missing)),
-      };
+      const importing = imports.filter((each) => each.missing.length > 0);
+      const others = imports.filter((each) => each.missing.length === 0).map(({ file }) => file);
+      const unconfigured = yield* findUnconfigured({ rootDir, files: others, folder, declared });
+      const inFolder = { folder: relative(rootDir, folder).replaceAll("\\", "/"), total: own.length };
+      const missing = Arr.dedupe(importing.flatMap((each) => each.missing)).join(", ");
+      return [
+        { ...inFolder, files: importing.map(({ file }) => file), reason: `they import what isn't there (${missing})` },
+        { ...inFolder, files: unconfigured.files, reason: `their ${TSCONFIG_FILE} extends what isn't there (${unconfigured.missing.join(", ")})` },
+      ];
     }),
   );
-  return found.filter((each) => each.files.length > 0);
+  return found.flat().filter((each) => each.files.length > 0);
 }

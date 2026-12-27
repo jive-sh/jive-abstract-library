@@ -336,10 +336,16 @@ The three type-aware rules check each TypeScript file with the options of the ne
 `include` lists the file, and always with `strictNullChecks` and `noUncheckedIndexedAccess` on.
 
 A folder with a `package.json` of its own, such as a fixture or a template, may have dependencies nobody installed, and
-then nothing is known of their types. The rules that need types leave out the files there that import such a dependency, or
-a file that isn't there, and the audit names the folder and what is missing. Install its dependencies before the audit to
-have those files checked too. Everything else still applies to them. A file that can run is never left out, so a
-`package.json` can't hide a package's own source. The audit fails, naming the file, on one there that isn't valid code.
+then nothing is known of their types. The rules that need types leave out two kinds of files there, and the audit names the
+folder and what is missing:
+
+- those that import such a dependency, or a file that isn't there;
+- those whose own `tsconfig.json` extends such a dependency, since TypeScript then reads them with other settings. The folder's
+  `package.json` has to declare it. A path it extends that isn't there is a mistake, and fails the audit.
+
+Install the folder's dependencies before the audit to have those files checked too. Everything else still applies to them. A
+`package.json` can't hide a package's own source: a file that can run has all it imports, and what the package's own
+`tsconfig.json` reads is never left out for its settings. The audit fails, naming the file, on one there that isn't valid code.
 
 Two more cases leave files out of the rules that need types, and the audit says so. Plain JavaScript in a package with no
 `tsconfig.json` is one, since nothing says what types it can use; TypeScript in such a package still fails the type check and

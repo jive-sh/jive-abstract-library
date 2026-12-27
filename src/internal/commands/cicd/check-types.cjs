@@ -78,16 +78,20 @@ function checkTypes() {
   if (!config) return;
   const ownOptions = Object.fromEntries(Object.entries(config.options).filter(([name]) => !OF_OUTPUT.includes(name)));
   const options = { ...ownOptions, noEmit: true };
+  // Such as a package it extends that isn't there. Each is about the config, not about a file that was asked for.
+  const configErrors = config.errors.filter(({ code }) => code !== NO_INPUTS);
   const program = ts.createProgram({
     // The declaration files the config includes give the others types they don't import.
     rootNames: [...config.fileNames.filter((file) => /\.d\.(?:[^./\\]+\.)?[cm]?ts$/.test(file)), ...files],
     options,
     host: hostWithOwnPackage(options),
-    configFileParsingDiagnostics: config.errors.filter(({ code }) => code !== NO_INPUTS),
+    configFileParsingDiagnostics: configErrors,
   });
   const asked = new Set(files.map((file) => ts.sys.resolvePath(file)));
   // The files they import are checked with the options of their own config.
-  const diagnostics = ts.getPreEmitDiagnostics(program).filter(({ file }) => !file || asked.has(ts.sys.resolvePath(file.fileName)));
+  const diagnostics = ts
+    .getPreEmitDiagnostics(program)
+    .filter((each) => !each.file || configErrors.includes(each) || asked.has(ts.sys.resolvePath(each.file.fileName)));
   report(ts.sortAndDeduplicateDiagnostics(diagnostics));
 }
 checkTypes();

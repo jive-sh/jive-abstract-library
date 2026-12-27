@@ -29,9 +29,9 @@ export function* findUntypedFiles(input: PackageFiles): EffectGen<ReadonlyArray<
   const folders = yield* findUntypedFolders(input);
   return [
     ...(bare.length === 0 ? [] : [{ files: bare, description: `${bare.length} JavaScript file(s): no ${TSCONFIG_FILE} says what types they can use` }]),
-    ...folders.map(({ folder, files: untyped, total, missing }) => ({
+    ...folders.map(({ folder, files: untyped, total, reason }) => ({
       files: untyped,
-      description: `${untyped.length} of the ${total} files in ${folder}: they import what isn't there (${missing.join(", ")})`,
+      description: `${untyped.length} of the ${total} files in ${folder}: ${reason}`,
     })),
   ];
 }

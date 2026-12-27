@@ -1,6 +1,6 @@
-import { Effect, Option, Schema, pipe, type FileSystem } from "effect";
+import { Array as Arr, Effect, Option, Schema, pipe, type FileSystem } from "effect";
 import type { EffectGen } from "effective-modules";
-import { join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import * as ts from "typescript";
 import type { LibraryModules } from "../modules";
 import { NODE_MODULES_DIR, PACKAGE_JSON_FILE } from "./constants";
@@ -62,6 +62,37 @@ function* parseTsconfig(path: string): EffectGen<ts.ParsedCommandLine, string> {
     ),
   );
   return Option.isSome(maybeParsed) ? maybeParsed.value : yield* Effect.fail(`Cannot read ${path}: ${problems.join("\n")}`);
+}
+
+const Extending = Schema.Struct({ extends: Schema.OptionFromOptionalKey(Schema.Union([Schema.String, Schema.Array(Schema.String)])) });
+
+/** A config named by a package, such as `jive-abstract-library/tsconfig.json`, and the folder of the config that extends it. */
+export interface PackageConfig {
+  readonly specifier: string;
+  readonly from: string;
+}
+
+/**
+ * The configs of packages that a tsconfig.json extends, itself or through one it extends by path. One by a path that isn't
+ * there adds none: that is a mistake, and TypeScript fails on it.
+ */
+export function packageConfigsOf(tsconfigPath: string): ReadonlyArray<PackageConfig> {
+  const found: Array<PackageConfig> = [];
+  const reached = new Set([tsconfigPath]);
+  // A Set visits what is added while it is walked.
+  for (const path of reached) {
+    const from = dirname(path);
+    const maybeExtending = pipe(
+      Option.fromUndefinedOr(ts.sys.readFile(path)),
+      Option.flatMap((text) => Schema.decodeUnknownOption(Extending)(ts.parseConfigFileTextToJson(path, text).config)),
+      Option.flatMap((config) => config.extends),
+    );
+    for (const specifier of Option.match(maybeExtending, { onNone: () => [], onSome: Arr.ensure })) {
+      if (specifier.startsWith(".") || isAbsolute(specifier)) reached.add(resolve(from, specifier.endsWith(".json") ? specifier : `${specifier}.json`));
+      else found.push({ specifier, from });
+    }
+  }
+  return found;
 }
 
 /**

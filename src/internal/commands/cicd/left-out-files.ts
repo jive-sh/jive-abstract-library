@@ -40,7 +40,9 @@ function* findLeftOut(input: PackageFiles): EffectGen<ReadonlyArray<string>, str
   const read = yield* filesReadBy(resolve(rootDir, TSCONFIG_FILE));
   const unread = files.filter((file) => !read.has(resolve(rootDir, file)));
   // Every file of a folder tells whether its dependencies are installed, not only the ones left out.
-  const folders = (yield* findUntypedFolders(input)).map(({ folder }) => folder).filter((folder) => unread.some((file) => file.startsWith(`${folder}/`)));
+  const folders = Arr.dedupe((yield* findUntypedFolders(input)).map(({ folder }) => folder)).filter((folder) =>
+    unread.some((file) => file.startsWith(`${folder}/`)),
+  );
   const checkable = unread.filter((file) => !folders.some((folder) => file.startsWith(`${folder}/`)));
   if (checkable.length < unread.length) {
     const uninstalled = unread.length - checkable.length;

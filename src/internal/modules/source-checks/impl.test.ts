@@ -625,6 +625,124 @@ testBuilt(
   AUDIT_TIMEOUT_MS,
 );
 
+/** A template: a package of its own whose tsconfig.json extends `extended`, with a finding that needs types and an import of what the package around it has. */
+const templateExtending = (extended: string) => ({
+  "test/template/package.json": `{ "name": "template", "dependencies": { "effect": "4.0.0", "third-party": "1.0.0" } }`,
+  "test/template/tsconfig.json": JSON.stringify({ extends: extended }),
+  "test/template/test/first.ts": "export const first = (names: ReadonlyArray<string>) => [names[0]];\n",
+  "test/template/test/helper.ts": `import { Option, pipe } from "effect";\n\nexport const length = pipe(\n  Option.some("a"),\n  Option.map((name) => name.length),\n  Option.getOrElse(() => 0),\n);\n`,
+});
+/** The config a package publishes for others to extend, as an install of it would leave it. */
+const INSTALLED_CONFIG = {
+  "node_modules/third-party/package.json": `{ "name": "third-party" }`,
+  "node_modules/third-party/tsconfig.package.json": JSON.stringify({
+    compilerOptions: { noEmit: true, types: [], target: "esnext", lib: ["esnext"], strict: true, skipLibCheck: true, module: "preserve" },
+  }),
+};
+const FROM_PACKAGE = "third-party/tsconfig.package.json";
+
+testBuilt.each([
+  { way: "itself", files: templateExtending(FROM_PACKAGE) },
+  {
+    way: "through one beside it",
+    files: {
+      ...templateExtending("./base"),
+      "test/template/base.json": JSON.stringify({ extends: ["./more.json", FROM_PACKAGE] }),
+      "test/template/more.json": "{}",
+    },
+  },
+])(
+  "leaves a template out of the rules that need types when its tsconfig.json extends a package that isn't installed, $way, and says so",
+  ({ files }) => {
+    const { exitCode, output } = audit(makePackage(files));
+    expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+    expect(output).toContain(`${LEFT_OUT} 2 of the 2 files in test/template: their tsconfig.json extends what isn't there (third-party)\n`);
+    expect(output).toContain("2 TypeScript file(s) can't be type-checked, as the dependencies of test/template aren't installed");
+    const refused = audit(makePackage({ ...files, "test/template/bad.ts": "export const a = null\n" }));
+    expect(refused).toMatchObject({ exitCode: 1 });
+    expect(refused.output).toContain("at test/template/bad.ts:1:18");
+    expect(refused.output).toContain("✗ bun fmt failed");
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+testBuilt(
+  "says both reasons for a template that imports what isn't there and extends it",
+  () => {
+    const { exitCode, output } = audit(makePackage({ ...templateExtending(FROM_PACKAGE), "test/template/src/index.ts": `import "third-party";\n` }));
+    expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+    expect(output).toContain(`${LEFT_OUT} 1 of the 3 files in test/template: they import what isn't there (third-party)\n`);
+    expect(output).toContain(`${LEFT_OUT} 2 of the 3 files in test/template: their tsconfig.json extends what isn't there (third-party)\n`);
+    expect(output).toContain("3 TypeScript file(s) can't be type-checked, as the dependencies of test/template aren't installed");
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+testBuilt(
+  "checks the types of a template once the package its tsconfig.json extends is installed",
+  () => {
+    const { exitCode, output } = audit(makePackage({ ...templateExtending(FROM_PACKAGE), ...INSTALLED_CONFIG }));
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    expect(output).not.toContain(LEFT_OUT);
+    expect(findingsAt(output, "test/template/test/first.ts:1").join()).toContain(FROM_UNDEFINED);
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+testBuilt.each([
+  { mistake: "a path that isn't there", files: templateExtending("./gone.json"), says: "/test/template/gone.json'" },
+  {
+    mistake: "a package its package.json doesn't declare",
+    files: templateExtending("undeclared/tsconfig.json"),
+    says: "File 'undeclared/tsconfig.json' not found",
+  },
+  {
+    mistake: "a file that an installed package doesn't have",
+    files: { ...templateExtending("third-party/gone.json"), ...INSTALLED_CONFIG },
+    says: "File 'third-party/gone.json' not found",
+  },
+])(
+  "fails on a template whose tsconfig.json extends $mistake, and leaves nothing out",
+  ({ files, says }) => {
+    const { exitCode, output } = audit(makePackage(files));
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    expect(output).not.toContain(LEFT_OUT);
+    expect(output).toContain(says);
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+testBuilt(
+  "leaves out none of a package's own source for what a tsconfig.json extends, its own or one put beside the source",
+  () => {
+    const first = { "src/first.ts": "export const first = (names: ReadonlyArray<string>) => [names[0]];\n" };
+    const reading = (tsconfig: object) => ({ ...first, "tsconfig.json": JSON.stringify({ ...tsconfig, include: ["src"] }) });
+    const compilerOptions = { noEmit: true, types: ["bun"], target: "esnext", lib: ["esnext"], skipLibCheck: true, module: "preserve" };
+    const beside = audit(
+      makePackage({
+        ...reading({ compilerOptions }),
+        "src/package.json": `{ "name": "hidden", "dependencies": { "third-party": "1.0.0" } }`,
+        "src/tsconfig.json": JSON.stringify({ extends: FROM_PACKAGE }),
+      }),
+    );
+    expect(beside).toMatchObject({ exitCode: 1 });
+    expect(beside.output).not.toContain(LEFT_OUT);
+    expect(findingsAt(beside.output, "src/first.ts:1").join()).toContain(FROM_UNDEFINED);
+
+    const manifest = JSON.stringify({ ...MANIFEST, dependencies: { "third-party": "1.0.0" } });
+    // A fixture without a tsconfig.json of its own is checked with the package's.
+    const fixture = { "test/fixture/package.json": manifest, "test/fixture/first.ts": first["src/first.ts"] };
+    const own = audit(makePackage({ ...reading({ extends: FROM_PACKAGE, compilerOptions }), ...fixture, "package.json": manifest }));
+    expect(own).toMatchObject({ exitCode: 1 });
+    expect(own.output).not.toContain(LEFT_OUT);
+    expect(own.output).toContain(`File '${FROM_PACKAGE}' not found`);
+    expect(own.output).toContain("✗ tsc exited");
+    expect(findingsAt(own.output, "src/first.ts:1").join()).toContain(FROM_UNDEFINED);
+    expect(findingsAt(own.output, "test/fixture/first.ts:1").join()).toContain(FROM_UNDEFINED);
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
 testBuilt(
   "fails, naming the file and what is wrong in it, when a fixture's file can't be read as code",
   () => {

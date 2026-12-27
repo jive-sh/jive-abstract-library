@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { Clock, Effect, Layer, Logger, Option, Record, Result, Schema, pipe } from "effect";
@@ -8,7 +8,7 @@ import { TestClock } from "effect/testing";
 import { effunct } from "effective-modules";
 import { libraryModules } from "../index";
 import { NpmImpl } from "../npm/impl";
-import { Availability } from "../npm/interface";
+import { Availability, type PlanReleaseInput } from "../npm/interface";
 import { OSPlatformImpl } from "../os-platform/impl";
 import type { SpawnProcessInput } from "../os-platform/interface";
 import { DeployerImpl } from "./impl";
@@ -92,9 +92,9 @@ function release(input: Release) {
     *publishedIntegrity({ spec }: { spec: string }) {
       return Option.fromUndefinedOr(listed.get(spec));
     },
-    *planRelease({ name, version, registry }: { name: string; version: string; registry: Option.Option<string> }) {
+    *planRelease({ name, version, registry, isPrivate }: PlanReleaseInput) {
       registries.push(registry);
-      events.push(`planRelease ${name}@${version}`);
+      events.push(`planRelease ${isPrivate ? "private " : ""}${name}@${version}`);
       return listed.has(`${name}@${version}`)
         ? { deploy: false as const }
         : { deploy: true as const, url: `https://www.npmjs.com/package/${name}/v/${version}` };
@@ -293,6 +293,13 @@ describe("running a release again after an earlier run stopped partway", () => {
   });
 });
 
+test("a deploy of a private package fails before it packs or publishes anything", async () => {
+  const fixture = release({ ...built(), manifestFields: { private: true } });
+  expect((await deploy(fixture)).result).toEqual(Result.fail(`${PKG} is marked private in its package.json, so it is never published`));
+  expect(fixture.events).toEqual([]);
+  expect(existsSync(join(fixture.dir, "dist", "base.tgz"))).toBe(false);
+});
+
 describe("planning a release", () => {
   const plan = (fixture: ReturnType<typeof release>, environment: string) =>
     Effect.runPromise(
@@ -309,6 +316,16 @@ describe("planning a release", () => {
     const fixture = release({ ...built(), registry: registryListing(`${PKG}@1.0.0`) });
     expect(await plan(fixture, "latest")).toEqual({ deploy: false });
     expect(fixture.events).toEqual([`planRelease ${PKG}@1.0.0`]);
+  });
+
+  test.each([
+    { value: true, asked: `planRelease private ${PKG}@1.0.0` },
+    { value: "true", asked: `planRelease private ${PKG}@1.0.0` },
+    { value: false, asked: `planRelease ${PKG}@1.0.0` },
+  ])("says whether the build is private when its manifest says $value", async ({ value, asked }) => {
+    const fixture = release({ ...built(), manifestFields: { private: value } });
+    await plan(fixture, "latest");
+    expect(fixture.events).toEqual([asked]);
   });
 
   test("checks the version the environment stamps", async () => {

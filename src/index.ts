@@ -12,6 +12,7 @@
  */
 
 export { ensureNpm, planNpmRelease, publishPackage, releaseDistTag, releaseVersion, type ReleaseTarget } from "./internal/public/release";
+export type { PlanReleaseInput } from "./internal/modules/npm/interface";
 
 export {
   CicdSchema,

@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { Effect, Result, Schema } from "effect";
+import { Effect, Option, Result, Schema } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -51,6 +51,15 @@ const loadFrom = (contents: string) => loadWith(OtherAbstractSchema, contents);
 test("another abstract's block decodes beside cicd", async () => {
   const result = await loadFrom(JSON.stringify(manifest));
   expect(Result.isSuccess(result) && result.success.jive["other-abstract"].project).toBe("example");
+});
+
+test("a private package needs no npm token among its secrets, and says that it is private", async () => {
+  const cicd = { ...manifest.jive.cicd, requiredSecrets: [] };
+  const library = { daemons: [], copy: [] };
+  const result = await loadWith(PackageJsonSchema, JSON.stringify({ ...manifest, jive: { cicd, library } }));
+  expect(Result.map(result, (loaded) => ({ maybePrivate: loaded.private, maybeSecrets: Option.fromUndefinedOr(loaded.jive.cicd.requiredSecrets) }))).toEqual(
+    Result.succeed({ maybePrivate: Option.some(true), maybeSecrets: Option.some([]) }),
+  );
 });
 
 test("a missing hook is reported by name", async () => {

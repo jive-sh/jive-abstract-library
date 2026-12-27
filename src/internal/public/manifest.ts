@@ -232,6 +232,12 @@ function jivePackageJsonFields<const AbstractFields extends Schema.Struct.Fields
     license: Schema.NonEmptyString,
     description: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
     type: Schema.OptionFromOptionalKey(Schema.Literal("module")),
+    private: Schema.OptionFromOptionalKey(
+      Schema.Boolean.annotate({
+        description:
+          "If true, npm never gets this package: a deploy that would publish it is skipped, and jive.cicd.requiredSecrets needs no NPM_TOKEN for it.",
+      }),
+    ),
     scripts: Schema.StructWithRest(Schema.Struct(requiredScriptFields), [Schema.Record(Schema.String, Schema.String)]),
     dependencies: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.String)),
     devDependencies: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.String)),

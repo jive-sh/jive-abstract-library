@@ -69,7 +69,7 @@ Jive's reusable pipeline runs each `jive:cicd:*` script with no arguments
 | `get-config` | Prints the package's `jive` block, checked against the schema, as JSON on stdout |
 | `build` | Builds `dist/base` and one package per platform under `dist/`, writes `package.schema.json`, then installs the result on this machine, so the audit sees the package as a consumer would |
 | `audit` | Runs the package's own `tsc --noEmit -p tsconfig.json`, `bun test` on the test files that depend on a file changed since the branch last passed ([below](#which-tests-the-audit-runs)), and `bun lint` and `bun fmt` on all of its code ([below](#the-shared-lint-and-format-settings)). Each runs whatever the others find, and the audit ends by listing every one that failed. One with nothing to check, such as tests in a package that has none, says so and passes |
-| `deploy-plan` | Prints `{"deploy":false}` when npm already lists the environment's version, else `{"deploy":true,"url":"<its npm page>"}` |
+| `deploy-plan` | Prints `{"deploy":false}` when npm already lists the environment's version or the package is private, else `{"deploy":true,"url":"<its npm page>"}` |
 | `upload-artifacts` | Nothing; publishing happens in `deploy`, per environment |
 | `deploy` | Stamps the packages with the environment's version (bare on `latest`, a prerelease elsewhere) and publishes them under the environment's dist-tag |
 
@@ -147,6 +147,11 @@ Every field is required: the schema is how an author finds out what can be confi
   listed twice.
 
 `files`, `exports` and `repository` are refused in a source `package.json`: the build writes them.
+
+**`"private": true` keeps a package off npm.** The build writes it into every manifest under `dist`, `deploy-plan` skips each
+deploy and says why, and `deploy` refuses to run. The build and the audit are the same as for any package, and so is the
+install on this machine at the end of the build. `jive.cicd.requiredSecrets` can be `[]`. An abstract that publishes a package of
+its own making tells `planNpmRelease` whether that one is private, and `publishPackage` refuses one whose manifest says so.
 
 ## The shared tsconfig
 

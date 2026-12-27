@@ -1,12 +1,13 @@
-import { Effect, Layer, Option, pipe } from "effect";
+import { Effect, Layer, pipe } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { FetchHttpClient } from "effect/http";
 import { effunct } from "effective-modules";
 import type { DeployPlan } from "./deploy-plan";
 import { resolve } from "node:path";
-import { updateManifestFile } from "../common/manifest-file";
+import { isPrivateManifest, privatePackageLine, readManifestFile, updateManifestFile } from "../common/manifest-file";
 import { libraryModules } from "../modules";
 import { NpmImpl } from "../modules/npm/impl";
+import type { PlanReleaseInput } from "../modules/npm/interface";
 import { OSPlatformImpl } from "../modules/os-platform/impl";
 import { baseDistTag, baseVersion, prereleaseOf } from "../modules/deployer/versions";
 
@@ -56,14 +57,11 @@ export function ensureNpm(): Effect.Effect<string, string> {
 
 /**
  * The `deploy-plan` hook's answer for a package whose deploy publishes `<name>@<version>` to npm: nothing to
- * deploy when `registry` (the package's `publishConfig.registry`; none means npm's configured registry) already
- * lists that version, else a deploy to the version's npm page. The same check this abstract's own plan makes.
+ * deploy when that package is private, or when `registry` (the package's `publishConfig.registry`; none means npm's
+ * configured registry) already lists that version, else a deploy to the version's npm page. The same check this
+ * abstract's own plan makes.
  */
-export function planNpmRelease(input: {
-  readonly name: string;
-  readonly version: string;
-  readonly registry: Option.Option<string>;
-}): Effect.Effect<DeployPlan, string> {
+export function planNpmRelease(input: PlanReleaseInput): Effect.Effect<DeployPlan, string> {
   return pipe(
     effunct(function* () {
       return yield* (yield* libraryModules.Npm).planRelease(input);
@@ -73,13 +71,15 @@ export function planNpmRelease(input: {
 }
 
 /**
- * Stamps the package's version into its manifest, packs it, and publishes it under its dist-tag.
+ * Stamps the package's version into its manifest, packs it, and publishes it under its dist-tag. Fails on a package
+ * whose manifest says it is private, whatever was planned.
  */
 export function publishPackage(target: ReleaseTarget): Effect.Effect<void, string> {
   return pipe(
     effunct(function* () {
       const npm = yield* libraryModules.Npm;
       const manifestPath = resolve(target.packageDir, "package.json");
+      if (isPrivateManifest(yield* readManifestFile(manifestPath))) return yield* Effect.fail(privatePackageLine(`The package in ${target.packageDir}`));
 
       yield* updateManifestFile(manifestPath, { version: target.version });
       yield* Effect.log(`Packing ${target.version}`);

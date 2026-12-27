@@ -5,10 +5,11 @@ import { effunct, implementing, type EffectGen } from "effective-modules";
 import { resolve } from "node:path";
 import { NPM_PACKAGE_SPEC, NPM_WEBSITE_URL } from "../../common/constants";
 import { environmentVariable } from "../../common/environment";
+import { privatePackageLine } from "../../common/manifest-file";
 import type { DeployPlan } from "../../public/deploy-plan";
 import { libraryModules } from "../index";
 import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";
-import { Availability, type INpm, type InstallTarballInput, type PackedTarball, type PublishInput } from "./interface";
+import { Availability, type INpm, type InstallTarballInput, type PackedTarball, type PlanReleaseInput, type PublishInput } from "./interface";
 
 const TARBALL_REQUEST_TIMEOUT = "30 seconds";
 
@@ -187,8 +188,12 @@ export class NpmImpl extends implementing(libraryModules.Npm).uses(libraryModule
     return maybeValue;
   }
 
-  *planRelease(input: { readonly name: string; readonly version: string; readonly registry: Option.Option<string> }): EffectGen<DeployPlan, string> {
-    const { name, version, registry } = input;
+  *planRelease(input: PlanReleaseInput): EffectGen<DeployPlan, string> {
+    const { name, version, registry, isPrivate } = input;
+    if (isPrivate) {
+      yield* Effect.log(privatePackageLine(name));
+      return { deploy: false };
+    }
     const registryName = Option.getOrElse(registry, () => "npm's registry");
     if (yield* this.versionExists({ spec: `${name}@${version}`, registry })) {
       yield* Effect.log(`${name}@${version} is already on ${registryName}, so there is nothing to publish`);

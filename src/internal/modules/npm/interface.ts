@@ -28,6 +28,16 @@ export type Availability = Data.TaggedEnum<{
 }>;
 export const Availability = Data.taggedEnum<Availability>();
 
+/** The package a deploy would publish. */
+export interface PlanReleaseInput {
+  readonly name: string;
+  readonly version: string;
+  /** Where it is published; none means npm's configured registry. */
+  readonly registry: Option.Option<string>;
+  /** Whether the package is marked private, so that it is never published. */
+  readonly isPrivate: boolean;
+}
+
 export interface INpm {
   /**
    * Resolves the pinned npm release and reports its version. Called once before any parallel work:
@@ -57,11 +67,11 @@ export interface INpm {
    */
   publishedIntegrity(input: { readonly spec: string; readonly registry: Option.Option<string> }): EffectGen<Option.Option<string>, string>;
   /**
-   * What publishing `<name>@<version>` to `registry` would do: nothing when the registry already lists that
-   * version, since npm refuses to publish over it; otherwise a deploy whose URL is the version's npm page.
-   * Every package whose deploy publishes to npm plans with this, so a push without a version bump is skipped.
+   * What publishing `<name>@<version>` to `registry` would do: nothing for a private package, or when the registry
+   * already lists that version, since npm refuses to publish over it; otherwise a deploy whose URL is the version's npm
+   * page. Every package whose deploy publishes to npm plans with this, so a push without a version bump is skipped.
    */
-  planRelease(input: { readonly name: string; readonly version: string; readonly registry: Option.Option<string> }): EffectGen<DeployPlan, string>;
+  planRelease(input: PlanReleaseInput): EffectGen<DeployPlan, string>;
   /** Whether the registry has any version of this package. Fails on anything but found or 404. */
   packageExists(name: string): EffectGen<boolean, string>;
   /**

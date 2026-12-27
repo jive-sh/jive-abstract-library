@@ -3,7 +3,7 @@ import { effunct, implementing, type EffectGen } from "effective-modules";
 import { resolve } from "node:path";
 import { isEnvironment, LOCAL_ENVIRONMENT } from "../../public/manifest";
 import { LOCAL_ALIAS_SUFFIX, OUTDIR, POSTINSTALL_SCRIPT, REPAIR_ONLY_FLAG } from "../../common/constants";
-import { readManifestFile, updateManifestFile } from "../../common/manifest-file";
+import { isPrivateManifest, privatePackageLine, readManifestFile, updateManifestFile } from "../../common/manifest-file";
 import type { DeployPlan } from "../../public/deploy-plan";
 import { libraryModules } from "../index";
 import { BASE_PACKAGE_DIR, PLATFORMS } from "../builder/interface";
@@ -53,17 +53,21 @@ export class DeployerImpl
 {
   *plan({ environment, sourceCommitSha }: PlanInput): EffectGen<DeployPlan, string> {
     const outDir = resolve(yield* this.dependencies.OSPlatform.getCurrentDirectory(), OUTDIR);
-    const { name, version } = yield* this.readBuiltBase(outDir);
+    const { name, version, isPrivate } = yield* this.readBuiltBase(outDir);
     const stampedBase = baseVersion(version, prereleaseOf(environment, sourceCommitSha));
     const maybeRegistry = yield* this.readPublishRegistry(resolve(outDir, BASE_PACKAGE_DIR));
     yield* Effect.log(`Planning ${environment}: the base package's version there is ${stampedBase}`);
-    return yield* this.dependencies.Npm.planRelease({ name, version: stampedBase, registry: maybeRegistry });
+    return yield* this.dependencies.Npm.planRelease({ name, version: stampedBase, registry: maybeRegistry, isPrivate });
   }
 
   *deploy({ environment, sourceCommitSha, maybeJobSummaryPath }: DeployInput): EffectGen<void, string> {
     const maybePrerelease = prereleaseOf(environment, sourceCommitSha);
     const commit = sourceCommitSha.slice(0, 8);
     if (isEnvironment(environment, LOCAL_ENVIRONMENT)) return yield* this.install({ maybePrerelease, commit });
+
+    // The plan skips a private package's deploy. This holds even when a deploy is started without one.
+    const built = yield* this.readBuiltBase(resolve(yield* this.dependencies.OSPlatform.getCurrentDirectory(), OUTDIR));
+    if (built.isPrivate) return yield* Effect.fail(privatePackageLine(built.name));
 
     const build = yield* this.stampBuild(maybePrerelease);
     const { name, version, stampedBase, platformPackages } = build;
@@ -489,16 +493,17 @@ export class DeployerImpl
   }
 
   /** Recovers the name and clean X.Y.Z the build stamped, failing loudly if dist/ is not a build. */
-  private *readBuiltBase(outDir: string): EffectGen<{ name: string; version: string }, string> {
+  private *readBuiltBase(outDir: string): EffectGen<{ name: string; version: string; isPrivate: boolean }, string> {
+    const manifest = yield* this.readManifest(resolve(outDir, BASE_PACKAGE_DIR));
     const { name, version: stamped } = yield* pipe(
-      Schema.decodeUnknownEffect(BuiltBase)(yield* this.readManifest(resolve(outDir, BASE_PACKAGE_DIR))),
+      Schema.decodeUnknownEffect(BuiltBase)(manifest),
       Effect.mapError(() => `${OUTDIR}/${BASE_PACKAGE_DIR}/package.json has no name or version — run the build first`),
     );
     const maybeVersion = baseVersionOf(stamped);
     if (Option.isNone(maybeVersion)) {
       return yield* Effect.fail(`${OUTDIR}/${BASE_PACKAGE_DIR}/package.json version "${stamped}" is not a local build — run the build first`);
     }
-    return { name, version: maybeVersion.value };
+    return { name, version: maybeVersion.value, isPrivate: isPrivateManifest(manifest) };
   }
 
   private *builtPlatforms(outDir: string): EffectGen<ReadonlyArray<string>, string> {

@@ -136,8 +136,14 @@ describe("versionExists", () => {
 });
 
 describe("planRelease", () => {
-  const planRelease = async (answer: ProcessResult) =>
-    (await withNpm(answer, (npm) => npm.planRelease({ name: "@test/demo", version: "1.0.0", registry: Option.none() }))).result;
+  const release = { name: "@test/demo", version: "1.0.0", registry: Option.none() };
+  const planRelease = async (answer: ProcessResult) => (await withNpm(answer, (npm) => npm.planRelease({ ...release, isPrivate: false }))).result;
+
+  test("plans nothing for a private package, without asking the registry", async () => {
+    const { result, argv } = await withNpm(NOT_FOUND, (npm) => npm.planRelease({ ...release, isPrivate: true }));
+    expect(result).toEqual(Result.succeed({ deploy: false }));
+    expect(argv).toEqual([]);
+  });
 
   test("plans nothing when the registry already lists the version", async () => {
     expect(await planRelease(found('"1.0.0"'))).toEqual(Result.succeed({ deploy: false }));

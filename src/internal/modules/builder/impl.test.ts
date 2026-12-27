@@ -177,6 +177,17 @@ describe("building a package with commands", () => {
   const library = { daemons: ["watcher"], copy: [] };
   const manifestFile = (root: string, folder: string) => readFileSync(join(root, "dist", folder, "package.json"), "utf8");
 
+  test.each([
+    { fields: { private: true }, says: { private: true } },
+    { fields: { private: false }, says: {} },
+    { fields: {}, says: {} },
+  ])("every manifest of a package with $fields says $says", async ({ fields, says }) => {
+    const root = makeCommands();
+    expect(Result.isSuccess(await buildWith({ root, manifest: manifestWith({ library, fields }), maybeRemote: Option.none() }))).toBe(true);
+    const Said = Schema.fromJsonString(Schema.Struct({ private: Schema.optionalKey(Schema.Boolean) }));
+    for (const folder of ["base", "linux-x64"]) expect(Schema.decodeUnknownSync(Said)(manifestFile(root, folder))).toEqual(says);
+  });
+
   test("writes a manifest with exactly the fields the package has, in the order npm shows them", async () => {
     const root = makeCommands();
     const manifest = manifestWith({

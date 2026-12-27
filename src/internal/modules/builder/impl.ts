@@ -452,6 +452,7 @@ export class BuilderImpl
 const describedFields = ({ packageJson, repositoryUrl }: BuildContext): Record<string, unknown> =>
   Record.getSomes<string, unknown>({
     description: packageJson.description,
+    private: Option.filter(packageJson.private, (isPrivate) => isPrivate),
     repository: Option.map(repositoryUrl, (url) => ({ type: "git", url })),
     publishConfig: packageJson.publishConfig,
   });

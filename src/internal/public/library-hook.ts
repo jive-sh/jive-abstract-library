@@ -1,10 +1,10 @@
 import { BunFileSystem } from "@effect/platform-bun";
-import { Effect, Option, pipe } from "effect";
+import { Effect, FileSystem, Option, pipe } from "effect";
 import { effunct } from "effective-modules";
 import { dirname, join } from "node:path";
 import { name as PACKAGE_NAME } from "../../../package.json";
 import type { cicd } from "../commands/cicd";
-import { BIN_DIR, CLI_CMD_NAME } from "../common/constants";
+import { BIN_DIR, CLI_CMD_NAME, COMMANDS_DIR } from "../common/constants";
 import { findPackage } from "../common/find-package";
 import { libraryModules } from "../modules";
 import { OSPlatformImpl } from "../modules/os-platform/impl";
@@ -35,7 +35,13 @@ export function runLibraryHook(hook: LibraryHook): Effect.Effect<void, string> {
             ` the abstract whose hook this is must have it in its "dependencies"`,
         );
       }
-      const cli = join(maybePackageDir.value, BIN_DIR, CLI_CMD_NAME);
+      const launcher = join(maybePackageDir.value, COMMANDS_DIR, CLI_CMD_NAME);
+      // The library found can be older than the one this is part of. One before 0.25.0 has its command in bin/ alone.
+      const hasLauncher = yield* pipe(
+        (yield* FileSystem.FileSystem).exists(launcher),
+        Effect.mapError((e) => `Cannot look for ${launcher}: ${e.message}`),
+      );
+      const cli = hasLauncher ? launcher : join(maybePackageDir.value, BIN_DIR, CLI_CMD_NAME);
       yield* Effect.log(`Running ${PACKAGE_NAME}'s ${hook} hook: ${cli} cicd ${hook}`);
       const { os } = yield* osPlatform.getCurrentPlatform();
       const { exitCode } = yield* osPlatform.spawnProcess({

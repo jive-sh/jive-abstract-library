@@ -1,6 +1,16 @@
 import { Effect, FileSystem, Option, PlatformError } from "effect";
 import { posix, relative, resolve, sep } from "node:path";
-import { BIN_DIR, GIT_DIR, NODE_MODULES_DIR, OUTDIR, PACKAGE_JSON_FILE, PACKAGE_SCHEMA_FILE, POSTINSTALL_SCRIPT, SOURCE_DIR } from "../common/constants";
+import {
+  BIN_DIR,
+  COMMANDS_DIR,
+  GIT_DIR,
+  NODE_MODULES_DIR,
+  OUTDIR,
+  PACKAGE_JSON_FILE,
+  PACKAGE_SCHEMA_FILE,
+  POSTINSTALL_SCRIPT,
+  SOURCE_DIR,
+} from "../common/constants";
 
 /**
  * `jive.library.copy`: files and folders of a package, by path from its root, that the build copies verbatim into the
@@ -17,6 +27,7 @@ export const RESERVED_COPY_PATHS: ReadonlyArray<string> = [
   PACKAGE_SCHEMA_FILE,
   SOURCE_DIR,
   OUTDIR,
+  COMMANDS_DIR,
   BIN_DIR,
   POSTINSTALL_SCRIPT,
   NODE_MODULES_DIR,

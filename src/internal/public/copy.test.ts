@@ -24,6 +24,7 @@ function makePackage(): string {
     "src/index.ts",
     "dist/base/package.json",
     "bin/tool",
+    "commands/tool",
     "node_modules/effect/package.json",
     ".git/HEAD",
     "test/fixture/node_modules/left-pad/index.js",

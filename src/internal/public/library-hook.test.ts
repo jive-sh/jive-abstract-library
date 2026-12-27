@@ -53,11 +53,13 @@ for (const abstract of [HOISTED, ISOLATED, `none/${ABSTRACT}`]) {
   });
   if (!success) throw new Error(logs.join("\n"));
 }
-for (const abstract of [HOISTED, ISOLATED]) {
+/** The library before 0.25.0 has its command in bin/ alone, and one since has what starts it in commands/. */
+const COMMAND_IN = { [HOISTED]: "bin/jive-library", [ISOLATED]: "commands/jive-library" };
+for (const [abstract, command] of Object.entries(COMMAND_IN)) {
   const library = join(dirname(dirname(abstract)), LIBRARY);
   write(join(library, "package.json"), "{}");
-  write(join(library, "bin/jive-library"), `#!/bin/sh\necho "answer to $*"\necho "log in $(pwd) with $LIBRARY_HOOK_TEST" >&2\nexit "$HOOK_EXIT_CODE"\n`);
-  chmodSync(join(scratch, library, "bin/jive-library"), 0o755);
+  write(join(library, command), `#!/bin/sh\necho "answer to $*"\necho "log in $(pwd) with $LIBRARY_HOOK_TEST" >&2\nexit "$HOOK_EXIT_CODE"\n`);
+  chmodSync(join(scratch, library, command), 0o755);
 }
 // Each package under audit names the abstract alone. The isolated one is in a workspace.
 write("hoisted/package.json", "{}");
@@ -80,15 +82,15 @@ async function runAbstractsAudit(input: { readonly packageDir: string; readonly 
 }
 
 test.each([
-  { install: "hoisted", packageDir: "hoisted", library: `hoisted/${LIBRARY}` },
-  { install: "isolated", packageDir: "isolated/packages/docs", library: join(dirname(dirname(ISOLATED)), LIBRARY) },
+  { install: "hoisted", packageDir: "hoisted", library: `hoisted/${LIBRARY}`, command: COMMAND_IN[HOISTED] },
+  { install: "isolated", packageDir: "isolated/packages/docs", library: join(dirname(dirname(ISOLATED)), LIBRARY), command: COMMAND_IN[ISOLATED] },
 ])(
   "runs the hook of the library the abstract depends on in a $install install, here, with this environment and only the hook's output on stdout",
-  async ({ packageDir, library }) => {
+  async ({ packageDir, library, command }) => {
     const { cwd, stdout, stderr, exitCode } = await runAbstractsAudit({ packageDir, hookExitCode: 0 });
     expect({ exitCode, stderr }).toMatchObject({ exitCode: 0 });
     expect(stdout).toBe("answer to cicd audit\n");
-    expect(stderr).toContain(`Running jive-abstract-library's audit hook: ${join(scratch, library, "bin/jive-library")} cicd audit`);
+    expect(stderr).toContain(`Running jive-abstract-library's audit hook: ${join(scratch, library, command)} cicd audit`);
     expect(stderr).toContain(`log in ${cwd} with this environment`);
   },
 );

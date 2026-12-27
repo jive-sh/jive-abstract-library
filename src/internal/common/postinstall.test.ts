@@ -1,6 +1,20 @@
 import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Array as Arr, Effect, Layer, Logger, Option, Record, Schema, Struct, pipe } from "effect";
@@ -13,6 +27,7 @@ import { OSPlatformImpl } from "../modules/os-platform/impl";
 import type { SpawnProcessInput } from "../modules/os-platform/interface";
 import {
   BIN_DIR,
+  COMMANDS_DIR,
   DAEMON_HOME_DIR,
   DAEMON_ID_PREFIX,
   DAEMON_LOG_MAX_BYTES,
@@ -44,6 +59,9 @@ function run(input: { readonly cmd: ReadonlyArray<string>; readonly cwd: string;
   const { exitCode, stdout, stderr } = Bun.spawnSync({ ...input, cmd: [...input.cmd] });
   return { status: exitCode, stdout: stdout.toString(), stderr: stderr.toString() };
 }
+
+/** Root can write any folder. */
+const isRoot = Option.exists(Option.fromUndefinedOr(process.getuid), (getuid) => getuid() === 0);
 
 const nodePrints = (expression: string) => run({ ...HERE, cmd: ["node", "-p", expression] }).stdout.trim();
 const platformWhere = (matches: (platform: (typeof PLATFORMS)[number]) => boolean) => Option.getOrThrow(Arr.findFirst(PLATFORMS, matches));
@@ -96,7 +114,7 @@ function only<A>(items: ReadonlyArray<A>): A {
 
 /**
  * A global install the way a package manager lays out a package the builder made: postinstall.cjs at the base package's
- * root, the launcher as each command in `bin/`, a package.json naming the commands in "bin", the platform packages in
+ * root, the launcher as each command in `commands/` and `bin/`, a package.json naming the first in "bin", the platform packages in
  * "optionalDependencies" and the daemons and completion commands in "jive", and beside it the platform packages the
  * manager chose to install. Each platform's program is a shell script that says which platform package it came from and
  * which command it was run as, and records each call when CALLS names a file.
@@ -106,7 +124,7 @@ function install(contents: PackageContents) {
   const base = join(root, PKG);
   const { daemons, completionCommands } = contents;
   const commands = [...contents.commands, ...daemons];
-  mkdirSync(join(base, BIN_DIR), { recursive: true });
+  mkdirSync(base, { recursive: true });
   writeFileSync(
     join(base, "package.json"),
     JSON.stringify({
@@ -114,15 +132,18 @@ function install(contents: PackageContents) {
       version: "1.0.0",
       type: "module",
       scripts: { postinstall: `node ./${POSTINSTALL_SCRIPT}` },
-      bin: Object.fromEntries(commands.map((command) => [command, `./${BIN_DIR}/${command}`])),
+      bin: Object.fromEntries(commands.map((command) => [command, `./${COMMANDS_DIR}/${command}`])),
       optionalDependencies: Object.fromEntries(PLATFORMS.map((platform) => [`${PKG}-${platform.id}`, `1.0.0-${platform.id}`])),
       jive: { daemons, completionCommands },
     }),
   );
-  writeFileSync(join(base, BIN_DIR, "package.json"), JSON.stringify({ type: "commonjs" }));
-  for (const command of commands) {
-    writeFileSync(join(base, BIN_DIR, command), COMMAND_LAUNCHER_SOURCE);
-    chmodSync(join(base, BIN_DIR, command), 0o755);
+  for (const folder of [COMMANDS_DIR, BIN_DIR]) {
+    mkdirSync(join(base, folder));
+    writeFileSync(join(base, folder, "package.json"), JSON.stringify({ type: "commonjs" }));
+    for (const command of commands) {
+      writeFileSync(join(base, folder, command), COMMAND_LAUNCHER_SOURCE);
+      chmodSync(join(base, folder, command), 0o755);
+    }
   }
   const installScript = join(base, POSTINSTALL_SCRIPT);
   writeFileSync(installScript, POSTINSTALL_SOURCE);
@@ -134,7 +155,15 @@ function install(contents: PackageContents) {
     writeFileSync(binary(id), `#!/bin/sh\n[ -n "$CALLS" ] && echo "$(basename "$0") $@" >> "$CALLS"\necho "${id} $@"\n`);
     chmodSync(binary(id), 0o755);
   }
-  return { base, installScript, binary, launcher: (command: string) => join(base, BIN_DIR, command) };
+  return {
+    base,
+    installScript,
+    binary,
+    /** What a package manager links to, and so what a person or a script starts. */
+    launcher: (command: string) => join(base, COMMANDS_DIR, command),
+    /** The program that becomes. */
+    program: (command: string) => join(base, BIN_DIR, command),
+  };
 }
 
 /**
@@ -233,20 +262,21 @@ describe.skipIf(process.platform === "win32")("choosing the platform package", (
 });
 
 describe.skipIf(Option.isNone(maybeServiceManager))("postinstall.cjs", () => {
-  test("replaces every command in bin with a hard link to the platform package's program", () => {
-    const { installScript, binary, launcher } = install({ ...PLAIN, commands: ["demo", "other"], daemons: ["demo-daemon"] });
+  test("replaces every command in bin with a hard link to the platform package's program, which the shell then starts", () => {
+    const { installScript, binary, launcher, program } = install({ ...PLAIN, commands: ["demo", "other"], daemons: ["demo-daemon"] });
     const { env } = scratchHome();
     expect(run({ ...HERE, cmd: ["node", installScript], env }).status).toBe(0);
 
     for (const command of ["demo", "other", "demo-daemon"]) {
-      expect(sameFile(launcher(command), binary(reported))).toBe(true);
+      expect(sameFile(program(command), binary(reported))).toBe(true);
+      expect(readFileSync(launcher(command), "utf8")).toStartWith("#!/bin/sh\n");
     }
     // Run directly, as a shell would: the program itself answers, under the command's own name.
     expect(run({ ...HERE, cmd: [launcher("other"), "hello"] }).stdout.trim()).toBe(`${reported} hello`);
   });
 
   test("registers each daemon its package.json's jive field lists, under the scratch HOME, and asks only its completion commands to set up completion", () => {
-    const { base, installScript, launcher } = install({
+    const { base, installScript, program } = install({
       ...PLAIN,
       commands: ["demo", "other"],
       completionCommands: ["other"],
@@ -262,7 +292,7 @@ describe.skipIf(Option.isNone(maybeServiceManager))("postinstall.cjs", () => {
       name: "demo-daemon",
       packageName: PKG,
       packageDir: base,
-      executable: launcher("demo-daemon"),
+      executable: program("demo-daemon"),
       kind: Option.getOrThrow(maybeServiceManager),
       logPath: join(home, DAEMON_HOME_DIR, DAEMON_LOG_SUBDIR, `${record.id}.log`),
     });
@@ -276,7 +306,7 @@ describe.skipIf(Option.isNone(maybeServiceManager))("postinstall.cjs", () => {
    * the same scratch HOME, lists the daemon postinstall.cjs registered.
    */
   test("the library's daemon listing finds the daemon postinstall.cjs registered, with its log where the library expects", () => {
-    const { base, installScript, launcher } = install({ ...PLAIN, daemons: ["demo-daemon"] });
+    const { base, installScript, program } = install({ ...PLAIN, daemons: ["demo-daemon"] });
     const { home, env } = scratchHome();
     expect(run({ ...HERE, cmd: ["node", installScript], env }).status).toBe(0);
 
@@ -301,7 +331,7 @@ describe.skipIf(Option.isNone(maybeServiceManager))("postinstall.cjs", () => {
       name: "demo-daemon",
       packageName: PKG,
       packageDir: base,
-      executable: launcher("demo-daemon"),
+      executable: program("demo-daemon"),
       kind: Option.getOrThrow(maybeServiceManager),
       logPath: join(home, DAEMON_HOME_DIR, DAEMON_LOG_SUBDIR, `${registration.id}.log`),
     });
@@ -337,7 +367,7 @@ describe.skipIf(Option.isNone(maybeServiceManager))("postinstall.cjs", () => {
   });
 
   test(`with ${REPAIR_ONLY_FLAG}, links the commands, registers nothing and removes this copy's earlier registration`, () => {
-    const { installScript, binary, launcher } = install({ ...PLAIN, completionCommands: ["demo"], daemons: ["demo-daemon"] });
+    const { installScript, binary, program } = install({ ...PLAIN, completionCommands: ["demo"], daemons: ["demo-daemon"] });
     const { env, calls, records } = scratchHome();
     expect(run({ ...HERE, cmd: ["node", installScript], env }).status).toBe(0);
     const record = readRecord(only(records()));
@@ -350,19 +380,19 @@ describe.skipIf(Option.isNone(maybeServiceManager))("postinstall.cjs", () => {
     expect(records()).toEqual([]);
     expect(existsSync(record.logPath)).toBe(false);
     expect(existsSync(`${record.logPath}.1`)).toBe(false);
-    expect(sameFile(launcher("demo"), binary(reported))).toBe(true);
+    expect(sameFile(program("demo"), binary(reported))).toBe(true);
     // Completion was set up by the first run only.
     expect(calls()).toEqual([`demo ${SET_UP_MISSING_COMPLETION_FLAG}`]);
   });
 
   test("in CI, links the commands, registers nothing and starts nothing", () => {
-    const { installScript, binary, launcher } = install({ ...PLAIN, daemons: ["demo-daemon"] });
+    const { installScript, binary, program } = install({ ...PLAIN, daemons: ["demo-daemon"] });
     const { env, records, serviceManagerCalls } = scratchHome();
     const result = run({ ...HERE, cmd: ["node", installScript], env: { ...env, CI: "true" } });
     expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: "" });
     expect(result.stdout).toBe("CI is set: not registering demo-daemon\n");
     expect({ records: records(), calls: serviceManagerCalls() }).toEqual({ records: [], calls: [] });
-    expect(sameFile(launcher("demo"), binary(reported))).toBe(true);
+    expect(sameFile(program("demo"), binary(reported))).toBe(true);
   });
 
   test("removes the registration of a daemon the package no longer has, and of no other package", () => {
@@ -401,7 +431,7 @@ describe.skipIf(Option.isNone(maybeServiceManager))("postinstall.cjs", () => {
 
 describe.skipIf(Option.isNone(maybeServiceManager))("a command's first run, when the package manager skipped postinstall.cjs", () => {
   test("sets the package up as postinstall.cjs would, then runs what was typed", () => {
-    const { binary, launcher } = install({ ...PLAIN, commands: ["demo", "other"], completionCommands: ["demo"], daemons: ["demo-daemon"] });
+    const { binary, launcher, program } = install({ ...PLAIN, commands: ["demo", "other"], completionCommands: ["demo"], daemons: ["demo-daemon"] });
     const { env, calls, records } = scratchHome();
     const result = run({ ...HERE, cmd: ["node", launcher("other"), "hello"], env });
 
@@ -410,9 +440,123 @@ describe.skipIf(Option.isNone(maybeServiceManager))("a command's first run, when
     expect(result.stdout).toEndWith(`\n${reported} hello\n`);
     expect(calls()).toEqual([`demo ${SET_UP_MISSING_COMPLETION_FLAG}`, "other hello"]);
     for (const command of ["demo", "other", "demo-daemon"]) {
-      expect(sameFile(launcher(command), binary(reported))).toBe(true);
+      expect(sameFile(program(command), binary(reported))).toBe(true);
     }
     expect(records()).toHaveLength(1);
+  });
+
+  test("changes how the launcher begins, for one that a start already on its way through Node.js can read too", () => {
+    const { launcher } = install(PLAIN);
+    const { env } = scratchHome();
+    const greeted = { status: 0, stdout: `${reported} hello\n`, stderr: "" };
+    expect(readFileSync(launcher("demo"), "utf8")).toStartWith("#!/usr/bin/env node\n");
+    expect(run({ ...HERE, cmd: [launcher("demo"), "hello"], env })).toEqual(greeted);
+    expect(readFileSync(launcher("demo"), "utf8")).toStartWith("#!/bin/sh\n");
+    // The system read the first line before the change, and Node.js reads the file after it.
+    expect(run({ ...HERE, cmd: ["node", launcher("demo"), "hello"], env })).toEqual(greeted);
+  });
+
+  test("is one of many starts at once, which all run what was typed, and only one sets the package up", async () => {
+    const { launcher } = install({ ...PLAIN, commands: ["demo", "other"], completionCommands: ["demo"], daemons: ["demo-daemon"] });
+    const { env, calls, records, serviceManagerCalls } = scratchHome();
+    const starts = await Promise.all(
+      Arr.makeBy(24, async (index) => {
+        const child = Bun.spawn([launcher(index % 2 === 0 ? "demo" : "other"), String(index)], { ...HERE, env, stdout: "pipe", stderr: "pipe" });
+        const [status, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+        return { status, last: stdout.trimEnd().split("\n").slice(-1), stderr };
+      }),
+    );
+    expect(starts).toEqual(Arr.makeBy(24, (index) => ({ status: 0, last: [`${reported} ${index}`], stderr: "" })));
+    expect(calls().filter((call) => call.includes(SET_UP_MISSING_COMPLETION_FLAG))).toHaveLength(1);
+    expect(records()).toHaveLength(1);
+    expect(serviceManagerCalls().filter((call) => /bootstrap|restart/.test(call))).toHaveLength(1);
+  });
+
+  test("leaves a command whose program takes the place of what was started, without Node.js, through any links", async () => {
+    const { base, launcher, binary } = install(PLAIN);
+    writeFileSync(binary(reported), `#!/bin/sh\nprintf '%s,' "$$" "\${0##*/}" "$PWD" "$command" "$link" "$program" "$(cat)" "$@"\n`);
+    const { home, env } = scratchHome();
+    expect(run({ ...HERE, cmd: [launcher("demo")], env }).status).toBe(0);
+
+    // No node here, as under cron.
+    const tools = join(home, "tools it has");
+    mkdirSync(tools);
+    for (const tool of ["readlink", "cat"]) symlinkSync(Option.getOrThrow(Option.fromNullishOr(Bun.which(tool))), join(tools, tool));
+    // As a package manager links a command from node_modules/.bin, and a person that link from a folder on PATH.
+    const local = join(base, "a local link");
+    symlinkSync(join(COMMANDS_DIR, "demo"), local);
+    const onPath = join(home, "on-path");
+    symlinkSync(local, onPath);
+    const typed = ["", "two words", "$HOME * 'a' \"b\"", "a\nb\n", "--", "\\"];
+    for (const command of [launcher("demo"), onPath]) {
+      const child = Bun.spawn([command, ...typed], {
+        cwd: home,
+        env: { PATH: tools, command: "c", link: "l", program: "p" },
+        stdin: new Response("typed in\n"),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [status, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+      expect({ status, stdout, stderr }).toEqual({ status: 0, stdout: `${child.pid},demo,${home},c,l,p,typed in,${typed.join(",")},`, stderr: "" });
+    }
+  });
+
+  test("replaces every file in one step, so that a command is there at any moment", () => {
+    const { base, launcher } = install({ ...PLAIN, commands: ["demo", "other"] });
+    const { home, env } = scratchHome();
+    // Says of each file that is put in place whether one was there until then.
+    const preload = join(home, "watch.cjs");
+    writeFileSync(
+      preload,
+      `const fs = require("fs"); const { renameSync } = fs; fs.renameSync = (from, to) => { console.error(fs.existsSync(to) ? "replaces" : "makes", to); renameSync(from, to); };`,
+    );
+    const { status, stderr } = run({ ...HERE, cmd: ["node", "--require", preload, launcher("demo")], env });
+    const replaced = [BIN_DIR, COMMANDS_DIR].flatMap((folder) => ["demo", "other"].map((command) => `replaces ${join(base, folder, command)}`));
+    expect({ status, replaced: stderr.trim().split("\n") }).toEqual({ status: 0, replaced });
+  });
+
+  test("puts back a program that is gone, without setting the package up again", () => {
+    const { launcher, program, binary } = install({ ...PLAIN, completionCommands: ["demo"] });
+    const { env, calls } = scratchHome();
+    expect(run({ ...HERE, cmd: [launcher("demo")], env }).status).toBe(0);
+    rmSync(program("demo"));
+    expect(run({ ...HERE, cmd: [launcher("demo"), "hello"], env })).toEqual({ status: 0, stdout: `${reported} hello\n`, stderr: "" });
+    expect(sameFile(program("demo"), binary(reported))).toBe(true);
+    expect(calls().filter((call) => call.includes(SET_UP_MISSING_COMPLETION_FLAG))).toHaveLength(1);
+  });
+
+  test("goes on from what a first run stopped halfway left", () => {
+    const { launcher, program, binary } = install({ ...PLAIN, commands: ["demo", "other"], completionCommands: ["demo"] });
+    const { env, calls } = scratchHome();
+    rmSync(program("demo"));
+    linkSync(binary(reported), program("demo"));
+    writeFileSync(`${program("other")}.1.1.tmp`, "half a prog");
+    expect(run({ ...HERE, cmd: [launcher("other"), "hello"], env })).toEqual({ status: 0, stdout: `${reported} hello\n`, stderr: "" });
+    for (const command of ["demo", "other"]) expect(sameFile(program(command), binary(reported))).toBe(true);
+    expect(calls()).toEqual([`demo ${SET_UP_MISSING_COMPLETION_FLAG}`, "other hello"]);
+  });
+
+  test.skipIf(isRoot)("says who has to run it when this user can't write the package, and starts what someone else set up", () => {
+    const { base, launcher } = install(PLAIN);
+    const { env } = scratchHome();
+    const asReader = () => {
+      const folders = [base, join(base, BIN_DIR), join(base, COMMANDS_DIR)];
+      for (const folder of folders) chmodSync(folder, 0o555);
+      try {
+        return run({ ...HERE, cmd: [launcher("demo"), "hello"], env });
+      } finally {
+        for (const folder of folders) chmodSync(folder, 0o755);
+      }
+    };
+    const refused = asReader();
+    expect({ status: refused.status, stdout: refused.stdout }).toEqual({ status: 1, stdout: "" });
+    expect(refused.stderr).toStartWith(
+      `${PKG} was installed without running its install script, so its first run sets it up, and this user can't write ${base} (EACCES: `,
+    );
+    expect(refused.stderr).toEndWith("). Run demo once as a user who can.\n");
+
+    expect(run({ ...HERE, cmd: [launcher("demo")], env }).status).toBe(0);
+    expect(asReader()).toEqual({ status: 0, stdout: `${reported} hello\n`, stderr: "" });
   });
 
   test("leaves completion alone for a shell's or launcher's own call, and for a command not built with Cli", () => {
@@ -594,7 +738,7 @@ describe.skipIf(process.platform === "win32").each([
     expect(second.stdout).toContain(`Replacing existing daemon ${record.id}`);
     expect(machine.events()).toEqual([`start ${record.unit}`, `stop ${record.unit}`, `start ${record.unit}`]);
     expect(machine.record().executableDigest).not.toBe(record.executableDigest);
-    expect(sameFile(pkg.launcher("demo-daemon"), pkg.binary(reported))).toBe(true);
+    expect(sameFile(pkg.program("demo-daemon"), pkg.binary(reported))).toBe(true);
   });
 
   test("restarts the daemon and rewrites its unit file when the unit file on disk differs", () => {

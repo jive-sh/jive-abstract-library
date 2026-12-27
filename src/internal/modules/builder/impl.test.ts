@@ -218,6 +218,7 @@ describe("building a package with commands", () => {
     "access": "public"
   },
   "files": [
+    "commands",
     "bin",
     "postinstall.cjs"
   ],
@@ -225,8 +226,8 @@ describe("building a package with commands", () => {
     "postinstall": "node ./postinstall.cjs"
   },
   "bin": {
-    "watcher": "./bin/watcher",
-    "widget": "./bin/widget"
+    "watcher": "./commands/watcher",
+    "widget": "./commands/widget"
   },
   "optionalDependencies": {
     "@acme/widget-linux-x64": "1.2.3-local-linux-x64"

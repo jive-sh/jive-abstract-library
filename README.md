@@ -140,7 +140,8 @@ Every field is required: the schema is how an author finds out what can be confi
 - **`copy`**: the files and folders, by path from the package root, that the build copies verbatim into the published
   package and adds to its `files` and `exports` (a file as `"./<path>"`, a folder as `"./<path>/*"`). A README or
   LICENSE ships only when `copy` lists it. Anything the build generates or manages can't be listed: `package.json`,
-  `package.schema.json`, `src`, `dist`, `bin`, `postinstall.cjs`, and a `node_modules` or `.git` folder at any depth.
+  `package.schema.json`, `src`, `dist`, `commands`, `bin`, `postinstall.cjs`, and a `node_modules` or `.git` folder at any
+  depth.
   An abstract extending this one reserves what its own build writes too (`jive-abstract-abstraction` reserves
   `template`). The generated `package.schema.json` offers exactly the package's other files and folders, and the
   build fails, naming each entry, on one that is reserved, doesn't exist, isn't written from the package root, or is

@@ -5,6 +5,7 @@ import { resolveCopyEntries, type CopyEntry } from "../../public/copy";
 import type { PackageJson } from "../../public/manifest";
 import {
   BIN_DIR,
+  COMMANDS_DIR,
   DAEMON_SOURCE_DIR,
   ENTRYPOINT_SOURCE_DIR,
   MULTI_CALL_BINARY,
@@ -362,15 +363,16 @@ export class BuilderImpl
 
   private *writeCommandLaunchers(context: BuildContext, packageDir: string): EffectGen<void, string> {
     const fs = this.getDependency(FileSystem.FileSystem);
-    const binDir = resolve(packageDir, BIN_DIR);
-    yield* this.fsOp(fs.makeDirectory(binDir, { recursive: true }));
-
-    for (const { command } of context.commandSources) {
-      yield* this.fsOp(fs.writeFileString(resolve(binDir, command), COMMAND_LAUNCHER_SOURCE, { mode: 0o755 }));
+    for (const folder of [COMMANDS_DIR, BIN_DIR]) {
+      const dir = resolve(packageDir, folder);
+      yield* this.fsOp(fs.makeDirectory(dir, { recursive: true }));
+      for (const { command } of context.commandSources) {
+        yield* this.fsOp(fs.writeFileString(resolve(dir, command), COMMAND_LAUNCHER_SOURCE, { mode: 0o755 }));
+      }
+      // Launchers are extensionless CommonJS files inside a package whose manifest may say "type": "module".
+      // Node takes a file's module type from the nearest package.json, so this one makes the folder CommonJS.
+      yield* this.fsOp(fs.writeFileString(resolve(dir, PACKAGE_JSON_FILE), `${JSON.stringify({ type: "commonjs" })}\n`));
     }
-    // Launchers are extensionless CommonJS files inside a package whose manifest may say "type": "module".
-    // Node takes a file's module type from the nearest package.json, so this one makes bin/ CommonJS.
-    yield* this.fsOp(fs.writeFileString(resolve(binDir, PACKAGE_JSON_FILE), `${JSON.stringify({ type: "commonjs" })}\n`));
     yield* this.fsOp(fs.writeFileString(resolve(packageDir, POSTINSTALL_SCRIPT), POSTINSTALL_SOURCE));
   }
 
@@ -403,13 +405,13 @@ export class BuilderImpl
     const files = [
       ...context.copyEntries.map(({ path }) => path),
       ...(hasSourceEntrypoint ? [OUTDIR, SOURCE_DIR] : []),
-      ...(commandSources.length > 0 ? [BIN_DIR, POSTINSTALL_SCRIPT] : []),
+      ...(commandSources.length > 0 ? [COMMANDS_DIR, BIN_DIR, POSTINSTALL_SCRIPT] : []),
     ];
     generated["files"] = files;
 
     if (commandSources.length > 0) {
       generated["scripts"] = { postinstall: `node ./${POSTINSTALL_SCRIPT}` };
-      generated["bin"] = Object.fromEntries(commandSources.map(({ command }) => [command, `./${BIN_DIR}/${command}`]));
+      generated["bin"] = Object.fromEntries(commandSources.map(({ command }) => [command, `./${COMMANDS_DIR}/${command}`]));
       generated["optionalDependencies"] = Object.fromEntries(
         context.platforms.map((platform) => [platformAliasName(context, platform), localPlatformVersion(context, platform)]),
       );

@@ -6,16 +6,15 @@
 /**
  * The install step of every package built with jive-abstract-library that has commands or daemons. The builder copies
  * this file unchanged to the root of each such package; the package's postinstall script runs it, and each command's
- * launcher in bin/ requires it to do the same on its first run, because Bun skips postinstall for a package it does not
- * trust.
+ * launcher requires it to do the same on its first run, because Bun skips postinstall for a package it does not trust.
  *
  * Nothing in it is filled in per package. It reads its own package's package.json at run time: "name", the commands in
  * "bin", the platform packages in "optionalDependencies", and "jive", which the builder adds for what package.json has
  * no field for (the daemons, and the commands that set up Tab completion).
  *
  * CommonJS, not an ES module: Node 14 and 16 refuse to load an extensionless ES module in a "type": "module" package
- * (ERR_UNKNOWN_FILE_EXTENSION; Node 18.20 accepts it), and the launchers are extensionless. bin/package.json marks that
- * directory "commonjs" and this file ends in .cjs, so both load the same way on every Node and on Bun.
+ * (ERR_UNKNOWN_FILE_EXTENSION; Node 18.20 accepts it), and the launchers are extensionless. A package.json beside them
+ * marks their directory "commonjs" and this file ends in .cjs, so both load the same way on every Node and on Bun.
  *
  * Effect isn't there to run on, so what may be absent is written in plain JavaScript: a default for a key package.json may
  * leave out, an empty list, or an object whose first field says which case it is. Nothing here is null or undefined.
@@ -44,8 +43,49 @@ const { createHash } = require("crypto");
 const { homedir, userInfo } = require("os");
 const { basename, delimiter, dirname, join } = require("path");
 
-/** Where a built package keeps its commands: the launchers, and on macOS and Linux the hard links that replace them. */
+/**
+ * What package.json's "bin" names, so what a package manager links to and people start: a launcher per command
+ * (command-launcher.cjs). Setting up on macOS and Linux changes only how it begins, from NODE_START to SHELL_START.
+ */
+const COMMANDS_DIR = "commands";
+/**
+ * The program under each command's name. A running program finds its package and the package's other commands by this
+ * folder. As published it holds launchers too, for whoever starts a command here by its path before the package is set
+ * up; on macOS and Linux hard links to the program replace them.
+ */
 const BIN_DIR = "bin";
+/** In BIN_DIR: there once a first run has begun registering daemons and setting up Tab completion, so no other does it too. */
+const FIRST_RUN_FILE = ".first-run";
+/** The errors of a user who may not write the package's folder. */
+const NOT_WRITABLE = ["EACCES", "EPERM", "EROFS"];
+/**
+ * How a launcher begins as published. It can't begin with SHELL_START from the start: npm and Bun make what starts a
+ * command on Windows from this line, and run the program it names, so it has to name Node.js.
+ */
+const NODE_START = "#!/usr/bin/env node\n";
+/**
+ * How a launcher begins once the package is set up: the shell follows the links to it, and the command's program takes the
+ * shell's place. An installed command is a standalone program: it needs no Node.js, and nothing stays in front of it.
+ *
+ * The system opens a script twice: to read which program runs it, then again when that program reads it. A start that
+ * found NODE_START can therefore have Node.js read the file with these lines, so they are a comment to Node.js, and the
+ * launcher after them works as before. The one thing they must not hold is the end of a comment, hence the quotes in
+ * `##*"/"`. The shell gets past `exec` only where the program is missing, and then Node.js puts it back.
+ */
+const SHELL_START = [
+  "#!/bin/sh",
+  '":" /*',
+  "_jive_command=$0",
+  'while [ -h "$_jive_command" ]; do',
+  '  _jive_link=$(readlink "$_jive_command")',
+  "  case $_jive_link in /*) _jive_command=$_jive_link ;; *) _jive_command=${_jive_command%/*}/$_jive_link ;; esac",
+  "done",
+  `_jive_program=\${_jive_command%/${COMMANDS_DIR}/*}/${BIN_DIR}/\${_jive_command##*"/"}`,
+  '[ -x "$_jive_program" ] && exec "$_jive_program" "$@"',
+  'exec node "$0" "$@"',
+  "*/",
+  "",
+].join("\n");
 /** The real program in each platform package, holding every command and daemon; it runs the one its own name says. */
 const MULTI_CALL_BINARY = "multi-call-binary";
 const WINDOWS_EXECUTABLE_SUFFIX = ".exe";
@@ -196,7 +236,7 @@ function currentPlatformPackage(pkg) {
   );
 }
 
-/** The real program a command runs: on macOS and Linux its own file in bin/, once linked; on Windows the .exe beside it. */
+/** The real program a command runs: on macOS and Linux its file in bin/, once linked; on Windows the .exe beside that. */
 function commandTarget(input) {
   const suffix = process.platform === "win32" ? WINDOWS_EXECUTABLE_SUFFIX : "";
   return join(input.packageDir, BIN_DIR, `${input.command}${suffix}`);
@@ -230,47 +270,54 @@ function temporaryPath(targetPath) {
   return `${targetPath}.${process.pid}.${Date.now()}.tmp${process.platform === "win32" ? WINDOWS_EXECUTABLE_SUFFIX : ""}`;
 }
 
-function linkOrCopyFirstExecutable(sourcePath, targetPath) {
-  mkdirSync(dirname(targetPath), { recursive: true });
+/**
+ * Puts the executable that `write` makes at `targetPath`, whole, in one step: whoever opens it at any moment finds the
+ * file that was there or the new one. On Windows, which can't replace a file that is open, the old one goes first.
+ */
+function replaceExecutable(targetPath, write) {
   const tempPath = temporaryPath(targetPath);
   rmSync(tempPath, { force: true });
 
   try {
+    write(tempPath);
+    chmodSync(tempPath, 0o755);
+    if (process.platform === "win32") rmSync(targetPath, { force: true });
+    renameSync(tempPath, targetPath);
+  } finally {
+    // Still there after renaming one link to the program over another, which does nothing.
+    rmSync(tempPath, { force: true });
+  }
+}
+
+function linkOrCopyFirstExecutable(sourcePath, targetPath) {
+  mkdirSync(dirname(targetPath), { recursive: true });
+  replaceExecutable(targetPath, (tempPath) => {
     try {
       linkSync(sourcePath, tempPath);
     } catch {
       // The platform package may be on another file system, or on one with no hard links. A copy that fails says why.
       copyFileSync(sourcePath, tempPath);
     }
-
-    chmodSync(tempPath, 0o755);
-    rmSync(targetPath, { force: true });
-    renameSync(tempPath, targetPath);
-  } finally {
-    rmSync(tempPath, { force: true });
-  }
+  });
 }
 
 function hardLinkCommandTarget(sourcePath, targetPath) {
   if (sourcePath === targetPath) return;
+  replaceExecutable(targetPath, (tempPath) => linkSync(sourcePath, tempPath));
+}
 
-  const tempPath = temporaryPath(targetPath);
-  rmSync(tempPath, { force: true });
-
-  try {
-    linkSync(sourcePath, tempPath);
-    chmodSync(tempPath, 0o755);
-    rmSync(targetPath, { force: true });
-    renameSync(tempPath, targetPath);
-  } finally {
-    rmSync(tempPath, { force: true });
-  }
+/** Has a launcher begin with SHELL_START, unless it does already. */
+function startThroughShell(launcherPath) {
+  const text = readFileSync(launcherPath, "utf-8");
+  if (!text.startsWith(NODE_START)) return;
+  replaceExecutable(launcherPath, (tempPath) => writeFileSync(tempPath, `${SHELL_START}${text.slice(NODE_START.length)}`));
 }
 
 /**
- * Points every command at the installed platform package's program: on macOS and Linux each launcher in bin/ is
- * replaced by a hard link to it, so later runs start the program directly; on Windows a .exe beside each launcher, with
- * installed.json recording the version, unless the commands are already that version's.
+ * Points every command at the installed platform package's program: on macOS and Linux each launcher in bin/ is replaced
+ * by a hard link to it, which the shell then starts from commands/; on Windows a .exe beside each launcher in bin/, with
+ * installed.json recording the version, unless the commands are already that version's. On macOS and Linux any number of
+ * runs may do this at once, and one that is stopped halfway leaves commands that work.
  */
 function linkCommands(pkg) {
   const platformPackage = currentPlatformPackage(pkg);
@@ -285,7 +332,10 @@ function linkCommands(pkg) {
 
   if (process.platform === "win32") {
     writeFileSync(installedJsonPath(pkg.packageDir), jsonFileText({ version: platformPackage.version }));
+    return;
   }
+  // Last, once every program is there for the shell to start.
+  for (const command of pkg.commands) startThroughShell(join(pkg.packageDir, COMMANDS_DIR, command));
 }
 
 /* ------------------------------------------------------------------ Tab completion ---------- */
@@ -941,19 +991,59 @@ function registerDaemons(pkg, repairOnly) {
 function setUp(input) {
   const pkg = readPackage(input.packageDir);
   linkCommands(pkg);
+  startUsing(pkg, input);
+}
+
+/** What follows once the commands are linked: the daemons and Tab completion. */
+function startUsing(pkg, input) {
   registerDaemons(pkg, input.repairOnly);
   if (input.setUpCompletion) setUpMissingCompletion(pkg);
 }
 
-// What a command's launcher in bin/ uses, plus log rotation helpers tested for parity with the library.
+/** Whether this run is the package's first: the one that makes the file. */
+function isFirstRun(packageDir) {
+  try {
+    closeSync(openSync(join(packageDir, BIN_DIR, FIRST_RUN_FILE), "wx"));
+    return true;
+  } catch (error) {
+    if (error.code === "EEXIST") return false;
+    throw error;
+  }
+}
+
+/**
+ * Leaves `command`'s program where its launcher starts it. Every run that gets here links the commands, since each needs
+ * its own at once. Only the first registers the daemons and sets up Tab completion: runs side by side would stop each
+ * other's daemons and write the same startup file.
+ */
+function setUpForRun(input) {
+  const { packageDir, command, setUpCompletion } = input;
+  if (process.platform === "win32") {
+    if (!commandsAreCurrent({ packageDir })) setUp({ packageDir, repairOnly: false, setUpCompletion });
+    return;
+  }
+
+  const pkg = readPackage(packageDir);
+  try {
+    linkCommands(pkg);
+    if (!isFirstRun(packageDir)) return;
+  } catch (error) {
+    if (!NOT_WRITABLE.includes(error.code)) throw error;
+    fail(
+      `${pkg.name} was installed without running its install script, so its first run sets it up, and this user can't write ${packageDir} (${reasonOf(error)}). Run ${command} once as a user who can.`,
+    );
+  }
+  startUsing(pkg, { repairOnly: false, setUpCompletion });
+}
+
+// What a command's launcher uses, plus log rotation helpers tested for parity with the library.
 module.exports = {
   COMPLETION_FLAGS,
   DAEMON_LOG_MAX_BYTES,
   DAEMON_LOG_MAX_FILES,
   commandTarget,
-  commandsAreCurrent,
   rotateLogFile,
-  setUp,
+  setUpForRun,
 };
 
 // Run as package.json's postinstall (`node ./postinstall.cjs`); a launcher only uses the exports above.

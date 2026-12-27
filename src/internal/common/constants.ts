@@ -2,6 +2,8 @@ export const BASE_PACKAGE_TAG = "latest";
 export const BIN_DIR = "bin";
 export const BUNFIG_FILE = "bunfig.toml";
 export const CLI_CMD_NAME = "jive-library";
+/** What a built package's "bin" names: a launcher per command, which starts its program in `BIN_DIR` (`postinstall.cjs`). */
+export const COMMANDS_DIR = "commands";
 export const DAEMON_SOURCE_DIR = "src/daemons";
 export const ENTRYPOINT_SOURCE_DIR = "src/entrypoints";
 /**

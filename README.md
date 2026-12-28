@@ -78,6 +78,11 @@ trusted-publisher configuration happen at organization deploy time rather than d
 packs, and publishes the package. `jive-library dev` keeps `package.schema.json` current while `package.json` and `src`
 change.
 
+When Jive's reusable pipeline sets `JIVE_CI_STEP_TIMINGS_FILE`, `build` and `audit` append per-step wall-clock timings
+(`build:compile`, `build:install-local`, `audit:tsc`, `audit:test`, `audit:lint`, `audit:type-aware-lint`, `audit:fmt`)
+to that file without writing to stdout, failing open on any filesystem error. Other abstracts can reuse the exported
+`withCiStepTiming` and `recordCiStepTiming` helpers from `src/index.ts` to record their own sub-steps in the same format.
+
 ## Which tests the audit runs
 
 The audit type-checks the whole package, then runs only the test files whose result the changes since the branch

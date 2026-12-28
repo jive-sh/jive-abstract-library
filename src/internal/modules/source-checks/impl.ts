@@ -6,6 +6,7 @@ import { BUNFIG_FILE, PACKAGE_JSON_FILE } from "../../common/constants";
 import { errorMessage } from "../../common/json";
 import { readManifestFile } from "../../common/manifest-file";
 import { runEvery } from "../../common/run-every";
+import { withCiStepTiming } from "../../public/ci-step-timing";
 import { libraryModules, type LibraryModules } from "../index";
 import { LINT_CHECKS, SOURCE_CHECKS, type SourceCheck } from "./checks";
 import type { ISourceChecks, LintInput } from "./interface";
@@ -84,10 +85,13 @@ export class SourceChecksImpl
     for (const { description } of leftOut) yield* Effect.log(`The rules that need types leave out ${description}`);
     const untyped = Arr.dedupe(leftOut.flatMap((each) => each.files)).filter((file) => files.includes(file));
     const checks = input.checks.map((check) =>
-      pipe(
-        Effect.log(`Running ${check.name}`),
-        Effect.andThen(this.provided(check.run({ rootDir, files, untyped, partial, fix }))),
-        Effect.mapError((reason) => `${check.name} failed: ${reason}${LINT_CHECKS.includes(check) ? input.afterLintFailure : ""}`),
+      withCiStepTiming(
+        check.timingStep,
+        pipe(
+          Effect.log(`Running ${check.name}`),
+          Effect.andThen(this.provided(check.run({ rootDir, files, untyped, partial, fix }))),
+          Effect.mapError((reason) => `${check.name} failed: ${reason}${LINT_CHECKS.includes(check) ? input.afterLintFailure : ""}`),
+        ),
       ),
     );
     yield* runEvery([refuseHidden, ...checks]);

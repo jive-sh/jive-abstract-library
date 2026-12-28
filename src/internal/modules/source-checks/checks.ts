@@ -20,6 +20,8 @@ export interface CheckedPackage extends PackageFiles {
 /** One check of a package's source. */
 export interface SourceCheck {
   readonly name: string;
+  /** Step name recorded in CI timing telemetry when `JIVE_CI_STEP_TIMINGS_FILE` is set. */
+  readonly timingStep: string;
   /** Prints what the check finds, and fails with what to do about it when it finds something. */
   readonly run: (input: CheckedPackage) => EffectGen<void, string, LibraryModules.OSPlatform | FileSystem.FileSystem>;
 }
@@ -45,6 +47,7 @@ const named = (files: ReadonlyArray<string>): ReadonlyArray<string> => files.map
 
 const lint: SourceCheck = {
   name: "bun lint",
+  timingStep: "audit:lint",
   *run({ files, untyped, partial, fix }) {
     // Without --all, more than 50 findings of one kind are printed as a count.
     const args = ["--format=pretty", "--all", ...(fix ? ["--fix"] : [])];
@@ -75,6 +78,7 @@ export function printFinding({ rule, path, line, column, lineText, message }: Fi
 
 const typedRules: SourceCheck = {
   name: "type-aware rules",
+  timingStep: "audit:type-aware-lint",
   *run({ rootDir, files, untyped }) {
     const typed = files.filter((file) => TYPESCRIPT_FILE.test(file) && !untyped.includes(file));
     if (typed.length === 0) {
@@ -91,6 +95,7 @@ const typedRules: SourceCheck = {
 
 const format: SourceCheck = {
   name: "bun fmt",
+  timingStep: "audit:fmt",
   *run() {
     // --list-different is --check without its closing advice to run a plain `bun fmt`, which would use other settings.
     const { exitCode } = yield* runBunTool({ tool: "fmt", args: [...FORMAT_ARGS, "--list-different"], stdout: "inherit" });

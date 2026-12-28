@@ -10,6 +10,7 @@ import { SPAWN_PROCESS_DEFAULTS } from "../../modules/os-platform/interface";
 import { TestSelection } from "../../modules/test-selection/interface";
 import { hasTestFile } from "../../modules/test-selection/test-files";
 import { findChangedFiles } from "../../public/test-selection";
+import { withCiStepTiming } from "../../public/ci-step-timing";
 import { checkLeftOutFiles } from "./left-out-files";
 
 type AuditModules = LibraryModules.OSPlatform | LibraryModules.Git | LibraryModules.PipelineHistory | LibraryModules.TestSelection | FileSystem.FileSystem;
@@ -94,6 +95,13 @@ export const audit = makeCicdCommand(
   "type-check every TypeScript file git tracks, run the test files that depend on a file changed since the branch's last passed pipeline run, lint it and check its formatting: every check runs, and the failures are listed at the end",
   function* () {
     const sourceChecks = yield* libraryModules.SourceChecks;
-    yield* pipe(runEvery([Effect.gen(typeCheck), Effect.gen(testChanges), Effect.gen(() => sourceChecks.checkSource())]), Effect.provide(BunFileSystem.layer));
+    yield* pipe(
+      runEvery([
+        withCiStepTiming("audit:tsc", Effect.gen(typeCheck)),
+        withCiStepTiming("audit:test", Effect.gen(testChanges)),
+        Effect.gen(() => sourceChecks.checkSource()),
+      ]),
+      Effect.provide(BunFileSystem.layer),
+    );
   },
 );

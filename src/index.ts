@@ -43,6 +43,7 @@ export { makeCicdCommandFactory, type CicdCommand, type CicdCommandFactory } fro
 export type { PipelineContext } from "./internal/common/pipeline-context";
 
 export { runLibraryHook, type LibraryHook } from "./internal/public/library-hook";
+export { CI_STEP_TIMINGS_ENV, recordCiStepTiming, withCiStepTiming, type CiStepOutcome, type CiStepTiming } from "./internal/public/ci-step-timing";
 
 export { discoverDaemonNames, packageRootDir } from "./internal/public/daemons";
 

@@ -115,7 +115,6 @@ export const GROUP_DESCRIPTION = Symbol("CLI group description");
 /** A plain object naming its subcommands. */
 export interface Group<E = unknown, R = unknown> {
   readonly [name: string]: Node<E, R>;
-  readonly [GROUP_DESCRIPTION]?: string;
 }
 
 /** Give a group a summary in its parent's help and Tab completion. Plain groups still work without a description. */

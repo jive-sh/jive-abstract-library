@@ -37,7 +37,7 @@ function fakeRepos(loaded: Array<unknown>): IRepos {
 
 const jive = Cli.make("jive", {
   load: Cli.choose({
-    description: "Clone a repo into the workspace",
+    description: "Clone a repo into the workspace\n\nChoose the organization first.",
     *choices() {
       return yield* (yield* Repos).orgs();
     },
@@ -67,11 +67,14 @@ const jive = Cli.make("jive", {
           }),
       }),
   }),
-  provision: {
-    package: Cli.command({ description: "Provision a package", flags: {}, *run() {} }),
-  },
+  provision: Cli.withAliases(
+    Cli.group("Manage resources", {
+      package: Cli.command({ description: "Provision a package\r\nSupply a package name.", flags: {}, *run() {} }),
+    }),
+    { legacy: Cli.command({ description: "Old spelling", flags: {}, *run() {} }) },
+  ),
   make: Cli.passThroughCommand({
-    description: "Make something of a kind",
+    description: "Make something of a kind\n\nPass the kind as the first argument.",
     *run() {},
     maybeComplete: Option.some(function* ({ typed, current }) {
       if (typed.length === 0) return yield* (yield* Repos).orgs();
@@ -266,6 +269,13 @@ describe("usage errors", () => {
 });
 
 describe("help and version", () => {
+  test("legacy names remain callable without appearing in menus or shadowing commands", async () => {
+    expect(Exit.isSuccess((await invoke(["provision", "legacy"])).exit)).toBe(true);
+    expect((await invoke(["provision", "--help"])).stdout).not.toContain("legacy");
+    expect((await invoke(["--compgen", "provision", "leg"])).stdout).toBe("");
+    expect(() => Cli.withAliases({ list: {} }, { list: {} })).toThrow("conflicts with a command");
+  });
+
   test("the root lists its commands and the library's own flags", async () => {
     const { stdout, exit } = await invoke(["--help"]);
     expect(Exit.isSuccess(exit)).toBe(true);
@@ -276,7 +286,7 @@ describe("help and version", () => {
         "Commands:",
         "  load        Clone a repo into the workspace",
         "  make        Make something of a kind",
-        "  provision",
+        "  provision   Manage resources",
         "  ssh         Run ssh with these words",
         "",
         "Flags:",
@@ -291,6 +301,13 @@ describe("help and version", () => {
 
   test("no words at all shows the root's help", async () => {
     expect((await invoke([])).stdout).toBe((await invoke(["-h"])).stdout);
+  });
+
+  test("only the command's own help includes the lines after its summary", async () => {
+    expect((await invoke(["load", "--help"])).stdout).toContain("Clone a repo into the workspace\n\nChoose the organization first.");
+    expect((await invoke(["make", "-h"])).stdout).toContain("Make something of a kind\n\nPass the kind as the first argument.");
+    expect((await invoke(["provision", "--help"])).stdout).not.toContain("Supply a package name.");
+    expect((await invoke(["provision", "package", "--help"])).stdout).toContain("Provision a package\r\nSupply a package name.");
   });
 
   test("a choice's help lists what its choices returns", async () => {
@@ -337,10 +354,10 @@ describe("Tab completion (--compgen)", () => {
     expect((await completes("")).lines).toEqual([
       "load\tClone a repo into the workspace",
       "make\tMake something of a kind",
-      "provision",
+      "provision\tManage resources",
       "ssh\tRun ssh with these words",
     ]);
-    expect((await completes("pro")).lines).toEqual(["provision"]);
+    expect((await completes("pro")).lines).toEqual(["provision\tManage resources"]);
     expect((await completes("provision", "")).lines).toEqual(["package\tProvision a package"]);
   });
 

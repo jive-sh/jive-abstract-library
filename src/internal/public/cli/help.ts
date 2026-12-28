@@ -1,7 +1,7 @@
-import { Effect, Option, Result } from "effect";
+import { Array as Arr, Effect, Option, Result } from "effect";
 import { listChoices } from "./choices";
 import { HELP_FLAGS, REMOVE_COMPLETION_FLAG, SET_UP_COMPLETION_FLAG, VERSION_FLAG } from "./parse";
-import { isChoice, isCommand, subcommandsOf, type Cli, type Command, type FlagSet, type Group, type Node } from "./tree";
+import { GROUP_DESCRIPTION, isChoice, isCommand, subcommandsOf, type Cli, type Command, type FlagSet, type Group, type Node } from "./tree";
 
 /**
  * The help for the place in the tree reading stopped at. A choice's help lists its values, so it runs the
@@ -66,9 +66,12 @@ function commandHelp(command: Command<FlagSet, unknown, unknown>, path: Readonly
   return sections([`Usage: ${[...path, "[flags]"].join(" ")}`, command.description, `Flags:\n${table([...declared, HELP_ROW])}`]);
 }
 
-/** What a command or a choice says it is; a group says nothing. */
+/** Group help and shell completion share one row per command. The command's own help keeps the full text. */
 export function nodeDescription(node: Node): Option.Option<string> {
-  return isCommand(node) || isChoice(node) ? Option.some(node.description) : Option.none();
+  const firstLine = (text: string) => Arr.head(text.split(/\r?\n/, 1));
+  if (isCommand(node) || isChoice(node)) return firstLine(node.description);
+  if (GROUP_DESCRIPTION in node && typeof node[GROUP_DESCRIPTION] === "string") return firstLine(node[GROUP_DESCRIPTION]);
+  return Option.none();
 }
 
 function sections(parts: ReadonlyArray<string>): string {

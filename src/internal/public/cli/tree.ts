@@ -109,9 +109,26 @@ export class Choice<E, R> {
   ) {}
 }
 
+/** A symbol leaves every possible command name available to the parser. */
+export const GROUP_DESCRIPTION = Symbol("CLI group description");
+
 /** A plain object naming its subcommands. */
 export interface Group<E = unknown, R = unknown> {
   readonly [name: string]: Node<E, R>;
+}
+
+/** Give a group a summary in its parent's help and Tab completion. Plain groups still work without a description. */
+export const group = <const Commands extends Group>(description: string, commands: Commands) => ({ ...commands, [GROUP_DESCRIPTION]: description });
+
+/** Keep old spellings callable by name without advertising them in help or Tab completion. */
+export function withAliases<const Commands extends Group, const Aliases extends Group>(commands: Commands, aliases: Aliases): Commands & Aliases {
+  const result = { ...commands, ...aliases };
+  for (const name of Object.keys(aliases)) {
+    if (Object.hasOwn(commands, name)) throw new Error(`The alias '${name}' conflicts with a command`);
+    // The parser looks up own keys. Help and completion enumerate the public ones.
+    Object.defineProperty(result, name, { enumerable: false });
+  }
+  return result;
 }
 
 /** Anything a CLI's tree holds: `E` is what running what is under it can fail with, `R` the services that needs. */

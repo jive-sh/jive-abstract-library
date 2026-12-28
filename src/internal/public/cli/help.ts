@@ -68,12 +68,10 @@ function commandHelp(command: Command<FlagSet, unknown, unknown>, path: Readonly
 
 /** Group help and shell completion share one row per command. The command's own help keeps the full text. */
 export function nodeDescription(node: Node): Option.Option<string> {
-  const maybeText = isCommand(node) || isChoice(node)
-    ? Option.some(node.description)
-    : GROUP_DESCRIPTION in node && typeof node[GROUP_DESCRIPTION] === "string"
-      ? Option.some(node[GROUP_DESCRIPTION])
-      : Option.none<string>();
-  return Option.flatMap(maybeText, (text) => Arr.head(text.split(/\r?\n/, 1)));
+  const firstLine = (text: string) => Arr.head(text.split(/\r?\n/, 1));
+  if (isCommand(node) || isChoice(node)) return firstLine(node.description);
+  if (GROUP_DESCRIPTION in node && typeof node[GROUP_DESCRIPTION] === "string") return firstLine(node[GROUP_DESCRIPTION]);
+  return Option.none();
 }
 
 function sections(parts: ReadonlyArray<string>): string {

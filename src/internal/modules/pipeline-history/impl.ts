@@ -6,8 +6,9 @@ import { LastPassedRun, type IPipelineHistory } from "./interface";
 
 const REQUEST_TIMEOUT = "30 seconds";
 const DEFAULT_API_URL = "https://api.github.com";
-/** The events whose runs build the branch's own commit, which a later commit can be compared with. */
+/** The events whose runs build the branch's own commit, compared against that branch's last passed push run. */
 const BRANCH_EVENTS = ["push", "workflow_dispatch"];
+const PULL_REQUEST_EVENT = "pull_request";
 
 /** GitHub's "list workflow runs" response, newest first: https://docs.github.com/en/rest/actions/workflow-runs */
 const WorkflowRuns = Schema.Struct({
@@ -29,20 +30,24 @@ export class GitHubActionsPipelineHistoryImpl
       return LastPassedRun.NotFound({ reason: "this is not a GitHub Actions run" });
     }
     const event = Option.getOrElse(yield* env("GITHUB_EVENT_NAME"), () => "unknown");
-    if (!BRANCH_EVENTS.includes(event)) {
-      return LastPassedRun.NotFound({ reason: `this is a ${event} run, and only a push or manual run builds a branch's own commit` });
+    const isPullRequest = event === PULL_REQUEST_EVENT;
+    if (!isPullRequest && !BRANCH_EVENTS.includes(event)) {
+      return LastPassedRun.NotFound({ reason: `this is a ${event} run, and only a push, pull request or manual run compares with a branch's passed run` });
     }
-    const refType = Option.getOrElse(yield* env("GITHUB_REF_TYPE"), () => "unknown");
-    if (refType !== "branch") return LastPassedRun.NotFound({ reason: `this run builds a ${refType}, not a branch` });
+    if (!isPullRequest) {
+      const refType = Option.getOrElse(yield* env("GITHUB_REF_TYPE"), () => "unknown");
+      if (refType !== "branch") return LastPassedRun.NotFound({ reason: `this run builds a ${refType}, not a branch` });
+    }
 
+    const branchVar = isPullRequest ? "GITHUB_BASE_REF" : "GITHUB_REF_NAME";
     const maybeRun = Option.all({
-      branch: yield* env("GITHUB_REF_NAME"),
+      branch: yield* env(branchVar),
       repository: yield* env("GITHUB_REPOSITORY"),
       // "<owner>/<repo>/.github/workflows/<file>@<ref>": the caller's workflow, also inside a reusable one.
       workflowRef: yield* env("GITHUB_WORKFLOW_REF"),
     });
     if (Option.isNone(maybeRun)) {
-      return LastPassedRun.NotFound({ reason: "GITHUB_REF_NAME, GITHUB_REPOSITORY or GITHUB_WORKFLOW_REF is not set" });
+      return LastPassedRun.NotFound({ reason: `${branchVar}, GITHUB_REPOSITORY or GITHUB_WORKFLOW_REF is not set` });
     }
     const { branch, repository, workflowRef } = maybeRun.value;
     const workflowFile = pipe(workflowRef, Str.split("@"), Arr.headNonEmpty, Str.split("/"), Arr.lastNonEmpty);

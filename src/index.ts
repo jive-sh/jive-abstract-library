@@ -87,3 +87,23 @@ export {
   type SpawnProcessInput,
   type SpawnProcessSettings,
 } from "./internal/public/os-platform";
+
+export {
+  ChangedFiles,
+  ChangesSince,
+  EVERY_TEST_INPUT,
+  Git,
+  GitHubActionsPipelineHistoryImpl,
+  GitImpl,
+  LastPassedRun,
+  PipelineHistory,
+  TEST_FILE,
+  TestSelection,
+  TestSelectionImpl,
+  TestSelector,
+  findChangedFiles,
+  type IGit,
+  type IPipelineHistory,
+  type ITestSelection,
+  type Remote,
+} from "./internal/public/test-selection";

@@ -10,7 +10,7 @@ import { TEST_FILE } from "./test-files";
 /** The files TypeScript can read imports from. */
 const MODULE_FILE = /\.(?:[cm]?[jt]s|[jt]sx)$/;
 /** Files that decide how every test is installed, compiled or run, by name. */
-const EVERY_TEST_INPUT = /^(?:package\.json|bun\.lockb?|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bunfig\.toml|tsconfig(?:\..+)?\.json)$/;
+export const EVERY_TEST_INPUT = /^(?:package\.json|bun\.lockb?|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bunfig\.toml|tsconfig(?:\..+)?\.json)$/;
 /** A string literal names a path only if it has more than dots and slashes: `"."` and `"/"` name every file. */
 const PATH_LIKE = /[^./]/;
 
@@ -35,17 +35,36 @@ export class TestSelectionImpl
   implements ITestSelection
 {
   *selectTestsAffectedBy(changedFiles: ReadonlyArray<string>): EffectGen<TestSelection, string> {
+    const trackedFiles = yield* this.dependencies.Git.listTrackedFiles();
+    const candidateFiles = trackedFiles.filter((file) => TEST_FILE.test(file));
+    return yield* this.selectAmong({ trackedFiles, changedFiles, candidateFiles });
+  }
+
+  *selectFilesAffectedBy(input: {
+    readonly changedFiles: ReadonlyArray<string>;
+    readonly candidateFiles: ReadonlyArray<string>;
+  }): EffectGen<TestSelection, string> {
+    const trackedFiles = yield* this.dependencies.Git.listTrackedFiles();
+    return yield* this.selectAmong({ trackedFiles, changedFiles: input.changedFiles, candidateFiles: input.candidateFiles });
+  }
+
+  private *selectAmong(input: {
+    readonly trackedFiles: ReadonlyArray<string>;
+    readonly changedFiles: ReadonlyArray<string>;
+    readonly candidateFiles: ReadonlyArray<string>;
+  }): EffectGen<TestSelection, string> {
+    const { trackedFiles, changedFiles, candidateFiles } = input;
     const maybeEveryTestInput = Arr.findFirst(changedFiles, (file) => EVERY_TEST_INPUT.test(posix.basename(file)));
     if (Option.isSome(maybeEveryTestInput)) return TestSelection.Everything({ reason: `${maybeEveryTestInput.value} changed` });
 
-    const trackedFiles = yield* this.dependencies.Git.listTrackedFiles();
-    const testFiles = trackedFiles.filter((file) => TEST_FILE.test(file));
-    if (changedFiles.length === 0) return TestSelection.Affected({ testFiles: [], total: testFiles.length });
+    if (changedFiles.length === 0 || candidateFiles.length === 0) {
+      return TestSelection.Affected({ testFiles: [], total: candidateFiles.length });
+    }
 
     const graph = yield* this.readDependencyGraph(trackedFiles);
     for (const { file, importText } of graph.unfollowableImports) {
       const reached = dependentsOf({ dependents: graph.dependents, changedFiles: [file] });
-      const maybeTest = Arr.findFirst(testFiles, (testFile) => reached.has(testFile));
+      const maybeTest = Arr.findFirst(candidateFiles, (testFile) => reached.has(testFile));
       if (Option.isSome(maybeTest)) {
         const test = maybeTest.value;
         const unfollowable = `the import graph can't follow ${file}'s ${importText}`;
@@ -53,7 +72,7 @@ export class TestSelectionImpl
       }
     }
     const affected = dependentsOf({ dependents: graph.dependents, changedFiles });
-    return TestSelection.Affected({ testFiles: testFiles.filter((file) => affected.has(file)), total: testFiles.length });
+    return TestSelection.Affected({ testFiles: candidateFiles.filter((file) => affected.has(file)), total: candidateFiles.length });
   }
 
   private *readDependencyGraph(trackedFiles: ReadonlyArray<string>): EffectGen<DependencyGraph, string> {

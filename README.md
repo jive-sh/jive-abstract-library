@@ -83,9 +83,9 @@ change.
 The audit type-checks the whole package, then runs only the test files whose result the changes since the branch
 last passed can alter:
 
-1. It asks GitHub's API for the newest push run of the same workflow that passed on the branch, and the commit that
-   run tested. Jive's pipeline gives the audit step the run's `GITHUB_TOKEN` for this; none of the checks the audit
-   runs gets it.
+1. It asks GitHub's API for the newest push run of the same workflow that passed on the branch (`GITHUB_REF_NAME` for
+   push and manual runs, or `GITHUB_BASE_REF` for pull requests), and the commit that run tested. Jive's pipeline gives
+   the audit step the run's `GITHUB_TOKEN` for this; none of the checks the audit runs gets it.
 2. `git diff` lists the files that differ between that commit and this one, after fetching that commit into the
    shallow checkout.
 3. From those files it walks the dependency graph backwards to the test files (the names `bun test` finds) that
@@ -102,9 +102,9 @@ A file depends on:
 
 Every test file runs when:
 
-- there is nothing to compare with: a pull request run (it builds a merge commit no earlier run tested), a run
-  outside GitHub Actions, a branch no push run has passed on yet, an API that doesn't answer, or a passed commit that
-  can no longer be fetched;
+- there is nothing to compare with: a run outside GitHub Actions, an event other than `push`, `pull_request` or
+  `workflow_dispatch`, a branch or pull request base branch no push run has passed on yet, an API that doesn't answer,
+  or a passed commit that can no longer be fetched;
 - a `package.json`, lockfile, `bunfig.toml` or `tsconfig*.json` changed;
 - a test depends on a file with an import the graph can't follow: a computed `import(name)` or `require(name)`, or a
   relative import of a file that isn't there.
@@ -409,7 +409,9 @@ An `.editorconfig` and scripts named `lint` or `fmt` may stay: the audit doesn't
 Every other abstract builds its CLI from this package's exports in [`src/index.ts`](src/index.ts) rather than
 restating them: `Cli` (the command tree, its help and Tab completion), `makeCicdCommandFactory` (the six hooks' input
 reading, output printing and exit codes), `makeJivePackageJsonSchema` (the fields every Jive package has, plus the
-abstract's own block), `OSPlatform` (running processes, and reading the environment and the machine), `discoverLibrarySchema` and `resolveCopyEntries` (the `library` block narrowed to a package's
+abstract's own block), `OSPlatform` (running processes, and reading the environment and the machine),
+`Git`, `PipelineHistory`, `TestSelector` and `findChangedFiles` (shared change detection and dependency-graph selection
+for custom test suites such as E2E tests), `discoverLibrarySchema` and `resolveCopyEntries` (the `library` block narrowed to a package's
 files, and the build's check of `copy`, each taking the paths the abstract's own build writes), and the release
 helpers (`releaseVersion`, `planNpmRelease`, `publishPackage`).
 

@@ -26,4 +26,15 @@ export interface ITestSelection {
    * path that is not there.
    */
   selectTestsAffectedBy(changedFiles: ReadonlyArray<string>): EffectGen<TestSelection, string>;
+
+  /**
+   * Selects which files from `candidateFiles` (`/`-separated paths from the current directory) depend on any of
+   * `changedFiles`, directly or through other tracked files, using the same import and string-literal dependency graph
+   * and conservative fallback rules as `selectTestsAffectedBy`. Used by extending abstracts (such as Expo web E2E
+   * selection) so dependency tracing stays in one place.
+   */
+  selectFilesAffectedBy(input: {
+    readonly changedFiles: ReadonlyArray<string>;
+    readonly candidateFiles: ReadonlyArray<string>;
+  }): EffectGen<TestSelection, string>;
 }

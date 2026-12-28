@@ -80,13 +80,36 @@ test("looks one up for a manual run of a branch too", async () => {
   expect(await findLastPassedRun({ ...PUSH_RUN, GITHUB_EVENT_NAME: "workflow_dispatch" })).toEqual(LastPassedRun.Found({ commitSha: COMMIT, url: RUN_URL }));
 });
 
+test("looks up the base branch's newest passed push run for a pull request", async () => {
+  answer = { status: 200, body: { workflow_runs: [{ head_sha: COMMIT, html_url: RUN_URL }] } };
+  const prRun = {
+    ...PUSH_RUN,
+    GITHUB_EVENT_NAME: "pull_request",
+    GITHUB_REF_NAME: "42/merge",
+    GITHUB_BASE_REF: "main",
+    GITHUB_HEAD_REF: "feature/x",
+  };
+  expect(await findLastPassedRun(prRun)).toEqual(LastPassedRun.Found({ commitSha: COMMIT, url: RUN_URL }));
+  expect(requests.map(({ url }) => ({ path: url.pathname, query: Object.fromEntries(url.searchParams) }))).toEqual([
+    {
+      path: "/repos/jive-sh/example/actions/workflows/pipeline.yml/runs",
+      query: { branch: "main", event: "push", status: "success", per_page: "1" },
+    },
+  ]);
+});
+
 describe("is not found, with why, and asks nothing", () => {
   test.each([
     { name: "outside GitHub Actions", env: { ...PUSH_RUN, GITHUB_ACTIONS: "" }, reason: "this is not a GitHub Actions run" },
     {
-      name: "for a pull request run, which builds a merge commit",
-      env: { ...PUSH_RUN, GITHUB_EVENT_NAME: "pull_request" },
-      reason: "this is a pull_request run, and only a push or manual run builds a branch's own commit",
+      name: "for an unsupported event such as schedule",
+      env: { ...PUSH_RUN, GITHUB_EVENT_NAME: "schedule" },
+      reason: "this is a schedule run, and only a push, pull request or manual run compares with a branch's passed run",
+    },
+    {
+      name: "for a pull request without GITHUB_BASE_REF",
+      env: { ...PUSH_RUN, GITHUB_EVENT_NAME: "pull_request", GITHUB_BASE_REF: "" },
+      reason: "GITHUB_BASE_REF, GITHUB_REPOSITORY or GITHUB_WORKFLOW_REF is not set",
     },
     { name: "for a tag", env: { ...PUSH_RUN, GITHUB_REF_TYPE: "tag" }, reason: "this run builds a tag, not a branch" },
     {

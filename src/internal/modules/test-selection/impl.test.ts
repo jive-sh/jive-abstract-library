@@ -232,3 +232,53 @@ test("resolves imports with the package's own tsconfig paths", async () => {
   };
   expect(await select({ files, changedFiles: ["src/b.ts"] })).toEqual(TestSelection.Affected({ testFiles: ["src/b.test.ts"], total: 2 }));
 });
+
+test("selectFilesAffectedBy selects only affected candidate files outside *.test.ts, such as e2e/*.e2e.ts", async () => {
+  const files = {
+    "e2e/support/shared.ts": `export const shared = 1;\n`,
+    "e2e/support/onlyA.ts": `export const onlyA = 2;\n`,
+    "e2e/a.e2e.ts": `import { shared } from "./support/shared";\nimport { onlyA } from "./support/onlyA";\nconsole.log(shared, onlyA);\n`,
+    "e2e/b.e2e.ts": `import { shared } from "./support/shared";\nconsole.log(shared);\n`,
+    "README.md": "# App\n",
+  };
+  const rootDir = mkdtempSync(join(tmpdir(), "test-selection-candidates-"));
+  packageDirs.push(rootDir);
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(rootDir, path)), { recursive: true });
+    writeFileSync(join(rootDir, path), text);
+  }
+  const runSelect = (changedFiles: ReadonlyArray<string>) =>
+    Effect.runPromise(
+      pipe(
+        effunct(function* () {
+          return yield* (yield* libraryModules.TestSelection).selectFilesAffectedBy({
+            changedFiles,
+            candidateFiles: ["e2e/a.e2e.ts", "e2e/b.e2e.ts"],
+          });
+        })(),
+        Effect.provide(
+          pipe(
+            TestSelectionImpl.Layer,
+            Layer.provideMerge(
+              GitImpl.mockLayer({
+                *listTrackedFiles() {
+                  return Object.keys(files);
+                },
+              }),
+            ),
+            Layer.provideMerge(
+              OSPlatformImpl.mockLayer({
+                *getCurrentDirectory() {
+                  return rootDir;
+                },
+              }),
+            ),
+            Layer.provideMerge(BunFileSystem.layer),
+          ),
+        ),
+      ),
+    );
+  expect(await runSelect(["e2e/support/onlyA.ts"])).toEqual(TestSelection.Affected({ testFiles: ["e2e/a.e2e.ts"], total: 2 }));
+  expect(await runSelect(["e2e/support/shared.ts"])).toEqual(TestSelection.Affected({ testFiles: ["e2e/a.e2e.ts", "e2e/b.e2e.ts"], total: 2 }));
+  expect(await runSelect(["README.md"])).toEqual(TestSelection.Affected({ testFiles: [], total: 2 }));
+});

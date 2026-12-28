@@ -88,7 +88,7 @@ function makePackage(): { readonly dir: string; readonly firstCommit: string } {
 }
 
 /** Runs the `audit` hook in `dir` as a GitHub Actions push run of `main` would, with the fake API as GitHub's. */
-async function audit(input: { readonly dir: string; readonly launch: Launch }) {
+async function audit(input: { readonly dir: string; readonly launch: Launch }, envOverrides: Readonly<Record<string, string>> = {}) {
   // Async spawn: the fake API is served from this process, so a synchronous spawn would block it.
   const child = Bun.spawn([...input.launch.cmd], {
     argv0: input.launch.argv0,
@@ -105,6 +105,7 @@ async function audit(input: { readonly dir: string; readonly launch: Launch }) {
       GITHUB_REPOSITORY: "o/r",
       GITHUB_WORKFLOW_REF: "o/r/.github/workflows/pipeline.yml@refs/heads/main",
       GITHUB_API_URL: api.url.origin,
+      ...envOverrides,
     },
     stdout: "pipe",
     stderr: "pipe",
@@ -117,6 +118,24 @@ test("runs only the tests that import a file changed since the last passed run",
   const { dir, firstCommit } = makePackage();
   maybeLastPassedCommit = Option.some(firstCommit);
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
+  expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+  expect(output).toContain(`1 file(s) changed since ${firstCommit}, which the last passed run https://github.com/o/r/actions/runs/1 tested:\n  src/a.ts`);
+  expect(output).toContain("Running the 1 of 2 test files that depend on a changed file:\n  src/a.test.ts");
+  expect(output).toContain("Ran 1 test across 1 file.");
+}, 60_000);
+
+test("on a pull request, compares against the base branch's last passed push run and runs only affected tests", async () => {
+  const { dir, firstCommit } = makePackage();
+  maybeLastPassedCommit = Option.some(firstCommit);
+  const { output, exitCode } = await audit(
+    { dir, launch: FROM_SOURCE },
+    {
+      GITHUB_EVENT_NAME: "pull_request",
+      GITHUB_REF_NAME: "12/merge",
+      GITHUB_BASE_REF: "main",
+      GITHUB_HEAD_REF: "feature/a",
+    },
+  );
   expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
   expect(output).toContain(`1 file(s) changed since ${firstCommit}, which the last passed run https://github.com/o/r/actions/runs/1 tested:\n  src/a.ts`);
   expect(output).toContain("Running the 1 of 2 test files that depend on a changed file:\n  src/a.test.ts");

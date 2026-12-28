@@ -9,6 +9,7 @@ import { libraryModules, type LibraryModules } from "../../modules";
 import { SPAWN_PROCESS_DEFAULTS } from "../../modules/os-platform/interface";
 import { TestSelection } from "../../modules/test-selection/interface";
 import { hasTestFile } from "../../modules/test-selection/test-files";
+import { findChangedFiles } from "../../public/test-selection";
 import { checkLeftOutFiles } from "./left-out-files";
 
 type AuditModules = LibraryModules.OSPlatform | LibraryModules.Git | LibraryModules.PipelineHistory | LibraryModules.TestSelection | FileSystem.FileSystem;
@@ -81,24 +82,11 @@ function* testChanges(): EffectGen<void, string, AuditModules> {
   if (exitCode !== 0) return yield* Effect.fail(`bun test exited ${exitCode}`);
 }
 
-/** The tests the files changed since this branch's last passed pipeline run need, or every test when there is none. */
+/** The tests the files changed since the last passed pipeline run need, or every test when there is none. */
 function* selectTests(): EffectGen<TestSelection, string, AuditModules> {
-  const lastPassedRun = yield* (yield* libraryModules.PipelineHistory).findLastPassedRun();
-  if (lastPassedRun._tag === "NotFound") {
-    return TestSelection.Everything({ reason: `there is no passed run to compare with: ${lastPassedRun.reason}` });
-  }
-  const { commitSha, url } = lastPassedRun;
-  const changes = yield* (yield* libraryModules.Git).listFilesChangedSince(commitSha);
-  if (changes._tag === "CommitUnavailable") {
-    yield* Effect.logWarning(changes.reason);
-    return TestSelection.Everything({ reason: `${commitSha}, which the last passed run ${url} tested, can't be fetched` });
-  }
-  const changedFiles = changes.files;
-  yield* Effect.log(
-    `${changedFiles.length} file(s) changed since ${commitSha}, which the last passed run ${url} tested` +
-      (changedFiles.length > 0 ? `:\n  ${changedFiles.join("\n  ")}` : ""),
-  );
-  return yield* (yield* libraryModules.TestSelection).selectTestsAffectedBy(changedFiles);
+  const changed = yield* findChangedFiles();
+  if (changed._tag === "Unavailable") return TestSelection.Everything({ reason: changed.reason });
+  return yield* (yield* libraryModules.TestSelection).selectTestsAffectedBy(changed.files);
 }
 
 export const audit = makeCicdCommand(

@@ -139,10 +139,7 @@ const buildWith = (input: { readonly root: string; readonly manifest: PackageJso
                 const maybeOutDir = Arr.get(args, args.indexOf("--outDir") + 1);
                 if (args.includes("--outDir") && Option.isSome(maybeOutDir)) {
                   mkdirSync(maybeOutDir.value, { recursive: true });
-                  for (const file of [
-                    "index.js",
-                    ...["js", "mjs", "cjs", "jsx"].flatMap((extension) => [`a.test.${extension}`, `a.test.${extension}.map`]),
-                  ]) {
+                  for (const file of ["index.js", ...["js", "mjs", "cjs", "jsx"].flatMap((extension) => [`a.test.${extension}`, `a.test.${extension}.map`])]) {
                     writeFileSync(join(maybeOutDir.value, file), "");
                   }
                 }

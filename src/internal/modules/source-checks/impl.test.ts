@@ -69,6 +69,7 @@ function makePackage(files: Readonly<Record<string, string>>): string {
   const dir = join(mkdtempSync(join(scratch, "package-")), "consumer");
   const all = {
     "package.json": JSON.stringify(MANIFEST),
+    "renovate.json": JSON.stringify({ extends: ["github>jive-sh/.github"] }),
     ".gitignore": "node_modules\n",
     "tsconfig.json": JSON.stringify({
       compilerOptions: { noEmit: true, types: ["bun"], target: "esnext", lib: ["esnext"], skipLibCheck: true, module: "preserve" },

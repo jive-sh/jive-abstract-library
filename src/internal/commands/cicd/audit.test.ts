@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, sym
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Array as Arr, Option, pipe } from "effect";
-import { BIN_DIR, BUNFIG_FILE, CLI_CMD_NAME, NODE_MODULES_DIR, OUTDIR } from "../../common/constants";
+import { BIN_DIR, BUNFIG_FILE, CLI_CMD_NAME, NODE_MODULES_DIR, OUTDIR, RENOVATE_CONFIG_FILE, RENOVATE_PRESET } from "../../common/constants";
 import { currentEnvironment } from "../../common/environment";
 import { platformBinaryFile } from "../../modules/builder/impl";
 import { BASE_PACKAGE_DIR, PLATFORMS } from "../../modules/builder/interface";
@@ -61,6 +61,7 @@ function makePackage(): { readonly dir: string; readonly firstCommit: string } {
   mkdirSync(join(dir, "src"));
   symlinkSync(NODE_MODULES, join(dir, "node_modules"));
   writeFileSync(join(dir, ".gitignore"), "node_modules\n");
+  writeFileSync(join(dir, RENOVATE_CONFIG_FILE), `${JSON.stringify({ extends: [RENOVATE_PRESET] })}\n`);
   writeFileSync(
     join(dir, "tsconfig.json"),
     JSON.stringify({
@@ -177,7 +178,11 @@ function makePackageOf(files: Readonly<Record<string, string>>): string {
   const dir = mkdtempSync(join(tmpdir(), "audit-test-"));
   packageDirs.push(dir);
   symlinkSync(NODE_MODULES, join(dir, "node_modules"));
-  for (const [path, text] of Object.entries({ ".gitignore": "node_modules\n", ...files })) {
+  for (const [path, text] of Object.entries({
+    ".gitignore": "node_modules\n",
+    [RENOVATE_CONFIG_FILE]: `${JSON.stringify({ extends: [RENOVATE_PRESET] })}\n`,
+    ...files,
+  })) {
     mkdirSync(dirname(join(dir, path)), { recursive: true });
     writeFileSync(join(dir, path), text);
   }
@@ -478,6 +483,15 @@ test("runs only the test importing an upgraded dependency in package.json and bu
   expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
   expect(output).toContain("Running the 1 of 2 test files that depend on a changed file:\n  src/a.test.ts");
   expect(output).toContain("Ran 1 test across 1 file.");
+}, 60_000);
+
+test("fails when renovate.json is missing", async () => {
+  const { dir } = makePackage();
+  maybeLastPassedCommit = Option.none();
+  rmSync(join(dir, RENOVATE_CONFIG_FILE));
+  const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
+  expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+  expect(output).toContain(`✗ ${RENOVATE_CONFIG_FILE} is missing`);
 }, 60_000);
 
 test.skipIf(Option.isNone(maybeCompiled))(

@@ -39,11 +39,52 @@ export { loadPackageJson } from "./internal/public/package-json";
 
 export { DeployPlan } from "./internal/public/deploy-plan";
 
-export { makeCicdCommandFactory, type CicdCommand, type CicdCommandFactory } from "./internal/common/command";
+export { makeCicdCommandFactory, type CicdCommand, type CicdCommandFactory, type CicdCommandFactoryOptions } from "./internal/common/command";
 export type { PipelineContext } from "./internal/common/pipeline-context";
 
 export { runLibraryHook, type LibraryHook } from "./internal/public/library-hook";
 export { CI_STEP_TIMINGS_ENV, recordCiStepTiming, withCiStepTiming, type CiStepOutcome, type CiStepTiming } from "./internal/public/ci-step-timing";
+export {
+  CI_TELEMETRY_ACTIVE_ENV,
+  CI_TELEMETRY_DISABLED_ENV,
+  DEFAULT_CI_TELEMETRY_TIMEOUT_MS,
+  TELEMETRY_ACTION,
+  TELEMETRY_NAMESPACE,
+  TELEMETRY_RESOURCE_TARGET,
+  UNKNOWN_ABSTRACTION,
+  buildCiCommandTelemetryPayload,
+  buildCiTelemetryCliCommand,
+  buildCiTelemetryCliEnv,
+  classifyCiRefCategory,
+  emitCiCommandTelemetry,
+  isCiEnvironment,
+  normalizeCiAbstraction,
+  normalizeCiEventName,
+  normalizeCiStepName,
+  parseCiStepTimings,
+  redactCiTelemetryText,
+  resolveCiJob,
+  resolveCiOrganization,
+  resolveCiRepository,
+  runCiTelemetryCli,
+  withCiCommandTelemetry,
+  type BuildCiCommandTelemetryPayloadInput,
+  type CiCommandTelemetryEmitOptions,
+  type CiCommandTelemetryInput,
+  type CiCommandTelemetryRecord,
+  type CiEventCategory,
+  type CiIngestBatchInput,
+  type CiMetricBatchItem,
+  type CiMetricKind,
+  type CiMetricSample,
+  type CiRefCategory,
+  type CiStepTimingEntry,
+  type CiTelemetryCliRequest,
+  type CiTelemetryCliResponse,
+  type CiTelemetryCliRunner,
+  type EmitCiCommandTelemetryResult,
+  type TrackedCiJob,
+} from "./internal/public/ci-telemetry";
 
 export { discoverDaemonNames, packageRootDir } from "./internal/public/daemons";
 

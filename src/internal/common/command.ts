@@ -1,12 +1,15 @@
 import { Effect, Layer, Logger, Schema, pipe } from "effect";
 import { effunct, type EffectGen } from "effective-modules";
+import { name as PACKAGE_NAME } from "../../../package.json";
 import { CliError } from "../public/cli/run";
 import { command, type Command, type NoFlags } from "../public/cli/tree";
-import { layerLive } from "./layer";
-import { stderrLogger } from "./logger";
-import { readDeployEnvironment, readPipelineContext, type PipelineContext } from "./pipeline-context";
+import { UNKNOWN_ABSTRACTION, withCiCommandTelemetry } from "../public/ci-telemetry";
 import { DeployPlan } from "../public/deploy-plan";
 import type { LibraryModules } from "../modules";
+import { environmentVariable } from "./environment";
+import { layerLive } from "./layer";
+import { stderrLogger } from "./logger";
+import { DEPLOY_ENVIRONMENT_ENV_VAR_NAME, readDeployEnvironment, readPipelineContext, type PipelineContext } from "./pipeline-context";
 
 type CicdAction<R> = () => EffectGen<void, string, R>;
 type PipelineAction<R> = (context: PipelineContext) => EffectGen<void, string, R>;
@@ -16,6 +19,16 @@ type DeployPlanAction<R> = (input: DeployInput) => EffectGen<DeployPlan, string,
 
 /** A hook as a `Cli` command: it takes no flags, and fails with `CliError` once it has printed why. */
 export type CicdCommand = Command<NoFlags, CliError, never>;
+
+/** Configuration for an abstract's `cicd` command factory. */
+export interface CicdCommandFactoryOptions {
+  /** Exact package name of the abstract owning these hooks (for example `"jive-abstract-library"`), used on CI telemetry metrics. */
+  readonly abstraction: string;
+}
+
+const DEFAULT_CICD_COMMAND_FACTORY_OPTIONS: CicdCommandFactoryOptions = {
+  abstraction: UNKNOWN_ABSTRACTION,
+};
 
 /**
  * Wires the `cicd` subcommands of one abstract's CLI. Every abstract's hooks read the same pipeline inputs
@@ -56,28 +69,39 @@ export function runWithLayer<R, E>(layer: Layer.Layer<R, E, never>, program: () 
 }
 
 /**
- * Builds an abstract's hook commands against its own module graph. Each command runs its action with `runWithLayer`: two
- * hooks' stdout is parsed by the pipeline, so all of them log to stderr, and a failing hook fails its pipeline step.
+ * Builds an abstract's hook commands against its own module graph. Each command runs its action with `runWithLayer`
+ * and fail-open CI command telemetry tagged with `options.abstraction`: two hooks' stdout is parsed by the pipeline,
+ * so all of them log to stderr, and a failing hook fails its pipeline step.
  */
-export function makeCicdCommandFactory<R, E>(layer: Layer.Layer<R, E, never>): CicdCommandFactory<R> {
-  function hookCommand(description: string, program: () => EffectGen<void, string, R>): CicdCommand {
+export function makeCicdCommandFactory<R, E>(
+  layer: Layer.Layer<R, E, never>,
+  options: CicdCommandFactoryOptions = DEFAULT_CICD_COMMAND_FACTORY_OPTIONS,
+): CicdCommandFactory<R> {
+  function hookCommand(name: string, description: string, program: () => EffectGen<void, string, R>): CicdCommand {
     const hook = runWithLayer(layer, program);
     return command({
       description,
       flags: {},
       *run(): Effect.fn.Return<void, CliError> {
-        yield* hook;
+        yield* withCiCommandTelemetry(
+          {
+            abstraction: options.abstraction,
+            command: name,
+            maybeEnvironment: environmentVariable(DEPLOY_ENVIRONMENT_ENV_VAR_NAME),
+          },
+          hook,
+        );
       },
     });
   }
 
   return {
-    makeCicdCommand: (_name, description, action) => hookCommand(description, action),
+    makeCicdCommand: (name, description, action) => hookCommand(name, description, action),
     makePipelineCommand: (name, description, action) => {
       function* program(): EffectGen<void, string, R> {
         yield* action(yield* readPipelineContext(name));
       }
-      return hookCommand(description, program);
+      return hookCommand(name, description, program);
     },
     makeDeployCommand: (name, description, action) => {
       function* program(): EffectGen<void, string, R> {
@@ -86,7 +110,7 @@ export function makeCicdCommandFactory<R, E>(layer: Layer.Layer<R, E, never>): C
           context: yield* readPipelineContext(name),
         });
       }
-      return hookCommand(description, program);
+      return hookCommand(name, description, program);
     },
     makeDeployPlanCommand: (name, description, action) => {
       function* program(): EffectGen<void, string, R> {
@@ -100,10 +124,12 @@ export function makeCicdCommandFactory<R, E>(layer: Layer.Layer<R, E, never>): C
         );
         process.stdout.write(`${JSON.stringify(encoded)}\n`);
       }
-      return hookCommand(description, program);
+      return hookCommand(name, description, program);
     },
   };
 }
 
-export const { makeCicdCommand, makePipelineCommand, makeDeployCommand, makeDeployPlanCommand }: CicdCommandFactory<LibraryModules> =
-  makeCicdCommandFactory(layerLive);
+export const { makeCicdCommand, makePipelineCommand, makeDeployCommand, makeDeployPlanCommand }: CicdCommandFactory<LibraryModules> = makeCicdCommandFactory(
+  layerLive,
+  { abstraction: PACKAGE_NAME },
+);

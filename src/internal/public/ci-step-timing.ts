@@ -1,7 +1,7 @@
 import { Cause, Effect, Exit, Option, pipe } from "effect";
 import { appendFileSync } from "node:fs";
 
-/** Environment variable set by Jive's reusable CI pipeline pointing at the job-private NDJSON step timings file. */
+/** Environment variable pointing at the hook-scoped NDJSON step timings file collected by `withCiCommandTelemetry`. */
 export const CI_STEP_TIMINGS_ENV = "JIVE_CI_STEP_TIMINGS_FILE";
 
 export type CiStepOutcome = "success" | "failure" | "cancelled";

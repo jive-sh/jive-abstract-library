@@ -29,3 +29,10 @@ test.skipIf(!built)("a package made from the template depends on the version the
   expect({ exitCode, stderr: stderr.toString() }).toMatchObject({ exitCode: 0 });
   expect(Schema.decodeUnknownSync(Manifest)(stdout.toString())).toMatchObject({ name: "@acme/widget", devDependencies: { [name]: version } });
 });
+
+test.skipIf(!built)("the built template ships renovate.json extending the shared Jive preset", async () => {
+  const renovatePath = join(template, "renovate.json.ejs");
+  expect(existsSync(renovatePath)).toBe(true);
+  const parsed = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Struct({ extends: Schema.Array(Schema.String) })))(await Bun.file(renovatePath).text());
+  expect(parsed.extends).toContain("github>jive-sh/.github");
+});

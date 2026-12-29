@@ -12,11 +12,12 @@ import { hasTestFile } from "../../modules/test-selection/test-files";
 import { findChangedFiles, type ChangedFiles } from "../../public/test-selection";
 import { withCiStepTiming } from "../../public/ci-step-timing";
 import { checkLeftOutFiles } from "./left-out-files";
+import { checkRenovateConfig } from "./renovate-config";
 
 type AuditModules = LibraryModules.OSPlatform | LibraryModules.Git | LibraryModules.PipelineHistory | LibraryModules.TestSelection | FileSystem.FileSystem;
 
-/** Files whose modification alone cannot affect TypeScript type-checking (e.g. documentation). */
-const NON_TYPECHECK_FILE = /\.md$/i;
+/** Files whose modification alone cannot affect TypeScript type-checking (e.g. documentation or Renovate config). */
+const NON_TYPECHECK_FILE = /^(?:renovate\.json|.*\.md)$/i;
 
 /** Runs one check's program in the package's folder, and says how it exited. */
 function* runCheck(input: { readonly command: string; readonly args: ReadonlyArray<string> }): EffectGen<number, string, LibraryModules.OSPlatform> {
@@ -106,7 +107,7 @@ function* selectTests(changed: ChangedFiles): EffectGen<TestSelection, string, A
 
 export const audit = makeCicdCommand(
   "audit",
-  "type-check every TypeScript file git tracks, run the test files that depend on a file changed since the branch's last passed pipeline run, lint it and check its formatting: every check runs, and the failures are listed at the end",
+  "type-check every TypeScript file git tracks, run the test files that depend on a file changed since the branch's last passed pipeline run, lint it, check its formatting and validate renovate.json: every check runs, and the failures are listed at the end",
   function* () {
     const sourceChecks = yield* libraryModules.SourceChecks;
     const changed = yield* findChangedFiles();
@@ -120,6 +121,7 @@ export const audit = makeCicdCommand(
           "audit:test",
           Effect.gen(() => testChanges(changed)),
         ),
+        withCiStepTiming("audit:renovate", Effect.gen(checkRenovateConfig)),
         Effect.gen(() => sourceChecks.checkSource()),
       ]),
       Effect.provide(BunFileSystem.layer),

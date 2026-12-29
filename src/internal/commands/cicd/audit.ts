@@ -112,8 +112,14 @@ export const audit = makeCicdCommand(
     const changed = yield* findChangedFiles();
     yield* pipe(
       runEvery([
-        withCiStepTiming("audit:tsc", Effect.gen(() => typeCheck(changed))),
-        withCiStepTiming("audit:test", Effect.gen(() => testChanges(changed))),
+        withCiStepTiming(
+          "audit:tsc",
+          Effect.gen(() => typeCheck(changed)),
+        ),
+        withCiStepTiming(
+          "audit:test",
+          Effect.gen(() => testChanges(changed)),
+        ),
         Effect.gen(() => sourceChecks.checkSource()),
       ]),
       Effect.provide(BunFileSystem.layer),

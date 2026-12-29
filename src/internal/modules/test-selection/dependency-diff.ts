@@ -93,7 +93,7 @@ const StringArray = Schema.Array(Schema.String);
 const JsonRecord = Schema.fromJsonString(UnknownRecord);
 
 function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
-  return typeof value === "object" && !Array.isArray(value) && Option.isSome(Option.fromNullishOr(value)) && Schema.is(UnknownRecord)(value);
+  return Option.exists(Option.fromNullishOr(value), (nonNull) => !Array.isArray(nonNull) && Schema.is(UnknownRecord)(nonNull));
 }
 
 /** Structural JSON value equality without relying on reference identity or key order. */
@@ -101,7 +101,12 @@ export function jsonDeepEqual(left: unknown, right: unknown): boolean {
   if (Object.is(left, right)) return true;
   if (Schema.is(UnknownArray)(left) && Schema.is(UnknownArray)(right)) {
     if (left.length !== right.length) return false;
-    return left.every((item, index) => jsonDeepEqual(item, Option.getOrElse(Arr.get(right, index), () => Option.none())));
+    return left.every((item, index) =>
+      jsonDeepEqual(
+        item,
+        Option.getOrElse(Arr.get(right, index), () => Option.none()),
+      ),
+    );
   }
   if (isPlainRecord(left) && isPlainRecord(right)) {
     const leftKeys = Object.keys(left);

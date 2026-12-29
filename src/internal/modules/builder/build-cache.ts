@@ -2,14 +2,7 @@ import { Effect, FileSystem, Option, Schema, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
 import { relative, resolve, sep } from "node:path";
 import * as ts from "typescript";
-import {
-  MULTI_CALL_BINARY,
-  OUTDIR,
-  PACKAGE_JSON_FILE,
-  POSTINSTALL_SCRIPT,
-  SOURCE_DIR,
-  WINDOWS_EXECUTABLE_SUFFIX,
-} from "../../common/constants";
+import { MULTI_CALL_BINARY, OUTDIR, PACKAGE_JSON_FILE, POSTINSTALL_SCRIPT, SOURCE_DIR, WINDOWS_EXECUTABLE_SUFFIX } from "../../common/constants";
 import { ifPresent } from "../../common/if-present";
 import { jsonFileText } from "../../common/json";
 import { TSCONFIG_FILE } from "../../common/typescript";

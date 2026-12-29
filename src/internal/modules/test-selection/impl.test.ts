@@ -19,10 +19,8 @@ afterAll(() => packageDirs.forEach((dir) => rmSync(dir, { recursive: true, force
  * tracked by git. When `maybeBaseFiles` is provided, supplies a base commit so `package.json` and `bun.lock` are
  * structurally diffed against it.
  */
-const select = async (input: {
-  readonly files: Readonly<Record<string, string>>;
-  readonly changedFiles: ReadonlyArray<string>;
-}): Promise<TestSelection> => Result.getOrThrow((await selectIn({ ...input, links: {}, maybeBaseFiles: Option.none() })).result);
+const select = async (input: { readonly files: Readonly<Record<string, string>>; readonly changedFiles: ReadonlyArray<string> }): Promise<TestSelection> =>
+  Result.getOrThrow((await selectIn({ ...input, links: {}, maybeBaseFiles: Option.none() })).result);
 
 const selectWithBase = async (input: {
   readonly files: Readonly<Record<string, string>>;

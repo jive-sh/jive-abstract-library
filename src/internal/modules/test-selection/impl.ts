@@ -62,10 +62,7 @@ export class TestSelectionImpl
   extends implementing(libraryModules.TestSelection).uses(libraryModules.Git, libraryModules.OSPlatform, FileSystem.FileSystem)
   implements ITestSelection
 {
-  *analyzeChanges(input: {
-    readonly changedFiles: ReadonlyArray<string>;
-    readonly maybeBaseCommit: Option.Option<string>;
-  }): EffectGen<ChangeImpact, string> {
+  *analyzeChanges(input: { readonly changedFiles: ReadonlyArray<string>; readonly maybeBaseCommit: Option.Option<string> }): EffectGen<ChangeImpact, string> {
     const { changedFiles, maybeBaseCommit } = input;
     const maybeEveryTestInput = Arr.findFirst(changedFiles, (file) => EVERY_TEST_INPUT.test(posix.basename(file)));
     if (Option.isSome(maybeEveryTestInput)) {
@@ -238,7 +235,7 @@ export class TestSelectionImpl
         const maybePkg = barePackageName(maybeJsxImportSource.value);
         if (Option.isSome(maybePkg)) packages.add(maybePkg.value);
       }
-      const maybePlugins = Schema.decodeUnknownOption(Schema.Array(TsconfigPlugin))(options["plugins"]);
+      const maybePlugins = Option.flatMap(Option.fromNullishOr(options["plugins"]), Schema.decodeUnknownOption(Schema.Array(TsconfigPlugin)));
       if (Option.isSome(maybePlugins)) {
         for (const plugin of maybePlugins.value) {
           const maybePkg = barePackageName(plugin.name);
@@ -434,7 +431,11 @@ function readReferences(input: { readonly fileName: string; readonly text: strin
       if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
         const maybeSpecifier = Option.filter(Option.fromUndefinedOr(node.moduleSpecifier), ts.isStringLiteral);
         if (Option.isSome(maybeSpecifier)) typeOnlySpecifiers.push(maybeSpecifier.value.text);
-      } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference) && ts.isStringLiteral(node.moduleReference.expression)) {
+      } else if (
+        ts.isImportEqualsDeclaration(node) &&
+        ts.isExternalModuleReference(node.moduleReference) &&
+        ts.isStringLiteral(node.moduleReference.expression)
+      ) {
         typeOnlySpecifiers.push(node.moduleReference.expression.text);
       }
       return;

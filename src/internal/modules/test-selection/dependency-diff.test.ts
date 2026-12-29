@@ -1,13 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Option } from "effect";
-import {
-  DependencyDiffResult,
-  barePackageName,
-  diffBunLock,
-  diffPackageJson,
-  expandTypePackageNames,
-  isGlobalToolchainPackage,
-} from "./dependency-diff";
+import { DependencyDiffResult, barePackageName, diffBunLock, diffPackageJson, expandTypePackageNames, isGlobalToolchainPackage } from "./dependency-diff";
 
 describe("barePackageName", () => {
   test.each([

@@ -389,11 +389,7 @@ describe("copying jive.library.copy into the base package", () => {
 });
 
 describe("incremental build artifact reuse", () => {
-  const runTrackedBuild = async (input: {
-    readonly root: string;
-    readonly manifest: PackageJson;
-    readonly counters: { tsc: number; compile: number };
-  }) =>
+  const runTrackedBuild = async (input: { readonly root: string; readonly manifest: PackageJson; readonly counters: { tsc: number; compile: number } }) =>
     Effect.runPromise(
       pipe(
         effunct(function* () {

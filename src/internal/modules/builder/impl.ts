@@ -206,7 +206,7 @@ export class BuilderImpl
     const commandSources = yield* this.collectCommandSources(rootDir);
     const daemons = yield* this.resolveDaemons(rootDir, packageJson);
     const outDir = resolve(rootDir, OUTDIR);
-    const repositoryUrl = Option.map(maybeRemote, (remote) => remote.packageJsonUrl);
+    const maybeRepositoryUrl = Option.map(maybeRemote, (remote) => remote.packageJsonUrl);
     const copyEntries = yield* Effect.provideService(
       resolveCopyEntries({ rootDir, copy: packageJson.jive.library.copy, extraReservedPaths: [] }),
       FileSystem.FileSystem,
@@ -220,7 +220,7 @@ export class BuilderImpl
         computeBuildFingerprint({
           rootDir,
           packageJson,
-          repositoryUrl,
+          repositoryUrl: maybeRepositoryUrl,
           copyEntries,
           commandNames: commandSources.map(({ command }) => command),
           daemons,
@@ -261,7 +261,7 @@ export class BuilderImpl
       outDir,
       workDir: resolve(outDir, WORKDIR),
       packageJson,
-      repositoryUrl,
+      repositoryUrl: maybeRepositoryUrl,
       commandSources,
       copyEntries,
       hasSourceEntrypoint,

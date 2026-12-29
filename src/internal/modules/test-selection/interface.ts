@@ -34,10 +34,7 @@ export interface ITestSelection {
    * Classifies `changedFiles` against `maybeBaseCommit` by structurally diffing `package.json` and `bun.lock` files
    * instead of treating them as blanket invalidation triggers.
    */
-  analyzeChanges(input: {
-    readonly changedFiles: ReadonlyArray<string>;
-    readonly maybeBaseCommit: Option.Option<string>;
-  }): EffectGen<ChangeImpact, string>;
+  analyzeChanges(input: { readonly changedFiles: ReadonlyArray<string>; readonly maybeBaseCommit: Option.Option<string> }): EffectGen<ChangeImpact, string>;
 
   /**
    * The test files (the names `bun test` finds: `*.test.ts`, `*_spec.js` and so on) that git tracks in the current

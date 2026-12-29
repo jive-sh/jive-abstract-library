@@ -138,6 +138,7 @@ test("a package whose tsconfig.json includes test and scripts builds, and ships 
   });
   expect(await build(root)).toEqual(Result.void);
   expect(Object.keys(filesIn(join(root, "dist")))).toEqual([
+    ".jive-build-manifest.json",
     "base/dist/helper.js",
     "base/dist/helper.js.map",
     "base/dist/index.js",

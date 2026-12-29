@@ -451,10 +451,7 @@ test("runs 0 tests and skips tsc when only package.json version changed since th
 test("runs only the test importing an upgraded dependency in package.json and bun.lock", async () => {
   const { dir } = makePackage();
   writeFileSync(join(dir, "src", "a.ts"), 'import { Option } from "effect";\nexport const a: number = Option.getOrElse(Option.some(1), () => 0);\n');
-  writeFileSync(
-    join(dir, "package.json"),
-    `${JSON.stringify({ name: "sample", version: "1.0.0", type: "module", dependencies: { effect: "^4.0.0" } })}\n`,
-  );
+  writeFileSync(join(dir, "package.json"), `${JSON.stringify({ name: "sample", version: "1.0.0", type: "module", dependencies: { effect: "^4.0.0" } })}\n`);
   const lockV1 = `{
   "lockfileVersion": 1,
   "workspaces": { "": { "name": "sample", "dependencies": { "effect": "^4.0.0" } } },
@@ -472,10 +469,7 @@ test("runs only the test importing an upgraded dependency in package.json and bu
   git({ cwd: dir, args: ["commit", "--quiet", "-m", "add effect import"] });
   const baseCommit = git({ cwd: dir, args: ["rev-parse", "HEAD"] });
 
-  writeFileSync(
-    join(dir, "package.json"),
-    `${JSON.stringify({ name: "sample", version: "1.0.0", type: "module", dependencies: { effect: "^4.2.2" } })}\n`,
-  );
+  writeFileSync(join(dir, "package.json"), `${JSON.stringify({ name: "sample", version: "1.0.0", type: "module", dependencies: { effect: "^4.2.2" } })}\n`);
   writeFileSync(join(dir, "bun.lock"), lockV2);
   git({ cwd: dir, args: ["commit", "--quiet", "-am", "upgrade effect"] });
 

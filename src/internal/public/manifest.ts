@@ -22,13 +22,7 @@ export const REQUIRED_SCRIPTS = [
   "jive:cicd:deploy",
 ] as const;
 
-const COMMON_REQUIRED_SCRIPTS = [
-  "jive:cicd:build",
-  "jive:cicd:audit",
-  "jive:cicd:deploy:plan",
-  "jive:cicd:upload-artifacts",
-  "jive:cicd:deploy",
-] as const;
+const COMMON_REQUIRED_SCRIPTS = ["jive:cicd:build", "jive:cicd:audit", "jive:cicd:deploy:plan", "jive:cicd:upload-artifacts", "jive:cicd:deploy"] as const;
 
 const BUILD_PLAN_SCRIPT = "jive:cicd:build:plan";
 const GET_CONFIG_SCRIPT = "jive:cicd:get-config";

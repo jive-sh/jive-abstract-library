@@ -487,7 +487,6 @@ const CLI_ENV_ALLOWLIST: ReadonlySet<string> = new Set([
   "GITHUB_EVENT_NAME",
   "GITHUB_JOB",
   "JIVE_ORGANIZATION",
-  "JIVE_HOME",
   "SYSTEMROOT",
   "COMSPEC",
   "APPDATA",
@@ -498,41 +497,59 @@ const CLI_ENV_ALLOWLIST: ReadonlySet<string> = new Set([
 
 /**
  * Selects only the runner, proxy, Bun, and GitHub OIDC variables the telemetry CLI needs so
- * deploy-phase secrets (such as `NPM_TOKEN` or `GITHUB_TOKEN`) never enter the telemetry subprocess.
+ * deploy-phase secrets (such as `NPM_TOKEN` or `GITHUB_TOKEN`) and any runner-local `JIVE_HOME`
+ * session state never enter the telemetry subprocess. When `maybeIsolatedJiveHome` is provided,
+ * sets `JIVE_HOME` to that empty directory so the CLI authenticates via GitHub Actions OIDC
+ * instead of reading `$HOME/.jive/session.json`.
  */
-export function buildCiTelemetryCliEnv(sourceEnv: Readonly<Record<string, string>>): Readonly<Record<string, string>> {
+export function buildCiTelemetryCliEnv(
+  sourceEnv: Readonly<Record<string, string>>,
+  maybeIsolatedJiveHome: Option.Option<string> = Option.none(),
+): Readonly<Record<string, string>> {
+  const jiveHomeOverride: Readonly<Record<string, string>> = pipe(
+    trimmed(maybeIsolatedJiveHome),
+    Option.match({ onNone: () => ({}), onSome: (jiveHome) => ({ JIVE_HOME: jiveHome }) }),
+  );
   return {
     ...Rec.filter(sourceEnv, (_, name) => CLI_ENV_ALLOWLIST.has(name)),
+    ...jiveHomeOverride,
     // Ensure `CI=true` so package postinstall never attempts daemon registration on a runner.
     CI: "true",
   };
 }
 
-/** Runs the telemetry CLI with piped stdout/stderr and a bounded timeout. */
+/** Runs the telemetry CLI with piped stdout/stderr, an isolated empty `JIVE_HOME`, and a bounded timeout. */
 export async function runCiTelemetryCli(request: CiTelemetryCliRequest): Promise<CiTelemetryCliResponse> {
-  const env = buildCiTelemetryCliEnv(request.env);
-  const child = Bun.spawn([...request.command], {
-    env,
-    stdin: new Blob([request.stdin]),
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      child.kill("SIGKILL");
-    } catch {
-      // Process already exited.
-    }
-  }, request.timeoutMs);
-
+  const maybeIsolatedJiveHome = createSessionDir(request.env, "jive-ci-telemetry-home-");
+  const env = buildCiTelemetryCliEnv(request.env, maybeIsolatedJiveHome);
   try {
-    const [, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-    return { exitCode, stderr, timedOut };
+    const child = Bun.spawn([...request.command], {
+      env,
+      stdin: new Blob([request.stdin]),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Process already exited.
+      }
+    }, request.timeoutMs);
+
+    try {
+      const [, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+      return { exitCode, stderr, timedOut };
+    } finally {
+      clearTimeout(timer);
+    }
   } finally {
-    clearTimeout(timer);
+    if (Option.isSome(maybeIsolatedJiveHome)) {
+      removeDirQuietly(maybeIsolatedJiveHome.value);
+    }
   }
 }
 
@@ -666,10 +683,10 @@ function readDefaultBranchFromEventFile(eventPath: string): Option.Option<string
   );
 }
 
-function createSessionDir(env: Readonly<Record<string, string>>): Option.Option<string> {
+function createSessionDir(env: Readonly<Record<string, string>>, prefix = "jive-ci-telemetry-"): Option.Option<string> {
   const baseTempDir = Option.getOrElse(trimmed(Rec.get(env, "RUNNER_TEMP")), tmpdir);
   try {
-    return Option.some(mkdtempSync(join(baseTempDir, "jive-ci-telemetry-")));
+    return Option.some(mkdtempSync(join(baseTempDir, prefix)));
   } catch {
     return Option.none();
   }

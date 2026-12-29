@@ -5,6 +5,7 @@ import { isEnvironment, LOCAL_ENVIRONMENT } from "../../public/manifest";
 import { LOCAL_ALIAS_SUFFIX, OUTDIR, POSTINSTALL_SCRIPT, REPAIR_ONLY_FLAG } from "../../common/constants";
 import { isPrivateManifest, privatePackageLine, readManifestFile, updateManifestFile } from "../../common/manifest-file";
 import type { DeployPlan } from "../../public/deploy-plan";
+import { withCiStepTiming } from "../../public/ci-step-timing";
 import { libraryModules } from "../index";
 import { BASE_PACKAGE_DIR, PLATFORMS } from "../builder/interface";
 import type { PackedTarball } from "../npm/interface";
@@ -152,16 +153,19 @@ export class DeployerImpl
 
     yield* Effect.log(`Packing ${platformPackages.length + 1} packages in parallel`);
     const packOne = effunct(this.packOne.bind(this));
-    const packed = yield* Effect.all(
-      {
-        baseTarball: packOne(outDir, BASE_PACKAGE_DIR, baseDir),
-        platformPackages: Effect.forEach(
-          platformPackages,
-          (p) => Effect.map(packOne(outDir, p.platform, p.packageDir), (tarball): PackedPlatformPackage => ({ ...p, tarball })),
-          { concurrency: "unbounded" },
-        ),
-      },
-      { concurrency: "unbounded" },
+    const packed = yield* withCiStepTiming(
+      "deploy:pack",
+      Effect.all(
+        {
+          baseTarball: packOne(outDir, BASE_PACKAGE_DIR, baseDir),
+          platformPackages: Effect.forEach(
+            platformPackages,
+            (p) => Effect.map(packOne(outDir, p.platform, p.packageDir), (tarball): PackedPlatformPackage => ({ ...p, tarball })),
+            { concurrency: "unbounded" },
+          ),
+        },
+        { concurrency: "unbounded" },
+      ),
     );
 
     const unpublished = yield* this.platformPackagesToPublish({ name, registry: maybeRegistry, platformPackages: packed.platformPackages });
@@ -189,7 +193,10 @@ export class DeployerImpl
     }
 
     if (platformPackages.length > 0) {
-      yield* this.waitUntilDownloadable({ name, version: stampedBase, registry: maybeRegistry, platformPackages, maybeJobSummaryPath });
+      yield* withCiStepTiming(
+        "deploy:wait-npm",
+        Effect.gen(() => this.waitUntilDownloadable({ name, version: stampedBase, registry: maybeRegistry, platformPackages, maybeJobSummaryPath })),
+      );
     }
 
     yield* Effect.log("Publishing base package");
@@ -363,7 +370,10 @@ export class DeployerImpl
   }
 
   private *publishOne(label: string, tarballPath: string, distTag: string): EffectGen<void, string> {
-    yield* this.dependencies.Npm.publish({ tarballPath, tag: distTag });
+    yield* withCiStepTiming(
+      `deploy:publish:${label}`,
+      Effect.gen(() => this.dependencies.Npm.publish({ tarballPath, tag: distTag })),
+    );
     yield* Effect.log(`  - ${label} published`);
   }
 

@@ -14,6 +14,8 @@ import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";
 import type { CompileExecutableInput, SpawnProcessInput } from "../os-platform/interface";
 import { PackageImpl } from "../package/impl";
 import { BuilderImpl } from "./impl";
+import { CI_STEP_TIMINGS_ENV } from "../../public/ci-step-timing";
+import { parseCiStepTimings } from "../../public/ci-telemetry";
 import { PackageJsonSchema, REQUIRED_SCRIPTS, type PackageJson } from "../../public/manifest";
 
 // Tests here start several processes, which on a busy machine wait for a core longer than Bun's default 5 seconds.
@@ -490,5 +492,184 @@ describe("incremental build artifact reuse", () => {
     const manifestV2 = manifestWith({ fields: { version: "1.1.0" }, library: { daemons: [], copy: [] } });
     expect(Result.isSuccess(await runTrackedBuild({ root, manifest: manifestV2, counters }))).toBe(true);
     expect(counters).toEqual({ tsc: 0, compile: 2 });
+  });
+});
+
+describe("CI step timings during build", () => {
+  interface TimingBuildOptions {
+    readonly root: string;
+    readonly localOnly: boolean;
+    readonly failCompletionProbe: boolean;
+    readonly failTsc: boolean;
+    readonly maybeFailPlatformTarget: Option.Option<string>;
+  }
+
+  const runBuildWithTimings = async (options: TimingBuildOptions) => {
+    const timingsFile = join(options.root, "step-timings.jsonl");
+    const maybePrev = Option.fromUndefinedOr(process.env[CI_STEP_TIMINGS_ENV]);
+    process.env[CI_STEP_TIMINGS_ENV] = timingsFile;
+    const manifest = manifestWith({ fields: { version: "1.0.0" }, library: { daemons: [], copy: [] } });
+    try {
+      const result = await Effect.runPromise(
+        pipe(
+          effunct(function* () {
+            return yield* (yield* libraryModules.Builder).build({ localOnly: options.localOnly });
+          })(),
+          Effect.result,
+          Effect.provide(
+            pipe(
+              BuilderImpl.Layer,
+              Layer.provideMerge(
+                Layer.mergeAll(
+                  GitImpl.mockLayer({
+                    *getRemoteOrigin() {
+                      return Option.none();
+                    },
+                  }),
+                  PackageImpl.mockLayer({
+                    *load() {
+                      return manifest;
+                    },
+                  }),
+                  DaemonImpl.mockLayer({
+                    *discoverNames() {
+                      return [];
+                    },
+                  }),
+                  OSPlatformImpl.mockLayer({
+                    *getCurrentDirectory() {
+                      return options.root;
+                    },
+                    *getCurrentPlatform() {
+                      return { os: "linux", cpu: "x64" };
+                    },
+                    *getExecutablePath() {
+                      return process.execPath;
+                    },
+                    *spawnProcess({ args }: SpawnProcessInput) {
+                      if (args.includes("--completion-protocol")) {
+                        if (options.failCompletionProbe) return yield* Effect.fail("completion probe crashed");
+                        return { exitCode: 0, stdout: "not the protocol", stderr: "" };
+                      }
+                      const maybeOutDir = Arr.get(args, args.indexOf("--outDir") + 1);
+                      if (args.includes("--outDir") && Option.isSome(maybeOutDir)) {
+                        if (options.failTsc) return { exitCode: 2, stdout: "TS2322 error", stderr: "" };
+                        mkdirSync(maybeOutDir.value, { recursive: true });
+                        writeFileSync(join(maybeOutDir.value, "index.js"), "export const answer = 42;\n");
+                      }
+                      return { exitCode: 0, stdout: "", stderr: "" };
+                    },
+                    *compileExecutable({ outfile, target }: CompileExecutableInput) {
+                      if (Option.contains(options.maybeFailPlatformTarget, target)) {
+                        return yield* Effect.fail(`compile failed for ${target}`);
+                      }
+                      writeFileSync(outfile, "binary-bytes");
+                    },
+                  }),
+                ),
+              ),
+              Layer.provideMerge(BunFileSystem.layer),
+            ),
+          ),
+        ),
+      );
+      const timings = existsSync(timingsFile) ? parseCiStepTimings(readFileSync(timingsFile, "utf8")) : [];
+      return { result, timings };
+    } finally {
+      if (Option.isSome(maybePrev)) {
+        process.env[CI_STEP_TIMINGS_ENV] = maybePrev.value;
+      } else {
+        Reflect.deleteProperty(process.env, CI_STEP_TIMINGS_ENV);
+      }
+    }
+  };
+
+  const makeCliProject = () => {
+    const root = mkdtempSync(join(scratch, "build-timings-cli-"));
+    mkdirSync(join(root, "src", "entrypoints"), { recursive: true });
+    writeFileSync(join(root, "src", "index.ts"), "export const answer = 42;\n");
+    writeFileSync(join(root, "src", "entrypoints", "tool.ts"), "console.log('tool');\n");
+    return root;
+  };
+
+  test("records build:completions, build:base, and all 5 build:compile:<platform> timings on a full build", async () => {
+    const root = makeCliProject();
+    const { result, timings } = await runBuildWithTimings({
+      root,
+      localOnly: false,
+      failCompletionProbe: false,
+      failTsc: false,
+      maybeFailPlatformTarget: Option.none(),
+    });
+    expect(Result.isSuccess(result)).toBe(true);
+    expect(timings.map(({ step, outcome }) => ({ step, outcome }))).toEqual([
+      { step: "build:completions", outcome: "success" },
+      { step: "build:base", outcome: "success" },
+      { step: "build:compile:darwin-arm64", outcome: "success" },
+      { step: "build:compile:darwin-x64", outcome: "success" },
+      { step: "build:compile:linux-arm64", outcome: "success" },
+      { step: "build:compile:linux-x64", outcome: "success" },
+      { step: "build:compile:windows-x64", outcome: "success" },
+    ]);
+    for (const entry of timings) {
+      expect(entry.durationMs).toBeGreaterThanOrEqual(0);
+      expect(Option.isSome(entry.maybeStartedAtMs)).toBe(true);
+    }
+  });
+
+  test("omits build:completions and build:compile:<platform> when a package has no entrypoints", async () => {
+    const root = mkdtempSync(join(scratch, "build-timings-lib-"));
+    mkdirSync(join(root, "src"), { recursive: true });
+    writeFileSync(join(root, "src", "index.ts"), "export const answer = 42;\n");
+    const { result, timings } = await runBuildWithTimings({
+      root,
+      localOnly: false,
+      failCompletionProbe: false,
+      failTsc: false,
+      maybeFailPlatformTarget: Option.none(),
+    });
+    expect(Result.isSuccess(result)).toBe(true);
+    expect(timings.map(({ step, outcome }) => ({ step, outcome }))).toEqual([{ step: "build:base", outcome: "success" }]);
+  });
+
+  test("records failure outcomes for build:completions, build:base, and build:compile:<platform>", async () => {
+    const failProbe = await runBuildWithTimings({
+      root: makeCliProject(),
+      localOnly: false,
+      failCompletionProbe: true,
+      failTsc: false,
+      maybeFailPlatformTarget: Option.none(),
+    });
+    expect(Result.isFailure(failProbe.result)).toBe(true);
+    expect(failProbe.timings.map(({ step, outcome }) => ({ step, outcome }))).toEqual([{ step: "build:completions", outcome: "failure" }]);
+
+    const failBase = await runBuildWithTimings({
+      root: makeCliProject(),
+      localOnly: false,
+      failCompletionProbe: false,
+      failTsc: true,
+      maybeFailPlatformTarget: Option.none(),
+    });
+    expect(Result.isFailure(failBase.result)).toBe(true);
+    expect(failBase.timings.map(({ step, outcome }) => ({ step, outcome }))).toEqual([
+      { step: "build:completions", outcome: "success" },
+      { step: "build:base", outcome: "failure" },
+    ]);
+
+    const failPlatform = await runBuildWithTimings({
+      root: makeCliProject(),
+      localOnly: false,
+      failCompletionProbe: false,
+      failTsc: false,
+      maybeFailPlatformTarget: Option.some("bun-linux-arm64"),
+    });
+    expect(Result.isFailure(failPlatform.result)).toBe(true);
+    expect(failPlatform.timings.map(({ step, outcome }) => ({ step, outcome }))).toEqual([
+      { step: "build:completions", outcome: "success" },
+      { step: "build:base", outcome: "success" },
+      { step: "build:compile:darwin-arm64", outcome: "success" },
+      { step: "build:compile:darwin-x64", outcome: "success" },
+      { step: "build:compile:linux-arm64", outcome: "failure" },
+    ]);
   });
 });

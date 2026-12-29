@@ -20,6 +20,7 @@ import { jsonFileText } from "../../common/json";
 import { COMMAND_LAUNCHER_SOURCE, POSTINSTALL_SOURCE } from "../../common/postinstall-script";
 import { typeScriptDir } from "../../common/typescript";
 import { COMPLETION_PROTOCOL, COMPLETION_PROTOCOL_FLAG } from "../../public/cli/parse";
+import { withCiStepTiming } from "../../public/ci-step-timing";
 import { libraryModules } from "../index";
 import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";
 import { BASE_PACKAGE_DIR, PLATFORMS, type BuildInput, type BuildResult, type IBuilder, type Platform } from "./interface";
@@ -181,9 +182,15 @@ export class BuilderImpl
       yield* this.fsOp(fs.writeFileString(multiCallEntrypointPath(context), generateMultiCallEntrypoint(context)));
     }
 
-    yield* this.buildBasePackage(context);
+    yield* withCiStepTiming(
+      "build:base",
+      Effect.gen(() => this.buildBasePackage(context)),
+    );
     for (const platform of context.platforms) {
-      yield* this.buildPlatformPackage(context, platform);
+      yield* withCiStepTiming(
+        `build:compile:${platform.id}`,
+        Effect.gen(() => this.buildPlatformPackage(context, platform)),
+      );
     }
 
     const platforms = context.platforms.map((platform) => platform.id);
@@ -251,8 +258,17 @@ export class BuilderImpl
         fs,
       ));
 
+    const entrypointDir = resolve(rootDir, ENTRYPOINT_SOURCE_DIR);
+    const hasEntrypoints = commandSources.some(({ sourcePath }) => dirname(sourcePath) === entrypointDir);
     const completionCommands =
-      canReusePrevious && Option.isSome(maybePrevious) ? maybePrevious.value.completionCommands : yield* this.listCompletionCommands(rootDir);
+      canReusePrevious && Option.isSome(maybePrevious)
+        ? maybePrevious.value.completionCommands
+        : hasEntrypoints
+          ? yield* withCiStepTiming(
+              "build:completions",
+              Effect.gen(() => this.listCompletionCommands(rootDir)),
+            )
+          : yield* this.listCompletionCommands(rootDir);
 
     const context: BuildContext = {
       rootDir,

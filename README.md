@@ -78,10 +78,16 @@ trusted-publisher configuration happen at organization deploy time rather than d
 packs, and publishes the package. `jive-library dev` keeps `package.schema.json` current while `package.json` and `src`
 change.
 
-When Jive's reusable pipeline sets `JIVE_CI_STEP_TIMINGS_FILE`, `build` and `audit` append per-step wall-clock timings
-(`build:compile`, `build:install-local`, `audit:tsc`, `audit:test`, `audit:lint`, `audit:type-aware-lint`, `audit:fmt`)
-to that file without writing to stdout, failing open on any filesystem error. Other abstracts can reuse the exported
-`withCiStepTiming` and `recordCiStepTiming` helpers from `src/index.ts` to record their own sub-steps in the same format.
+When `JIVE_CI_STEP_TIMINGS_FILE` is set (automatically managed in CI by `withCiCommandTelemetry`), `build`, `audit`, and
+`deploy` append per-step wall-clock timings to that file without writing to stdout, failing open on any filesystem error:
+
+- `build`: `build:compile`, `build:completions` (when probing entrypoints), `build:base`, `build:compile:<platform>`
+  (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, `windows-x64`), `build:install-local`
+- `audit`: `audit:tsc`, `audit:test`, `audit:renovate`, `audit:lint`, `audit:type-aware-lint`, `audit:fmt`
+- `deploy`: `deploy:pack`, `deploy:publish:<platform>`, `deploy:wait-npm`, `deploy:publish:base`
+
+Other abstracts can reuse the exported `withCiStepTiming` and `recordCiStepTiming` helpers from `src/index.ts` to record
+their own sub-steps in the same format.
 
 ## Which tests the audit runs
 

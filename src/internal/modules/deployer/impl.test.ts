@@ -13,6 +13,8 @@ import { OSPlatformImpl } from "../os-platform/impl";
 import type { SpawnProcessInput } from "../os-platform/interface";
 import { DeployerImpl } from "./impl";
 import { parseReleaseDownloadTimes } from "./download-times";
+import { CI_STEP_TIMINGS_ENV } from "../../public/ci-step-timing";
+import { parseCiStepTimings } from "../../public/ci-telemetry";
 
 const scratch = mkdtempSync(join(tmpdir(), "deployer-test-"));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
@@ -34,6 +36,8 @@ interface Release {
   readonly build: string;
   /** A package (`base` or a platform) whose publish fails, as a run cancelled or failing there would stop. */
   readonly maybeFailingPublish: Option.Option<string>;
+  /** A package (`base` or a platform) whose pack fails. */
+  readonly maybeFailingPack: Option.Option<string>;
   /** Real-time delay per `Npm.publish` call, to expose any overlapping concurrent publishes. */
   readonly publishDelayMs: number;
   /** Whether the registry already knows the package name before the first publish. */
@@ -46,6 +50,7 @@ const built = (): Release => ({
   registry: new Map(),
   build: "a",
   maybeFailingPublish: Option.none(),
+  maybeFailingPack: Option.none(),
   publishDelayMs: 0,
   packageExistsInitially: true,
 });
@@ -80,8 +85,10 @@ function release(input: Release) {
       return "11.0.0";
     },
     *pack(packageDir: string) {
+      const label = basename(packageDir);
+      if (Option.contains(input.maybeFailingPack, label)) return yield* Effect.fail(`npm pack failed for ${label}`);
       const { name, version } = Schema.decodeUnknownSync(BuiltManifest)(readFileSync(join(packageDir, "package.json"), "utf8"));
-      const tarball = { path: `${packageDir}.tgz`, integrity: `sha512-${input.build}-${basename(packageDir)}` };
+      const tarball = { path: `${packageDir}.tgz`, integrity: `sha512-${input.build}-${label}` };
       packed.set(tarball.path, { spec: `${name}@${version}`, integrity: tarball.integrity });
       return tarball;
     },
@@ -487,5 +494,83 @@ describe("installing the build on this machine", () => {
 
   test("fails when the installer does", async () => {
     expect((await installLocally(installed().fixture, 3)).result).toEqual(Result.fail("postinstall.cjs failed with exit code 3"));
+  });
+});
+
+describe("CI step timings during deploy", () => {
+  async function deployWithTimings(fixture: ReturnType<typeof release>) {
+    const timingsFile = join(fixture.dir, "deploy-timings.jsonl");
+    const maybePrev = Option.fromUndefinedOr(process.env[CI_STEP_TIMINGS_ENV]);
+    process.env[CI_STEP_TIMINGS_ENV] = timingsFile;
+    try {
+      const { result } = await deploy(fixture);
+      const timings = existsSync(timingsFile) ? parseCiStepTimings(readFileSync(timingsFile, "utf8")) : [];
+      return { result, timings };
+    } finally {
+      if (Option.isSome(maybePrev)) {
+        process.env[CI_STEP_TIMINGS_ENV] = maybePrev.value;
+      } else {
+        Reflect.deleteProperty(process.env, CI_STEP_TIMINGS_ENV);
+      }
+    }
+  }
+
+  test("records deploy:pack, deploy:publish:<platform>, deploy:wait-npm, and deploy:publish:base on success", async () => {
+    const existing = await deployWithTimings(release(built()));
+    expect(Result.isSuccess(existing.result)).toBe(true);
+    expect(existing.timings.map(({ step, outcome }) => ({ step, outcome }))).toEqual([
+      { step: "deploy:pack", outcome: "success" },
+      { step: "deploy:publish:darwin-arm64", outcome: "success" },
+      { step: "deploy:publish:linux-x64", outcome: "success" },
+      { step: "deploy:wait-npm", outcome: "success" },
+      { step: "deploy:publish:base", outcome: "success" },
+    ]);
+    for (const entry of existing.timings) {
+      expect(entry.durationMs).toBeGreaterThanOrEqual(0);
+      expect(Option.isSome(entry.maybeStartedAtMs)).toBe(true);
+    }
+
+    const brandNew = await deployWithTimings(release({ ...built(), packageExistsInitially: false }));
+    expect(Result.isSuccess(brandNew.result)).toBe(true);
+    expect(brandNew.timings.map(({ step, outcome }) => ({ step, outcome }))).toEqual([
+      { step: "deploy:pack", outcome: "success" },
+      { step: "deploy:publish:darwin-arm64", outcome: "success" },
+      { step: "deploy:publish:linux-x64", outcome: "success" },
+      { step: "deploy:wait-npm", outcome: "success" },
+      { step: "deploy:publish:base", outcome: "success" },
+    ]);
+  });
+
+  test("records failure outcomes for deploy:pack, deploy:publish:<platform>, deploy:wait-npm, and deploy:publish:base", async () => {
+    const failedPack = await deployWithTimings(release({ ...built(), maybeFailingPack: Option.some("linux-x64") }));
+    expect(Result.isFailure(failedPack.result)).toBe(true);
+    expect(failedPack.timings.map(({ step, outcome }) => ({ step, outcome }))).toEqual([{ step: "deploy:pack", outcome: "failure" }]);
+
+    const failedPlatformPublish = await deployWithTimings(release({ ...built(), maybeFailingPublish: Option.some("linux-x64") }));
+    expect(Result.isFailure(failedPlatformPublish.result)).toBe(true);
+    expect(failedPlatformPublish.timings.map(({ step, outcome }) => ({ step, outcome }))).toEqual([
+      { step: "deploy:pack", outcome: "success" },
+      { step: "deploy:publish:darwin-arm64", outcome: "success" },
+      { step: "deploy:publish:linux-x64", outcome: "failure" },
+    ]);
+
+    const failedWait = await deployWithTimings(release({ ...built(), downloadableAfter: { "darwin-arm64": 0 } }));
+    expect(Result.isFailure(failedWait.result)).toBe(true);
+    expect(failedWait.timings.map(({ step, outcome }) => ({ step, outcome }))).toEqual([
+      { step: "deploy:pack", outcome: "success" },
+      { step: "deploy:publish:darwin-arm64", outcome: "success" },
+      { step: "deploy:publish:linux-x64", outcome: "success" },
+      { step: "deploy:wait-npm", outcome: "failure" },
+    ]);
+
+    const failedBasePublish = await deployWithTimings(release({ ...built(), maybeFailingPublish: Option.some("base") }));
+    expect(Result.isFailure(failedBasePublish.result)).toBe(true);
+    expect(failedBasePublish.timings.map(({ step, outcome }) => ({ step, outcome }))).toEqual([
+      { step: "deploy:pack", outcome: "success" },
+      { step: "deploy:publish:darwin-arm64", outcome: "success" },
+      { step: "deploy:publish:linux-x64", outcome: "success" },
+      { step: "deploy:wait-npm", outcome: "success" },
+      { step: "deploy:publish:base", outcome: "failure" },
+    ]);
   });
 });

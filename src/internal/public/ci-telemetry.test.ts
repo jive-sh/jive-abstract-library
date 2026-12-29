@@ -54,6 +54,9 @@ const InvocationRecord = Schema.fromJsonString(
     hasNpmToken: Schema.Boolean,
     hasGithubToken: Schema.Boolean,
     ci: Schema.String,
+    jiveHome: Schema.String,
+    jiveHomeExists: Schema.Boolean,
+    jiveHomeHasSession: Schema.Boolean,
   }),
 );
 
@@ -238,6 +241,7 @@ describe("CI command telemetry unit helpers", () => {
     const isolated = buildCiTelemetryCliEnv({
       PATH: "/usr/bin",
       HOME: "/home/runner",
+      JIVE_HOME: "/stale/jive-home",
       ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.actions.githubusercontent.com/id",
       ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-req-secret",
       NPM_TOKEN: "npm_secret",
@@ -247,6 +251,25 @@ describe("CI command telemetry unit helpers", () => {
     expect(isolated).toEqual({
       PATH: "/usr/bin",
       HOME: "/home/runner",
+      ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.actions.githubusercontent.com/id",
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-req-secret",
+      CI: "true",
+    });
+
+    const isolatedWithEmptyHome = buildCiTelemetryCliEnv(
+      {
+        PATH: "/usr/bin",
+        HOME: "/home/runner",
+        JIVE_HOME: "/stale/jive-home",
+        ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.actions.githubusercontent.com/id",
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-req-secret",
+      },
+      Option.some("/runner-temp/jive-ci-telemetry-home-abc"),
+    );
+    expect(isolatedWithEmptyHome).toEqual({
+      PATH: "/usr/bin",
+      HOME: "/home/runner",
+      JIVE_HOME: "/runner-temp/jive-ci-telemetry-home-abc",
       ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.actions.githubusercontent.com/id",
       ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-req-secret",
       CI: "true",
@@ -386,9 +409,11 @@ describe("CI command telemetry subprocess integration", () => {
       fakeJive,
       [
         "#!/usr/bin/env bun",
-        'import { appendFileSync } from "node:fs";',
+        'import { appendFileSync, existsSync } from "node:fs";',
+        'import { join } from "node:path";',
         `const stdin = await new Response(Bun.stdin.stream()).text();`,
-        `appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ args: process.argv.slice(2), stdin, hasNpmToken: "NPM_TOKEN" in process.env, hasGithubToken: "GITHUB_TOKEN" in process.env, ci: process.env.CI ?? "" }) + "\\n");`,
+        'const jiveHome = process.env.JIVE_HOME ?? "";',
+        `appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ args: process.argv.slice(2), stdin, hasNpmToken: "NPM_TOKEN" in process.env, hasGithubToken: "GITHUB_TOKEN" in process.env, ci: process.env.CI ?? "", jiveHome, jiveHomeExists: jiveHome !== "" && existsSync(jiveHome), jiveHomeHasSession: jiveHome !== "" && existsSync(join(jiveHome, "session.json")) }) + "\\n");`,
         stderrText !== "" ? `process.stderr.write(${JSON.stringify(stderrText)});` : "",
         `process.exit(${exitCode});`,
       ].join("\n"),
@@ -690,5 +715,66 @@ describe("CI command telemetry subprocess integration", () => {
     expect(localStdout).toBe("clean-out\n");
     expect(localStderr).toBe("");
     expect(existsSync(localLog)).toBe(false);
+  });
+
+  test("isolates JIVE_HOME to a fresh empty directory and cleans it up so stale session.json never hijacks CI OIDC", async () => {
+    const dir = join(SCRATCH, "isolated-jive-home");
+    mkdirSync(dir, { recursive: true });
+    const { binDir, logFile } = setupFakeJive(dir, 0, "");
+
+    const staleJiveHome = join(dir, "stale-jive-home");
+    mkdirSync(staleJiveHome, { recursive: true });
+    writeFileSync(join(staleJiveHome, "session.json"), '{"token":"stale"}\n');
+
+    const fakeUserHome = join(dir, "fake-home");
+    mkdirSync(join(fakeUserHome, ".jive"), { recursive: true });
+    writeFileSync(join(fakeUserHome, ".jive", "session.json"), '{"token":"stale-home"}\n');
+
+    const runnerTemp = join(dir, "runner-temp");
+    mkdirSync(runnerTemp, { recursive: true });
+
+    const script = join(dir, "hook.ts");
+    writeFileSync(
+      script,
+      [
+        'import { Effect, Layer } from "effect";',
+        'import { BunRuntime } from "@effect/platform-bun";',
+        `import { makeCicdCommandFactory } from ${JSON.stringify(INDEX_PATH)};`,
+        'const { makeCicdCommand } = makeCicdCommandFactory(Layer.empty, { abstraction: "jive-abstract-library" });',
+        'const deploy = makeCicdCommand("deploy", "deploy hook", function* () {});',
+        "BunRuntime.runMain(Effect.gen(() => deploy.run({ flags: {}, args: [] })));",
+      ].join("\n"),
+    );
+
+    const run = Bun.spawn([process.execPath, script], {
+      env: cleanCiBaseEnv(binDir, {
+        CI: "true",
+        GITHUB_ACTIONS: "true",
+        GITHUB_REPOSITORY: "jive-sh/organization",
+        GITHUB_REPOSITORY_OWNER: "jive-sh",
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_REF: "refs/heads/main",
+        GITHUB_JOB: "deploy",
+        HOME: fakeUserHome,
+        JIVE_HOME: staleJiveHome,
+        RUNNER_TEMP: runnerTemp,
+        ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.actions.githubusercontent.com/id",
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-req-token-isolated",
+      }),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [, stderr, exitCode] = await Promise.all([new Response(run.stdout).text(), new Response(run.stderr).text(), run.exited]);
+    expect(exitCode).toBe(0);
+    expect(stderr).toContain("jive telemetry: emitted 2 sample(s) for deploy (success) to jive-sh");
+
+    const record = Schema.decodeSync(InvocationRecord)(readFileSync(logFile, "utf8").trim());
+    expect(record.jiveHome).not.toBe("");
+    expect(record.jiveHome).not.toBe(staleJiveHome);
+    expect(record.jiveHome.startsWith(runnerTemp)).toBe(true);
+    expect(record.jiveHomeExists).toBe(true);
+    expect(record.jiveHomeHasSession).toBe(false);
+    // The isolated empty JIVE_HOME directory is cleaned up after the CLI exits.
+    expect(existsSync(record.jiveHome)).toBe(false);
   });
 });

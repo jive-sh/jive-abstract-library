@@ -57,10 +57,7 @@ test("computeBuildPlan returns base task for pure libraries and platform tasks f
   }
 });
 
-async function runBuildPlan(input: {
-  readonly files: Readonly<Record<string, string>>;
-  readonly maybePipelineContext: Option.Option<string>;
-}) {
+async function runBuildPlan(input: { readonly files: Readonly<Record<string, string>>; readonly maybePipelineContext: Option.Option<string> }) {
   const dir = mkdtempSync(join(scratch, "pkg-"));
   for (const [relPath, contents] of Object.entries(input.files)) {
     const absPath = join(dir, relPath);

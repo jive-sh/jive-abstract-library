@@ -277,11 +277,7 @@ function hasDecodedCicd(jive: Readonly<Record<string, unknown>>): boolean {
   return Option.isSome(Option.flatMap(Record.get(jive, "cicd"), (value) => (Option.isOption(value) ? value : Option.none())));
 }
 
-function withCicdPlanCheck<S extends Schema.Top>(
-  schema: S,
-  hasBuildPlan: (value: S["Type"]) => boolean,
-  hasCicd: (value: S["Type"]) => boolean,
-) {
+function withCicdPlanCheck<S extends Schema.Top>(schema: S, hasBuildPlan: (value: S["Type"]) => boolean, hasCicd: (value: S["Type"]) => boolean) {
   return schema.check(
     Schema.makeFilter((manifest) =>
       hasBuildPlan(manifest) || hasCicd(manifest) ? true : `jive.cicd is required when scripts does not define "${BUILD_PLAN_SCRIPT}"`,

@@ -18,7 +18,18 @@ export { LastPassedRun, type IPipelineHistory } from "../modules/pipeline-histor
 
 export const TestSelector = libraryModules.TestSelection;
 export { EVERY_TEST_INPUT, TestSelectionImpl } from "../modules/test-selection/impl";
-export { TestSelection, type ITestSelection } from "../modules/test-selection/interface";
+export { ChangeImpact, TestSelection, type ITestSelection } from "../modules/test-selection/interface";
+export {
+  DependencyDiffResult,
+  GLOBAL_TOOLCHAIN_PACKAGES,
+  PACKAGE_JSON_DEPENDENCY_FIELDS,
+  PACKAGE_JSON_METADATA_FIELDS,
+  barePackageName,
+  diffBunLock,
+  diffPackageJson,
+  expandTypePackageNames,
+  isGlobalToolchainPackage,
+} from "../modules/test-selection/dependency-diff";
 export { TEST_FILE } from "../modules/test-selection/test-files";
 
 /** What changed since the newest passed pipeline run for this branch or pull request base branch, if one can be compared. */

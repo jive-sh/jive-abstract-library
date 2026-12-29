@@ -24,6 +24,7 @@ import { libraryModules } from "../index";
 import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";
 import { BASE_PACKAGE_DIR, PLATFORMS, type BuildInput, type BuildResult, type IBuilder, type Platform } from "./interface";
 import { LOCAL_ENVIRONMENT } from "../../public/manifest";
+import { compiledArtifactsPresent, computeBuildFingerprint, readBuildManifest, writeBuildManifest, type BuildFingerprint } from "./build-cache";
 import emitSourceText from "./emit-source.cjs" with { type: "text" };
 
 /** Embedded as text because the published CLI is a compiled binary with no source files on disk for `node` to run. */
@@ -90,8 +91,55 @@ export class BuilderImpl
   implements IBuilder
 {
   *build(input: BuildInput): EffectGen<BuildResult, string> {
-    const context = yield* this.resolveContext(input);
+    const resolved = yield* this.resolveBuildPlan(input);
+    const { context, fingerprint, maybeReusable } = resolved;
     const fs = this.getDependency(FileSystem.FileSystem);
+    const platformIds = context.platforms.map((platform) => platform.id);
+
+    if (Option.isSome(maybeReusable)) {
+      const previous = maybeReusable.value;
+      const packageDir = resolve(context.outDir, BASE_PACKAGE_DIR);
+      if (previous.packageHash === fingerprint.packageHash) {
+        // Rewrite local manifests in case a prior local install renamed the platform package.
+        yield* this.writePackageJson(packageDir, this.generateBasePackageJson(context));
+        for (const platform of context.platforms) {
+          yield* this.writePackageJson(resolve(context.outDir, platform.id), this.generatePlatformPackageJson(context, platform));
+        }
+        yield* Effect.log("Build inputs unchanged — reusing existing dist/ artifacts");
+        return { platforms: platformIds };
+      }
+
+      // Compiled source and platform binaries match: update only copied files and package manifests.
+      for (const oldPath of previous.copiedPaths) {
+        yield* this.fsOp(fs.remove(resolve(packageDir, oldPath), { recursive: true, force: true }));
+      }
+      for (const { path, kind } of context.copyEntries) {
+        const to = resolve(packageDir, path);
+        yield* this.fsOp(fs.makeDirectory(dirname(to), { recursive: true }));
+        yield* this.fsOp(kind === "folder" ? fs.copy(resolve(context.rootDir, path), to) : fs.copyFile(resolve(context.rootDir, path), to));
+      }
+      yield* this.writePackageJson(packageDir, this.generateBasePackageJson(context));
+      for (const platform of context.platforms) {
+        yield* this.writePackageJson(resolve(context.outDir, platform.id), this.generatePlatformPackageJson(context, platform));
+      }
+      yield* Effect.provideService(
+        Effect.gen(() =>
+          writeBuildManifest(context.outDir, {
+            schemaVersion: 1,
+            compileHash: fingerprint.compileHash,
+            packageHash: fingerprint.packageHash,
+            completionCommands: [...context.completionCommands],
+            copiedPaths: context.copyEntries.map(({ path }) => path),
+            platforms: platformIds,
+            hasSourceEntrypoint: context.hasSourceEntrypoint,
+          }),
+        ),
+        FileSystem.FileSystem,
+        fs,
+      );
+      yield* Effect.log("Compiled source and platform binaries unchanged — updated manifests and copied files only");
+      return { platforms: platformIds };
+    }
 
     yield* Effect.log(
       `Building ${context.packageJson.name} ${context.packageJson.version} into ${OUTDIR}:` +
@@ -104,11 +152,27 @@ export class BuilderImpl
     );
 
     yield* this.fsOp(fs.remove(context.outDir, { recursive: true, force: true }));
-    return yield* Effect.acquireUseRelease(
+    const result = yield* Effect.acquireUseRelease(
       this.fsOp(fs.makeDirectory(context.workDir, { recursive: true })),
       () => effunct(this.buildPackages.bind(this))(context),
       () => this.fsOp(fs.remove(context.workDir, { recursive: true, force: true })),
     );
+    yield* Effect.provideService(
+      Effect.gen(() =>
+        writeBuildManifest(context.outDir, {
+          schemaVersion: 1,
+          compileHash: fingerprint.compileHash,
+          packageHash: fingerprint.packageHash,
+          completionCommands: [...context.completionCommands],
+          copiedPaths: context.copyEntries.map(({ path }) => path),
+          platforms: platformIds,
+          hasSourceEntrypoint: context.hasSourceEntrypoint,
+        }),
+      ),
+      FileSystem.FileSystem,
+      fs,
+    );
+    return result;
   }
 
   private *buildPackages(context: BuildContext): EffectGen<BuildResult, string> {
@@ -127,33 +191,90 @@ export class BuilderImpl
     return { platforms };
   }
 
-  private *resolveContext(input: BuildInput): EffectGen<BuildContext, string> {
+  private *resolveBuildPlan(input: BuildInput): EffectGen<
+    {
+      readonly context: BuildContext;
+      readonly fingerprint: BuildFingerprint;
+      readonly maybeReusable: Option.Option<{ readonly packageHash: string; readonly copiedPaths: ReadonlyArray<string> }>;
+    },
+    string
+  > {
+    const fs = this.getDependency(FileSystem.FileSystem);
     const rootDir = yield* this.dependencies.OSPlatform.getCurrentDirectory();
     const packageJson = yield* this.dependencies.Package.load();
     const maybeRemote = yield* this.dependencies.Git.getRemoteOrigin();
     const commandSources = yield* this.collectCommandSources(rootDir);
     const daemons = yield* this.resolveDaemons(rootDir, packageJson);
     const outDir = resolve(rootDir, OUTDIR);
-    const completionCommands = yield* this.listCompletionCommands(rootDir);
+    const repositoryUrl = Option.map(maybeRemote, (remote) => remote.packageJsonUrl);
+    const copyEntries = yield* Effect.provideService(
+      resolveCopyEntries({ rootDir, copy: packageJson.jive.library.copy, extraReservedPaths: [] }),
+      FileSystem.FileSystem,
+      fs,
+    );
+    const hasSourceEntrypoint = yield* this.exists(resolve(rootDir, SOURCE_ENTRYPOINT));
+    const platforms = commandSources.length === 0 ? [] : input.localOnly ? [yield* this.getLocalPlatform()] : PLATFORMS;
 
-    return {
+    const fingerprint = yield* Effect.provideService(
+      Effect.gen(() =>
+        computeBuildFingerprint({
+          rootDir,
+          packageJson,
+          repositoryUrl,
+          copyEntries,
+          commandNames: commandSources.map(({ command }) => command),
+          daemons,
+          hasSourceEntrypoint,
+          platforms,
+          localOnly: input.localOnly,
+        }),
+      ),
+      FileSystem.FileSystem,
+      fs,
+    );
+
+    const maybePrevious = yield* Effect.provideService(
+      Effect.gen(() => readBuildManifest(outDir)),
+      FileSystem.FileSystem,
+      fs,
+    );
+    const platformIds = platforms.map((p) => p.id);
+    const canReusePrevious =
+      Option.isSome(maybePrevious) &&
+      maybePrevious.value.compileHash === fingerprint.compileHash &&
+      maybePrevious.value.hasSourceEntrypoint === hasSourceEntrypoint &&
+      maybePrevious.value.platforms.length === platformIds.length &&
+      maybePrevious.value.platforms.every((id, index) => Option.contains(Arr.get(platformIds, index), id)) &&
+      (yield* Effect.provideService(
+        Effect.gen(() => compiledArtifactsPresent({ outDir, hasSourceEntrypoint, hasCommands: commandSources.length > 0, platforms })),
+        FileSystem.FileSystem,
+        fs,
+      ));
+
+    const completionCommands =
+      canReusePrevious && Option.isSome(maybePrevious) ? maybePrevious.value.completionCommands : yield* this.listCompletionCommands(rootDir);
+
+    const context: BuildContext = {
       rootDir,
       daemons,
       completionCommands,
       outDir,
       workDir: resolve(outDir, WORKDIR),
       packageJson,
-      repositoryUrl: Option.map(maybeRemote, (remote) => remote.packageJsonUrl),
+      repositoryUrl,
       commandSources,
-      copyEntries: yield* Effect.provideService(
-        resolveCopyEntries({ rootDir, copy: packageJson.jive.library.copy, extraReservedPaths: [] }),
-        FileSystem.FileSystem,
-        this.getDependency(FileSystem.FileSystem),
-      ),
-      hasSourceEntrypoint: yield* this.exists(resolve(rootDir, SOURCE_ENTRYPOINT)),
-      platforms: commandSources.length === 0 ? [] : input.localOnly ? [yield* this.getLocalPlatform()] : PLATFORMS,
+      copyEntries,
+      hasSourceEntrypoint,
+      platforms,
       localOnly: input.localOnly,
     };
+
+    const maybeReusable =
+      canReusePrevious && Option.isSome(maybePrevious)
+        ? Option.some({ packageHash: maybePrevious.value.packageHash, copiedPaths: maybePrevious.value.copiedPaths })
+        : Option.none();
+
+    return { context, fingerprint, maybeReusable };
   }
 
   private *collectCommandSources(rootDir: string): EffectGen<ReadonlyArray<CommandSource>, string> {

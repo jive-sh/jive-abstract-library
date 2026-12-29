@@ -68,6 +68,19 @@ export class GitImpl extends implementing(libraryModules.Git).uses(libraryModule
     return ChangesSince.Listed({ files: splitPaths(yield* this.git(["diff", "--relative", "--name-only", "--no-renames", "-z", commit, "HEAD"])) });
   }
 
+  *readFileAtCommit(input: { readonly commit: string; readonly path: string }): EffectGen<Option.Option<string>, string> {
+    const entry = yield* this.git(["ls-tree", "-z", input.commit, "--", input.path]);
+    const maybeFirst = Arr.head(entry.split("\0").filter((line) => line.length > 0));
+    if (Option.isNone(maybeFirst)) return Option.none();
+    const maybeHeader = Arr.head(maybeFirst.value.split("\t"));
+    if (Option.isNone(maybeHeader)) return Option.none();
+    const parts = maybeHeader.value.split(" ");
+    const maybeType = Arr.get(parts, 1);
+    const maybeOid = Arr.get(parts, 2);
+    if (!Option.contains(maybeType, "blob") || Option.isNone(maybeOid)) return Option.none();
+    return Option.some(yield* this.git(["cat-file", "blob", maybeOid.value]));
+  }
+
   /** Runs git, returning its stdout, and fails with its stderr when it exits nonzero. */
   private *git(args: ReadonlyArray<string>): EffectGen<string, string> {
     const result = yield* this.dependencies.OSPlatform.spawnProcess({ ...SPAWN_PROCESS_DEFAULTS, command: "git", args });

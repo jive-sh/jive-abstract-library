@@ -67,8 +67,8 @@ Jive's reusable pipeline runs each `jive:cicd:*` script with no arguments
 | Hook | What `jive-library` does |
 | --- | --- |
 | `get-config` | Prints the package's `jive` block, checked against the schema, as JSON on stdout |
-| `build` | Builds `dist/base` and one package per platform under `dist/`, writes `package.schema.json`, then installs the result on this machine, so the audit sees the package as a consumer would |
-| `audit` | Runs the package's own `tsc --noEmit -p tsconfig.json`, `bun test` on the test files that depend on a file changed since the branch last passed ([below](#which-tests-the-audit-runs)), and `bun lint` and `bun fmt` on all of its code ([below](#the-shared-lint-and-format-settings)). Each runs whatever the others find, and the audit ends by listing every one that failed. One with nothing to check, such as tests in a package that has none, says so and passes |
+| `build` | Builds `dist/base` and one package per platform under `dist/` (reusing compiled emit and binaries via `dist/.jive-build-manifest.json` when build inputs are unchanged or only metadata/copied files changed and no source file imports `package.json`; fresh CI checkouts always emit full `dist/` artifacts for `deploy-plan` and `deploy`), writes `package.schema.json`, then installs the result on this machine, so the audit sees the package as a consumer would |
+| `audit` | Runs the package's own `tsc --noEmit -p tsconfig.json` (skipped when comparing against a passed run with zero code, config, or dependency changes, such as a `package.json` version-only bump), `bun test` on the test files that depend on a file or dependency changed since the branch last passed ([below](#which-tests-the-audit-runs)), and `bun lint` and `bun fmt` on all of its code ([below](#the-shared-lint-and-format-settings)). Each runs whatever the others find, and the audit ends by listing every one that failed. One with nothing to check, such as tests in a package that has none, says so and passes |
 | `deploy-plan` | Prints `{"deploy":false}` when npm already lists the environment's version or the package is private, else `{"deploy":true,"url":"<its npm page>"}` |
 | `upload-artifacts` | Nothing; publishing happens in `deploy`, per environment |
 | `deploy` | Stamps the packages with the environment's version (bare on `latest`, a prerelease elsewhere) and publishes them under the environment's dist-tag |
@@ -85,22 +85,38 @@ to that file without writing to stdout, failing open on any filesystem error. Ot
 
 ## Which tests the audit runs
 
-The audit type-checks the whole package, then runs only the test files whose result the changes since the branch
-last passed can alter:
+The audit runs only the test files whose result the changes since the branch last passed can alter, and skips
+`tsc --noEmit` when zero code, config, or dependency inputs changed (for example, a `package.json` version-only bump):
 
 1. It asks GitHub's API for the newest push run of the same workflow that passed on the branch (`GITHUB_REF_NAME` for
    push and manual runs, or `GITHUB_BASE_REF` for pull requests), and the commit that run tested. Jive's pipeline gives
    the audit step the run's `GITHUB_TOKEN` for this; none of the checks the audit runs gets it.
 2. `git diff` lists the files that differ between that commit and this one, after fetching that commit into the
    shallow checkout.
-3. From those files it walks the dependency graph backwards to the test files (the names `bun test` finds) that
-   depend on any of them, directly or through other files, and passes them to `bun test`.
+3. `package.json` and `bun.lock` are **not** treated as blanket invalidation triggers by filename alone — they are
+   structurally diffed against the base commit:
+   - **Pure `package.json` metadata changes** (`version`, `description`, `keywords`, `homepage`, `bugs`, `repository`,
+     `author`, `contributors`, `license`, `funding`, `private`, `publishConfig`) mark **zero files dirty**. A
+     version-only bump runs 0 tests and skips `tsc`.
+   - **`package.json` dependency section changes** (`dependencies`, `devDependencies`, `peerDependencies`,
+     `optionalDependencies`) compute the exact set of added, removed, or version-spec-changed package names.
+   - **`bun.lock` (JSONC) changes** diff workspace metadata (ignoring `name` and `version`), workspace dependency maps,
+     and resolved `packages` entries, tracing transitive upgrades through the lockfile's reverse dependency graph back
+     to the direct workspace dependencies that depend on them.
+   - Every changed package name is matched against tracked files that import it (static `import`, `export ... from`,
+     `import()`, `require()`, `import type ... from`, exact or subpath, scoped `@scope/name` or unscoped). DefinitelyTyped
+     `@types/<pkg>` packages map to `<pkg>` (and `@types/scope__pkg` to `@scope/pkg`).
+4. From the changed repo files and the files importing any changed package, it walks the reverse dependency graph to the
+   test files (the names `bun test` finds) that depend on any of them, directly or through other files, and passes them
+   to `bun test`.
 
 A file depends on:
 
-- every module it imports, exports from, `import()`s or `require()`s, resolved by TypeScript's module resolution
+- every local module it imports, exports from, `import()`s or `require()`s, resolved by TypeScript's module resolution
   with the package's own `tsconfig.json`, and followed through a workspace package's `node_modules` link to its
-  source. `import type` and `export type` are left out: they are erased before a test runs.
+  source. Local `import type` and `export type` are left out: they are erased before a test runs.
+- every bare npm package it imports (runtime or `import type`) when that package (or one of its transitive dependencies
+  in `bun.lock`) changed.
 - every tracked file or folder one of its strings names, from its own folder or from the package root: a test that
   runs `bun src/entrypoints/cli.ts` depends on that entrypoint and everything it imports, and one that reads
   `join(import.meta.dir, "fixtures", name)` depends on every file in `fixtures/`.
@@ -110,11 +126,23 @@ Every test file runs when:
 - there is nothing to compare with: a run outside GitHub Actions, an event other than `push`, `pull_request` or
   `workflow_dispatch`, a branch or pull request base branch no push run has passed on yet, an API that doesn't answer,
   or a passed commit that can no longer be fetched;
-- a `package.json`, lockfile, `bunfig.toml` or `tsconfig*.json` changed;
+- a global or build-affecting `package.json` field changed (`scripts`, `type`, `main`, `module`, `types`, `exports`,
+  `imports`, `bin`, `files`, `workspaces`, `overrides`, `resolutions`, `patchedDependencies`, `trustedDependencies`,
+  `engines`, `config`, `tsconfig`, `jive`, or any unknown structural field), or `package.json` / `bun.lock` was added,
+  removed, or unparseable;
+- a global `bun.lock` field (`lockfileVersion`, `configVersion`, `overrides`, `patchedDependencies`, `trustedDependencies`)
+  or workspace set changed;
+- a global toolchain, compiler, ambient-type, or preload dependency changed: `typescript`, `bun`, `bun-types`,
+  `@types/bun`, `@types/node`, test runners/bundlers/linters (`vitest`, `jest`, `esbuild`, `vite`, `eslint`, `oxlint`,
+  `biome`, `prettier`, etc.), `jive-abstract-*` packages, packages referenced in `tsconfig.json` (`extends`,
+  `compilerOptions.types`, `jsxImportSource`, `plugins`), or packages/files listed in `bunfig.toml` `preload`;
+- `bunfig.toml`, `tsconfig*.json`, or a non-JSONC lockfile (`bun.lockb`, `package-lock.json`, `yarn.lock`,
+  `pnpm-lock.yaml`) changed;
 - a test depends on a file with an import the graph can't follow: a computed `import(name)` or `require(name)`, or a
   relative import of a file that isn't there.
 
-Its log names the passed run, the changed files and the test files it runs, or why it runs every one.
+Its log names the passed run, the changed files, any structural `package.json` / `bun.lock` diff result, and the test
+files it runs, or why it runs every one.
 
 A package with no test files runs none, which is not a failure. One whose test files `bun test` is told to leave out, by a
 `[test]` section in its `bunfig.toml`, fails.
@@ -415,8 +443,7 @@ Every other abstract builds its CLI from this package's exports in [`src/index.t
 restating them: `Cli` (the command tree, its help and Tab completion), `makeCicdCommandFactory` (the six hooks' input
 reading, output printing and exit codes), `makeJivePackageJsonSchema` (the fields every Jive package has, plus the
 abstract's own block), `OSPlatform` (running processes, and reading the environment and the machine),
-`Git`, `PipelineHistory`, `TestSelector` and `findChangedFiles` (shared change detection and dependency-graph selection
-for custom test suites such as E2E tests), `discoverLibrarySchema` and `resolveCopyEntries` (the `library` block narrowed to a package's
+`Git`, `PipelineHistory`, `TestSelector`, `ChangeImpact`, `findChangedFiles`, `diffPackageJson`, and `diffBunLock` (shared change detection, structural manifest/lockfile diffing, and dependency-graph selection for custom test suites such as E2E tests), `discoverLibrarySchema` and `resolveCopyEntries` (the `library` block narrowed to a package's
 files, and the build's check of `copy`, each taking the paths the abstract's own build writes), and the release
 helpers (`releaseVersion`, `planNpmRelease`, `publishPackage`).
 

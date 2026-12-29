@@ -148,3 +148,15 @@ test("says a commit origin can't supply is unavailable, with git's reason", asyn
     ChangesSince.CommitUnavailable({ reason: expect.stringMatching(new RegExp(`^git fetch origin ${gone} exited 128:\\n.*'origin'`)) }),
   );
 });
+
+test("reads a file's contents at an earlier commit relative to the current directory, returning None when absent", async () => {
+  const { root, packageDir, firstCommit } = makeRepository();
+  expect(await withGit({ cwd: packageDir, use: (git) => git.readFileAtCommit({ commit: firstCommit, path: "src/a.ts" }) })).toEqual(
+    Option.some("export const a = 1;\n"),
+  );
+  expect(await withGit({ cwd: root, use: (git) => git.readFileAtCommit({ commit: firstCommit, path: "package/src/a.ts" }) })).toEqual(
+    Option.some("export const a = 1;\n"),
+  );
+  expect(await withGit({ cwd: packageDir, use: (git) => git.readFileAtCommit({ commit: firstCommit, path: "src/renamed b.ts" }) })).toEqual(Option.none());
+  expect(await withGit({ cwd: packageDir, use: (git) => git.readFileAtCommit({ commit: firstCommit, path: "src" }) })).toEqual(Option.none());
+});

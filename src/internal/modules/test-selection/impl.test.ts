@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { Effect, Layer, Result, pipe } from "effect";
+import { Effect, Layer, Option, Result, pipe } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { effunct } from "effective-modules";
 import { libraryModules } from "../index";
@@ -16,16 +16,26 @@ afterAll(() => packageDirs.forEach((dir) => rmSync(dir, { recursive: true, force
 
 /**
  * Selects the tests `changedFiles` need in a package of `files` (path from the package root to source), all of them
- * tracked by git.
+ * tracked by git. When `maybeBaseFiles` is provided, supplies a base commit so `package.json` and `bun.lock` are
+ * structurally diffed against it.
  */
-const select = async (input: { readonly files: Readonly<Record<string, string>>; readonly changedFiles: ReadonlyArray<string> }): Promise<TestSelection> =>
-  Result.getOrThrow((await selectIn({ ...input, links: {} })).result);
+const select = async (input: {
+  readonly files: Readonly<Record<string, string>>;
+  readonly changedFiles: ReadonlyArray<string>;
+}): Promise<TestSelection> => Result.getOrThrow((await selectIn({ ...input, links: {}, maybeBaseFiles: Option.none() })).result);
+
+const selectWithBase = async (input: {
+  readonly files: Readonly<Record<string, string>>;
+  readonly baseFiles: Readonly<Record<string, string>>;
+  readonly changedFiles: ReadonlyArray<string>;
+}): Promise<TestSelection> => Result.getOrThrow((await selectIn({ ...input, links: {}, maybeBaseFiles: Option.some(input.baseFiles) })).result);
 
 /** `select`, in a package that also has `links`: a node_modules path to the package folder it links to, as a workspace install makes. */
 async function selectIn(input: {
   readonly files: Readonly<Record<string, string>>;
   readonly changedFiles: ReadonlyArray<string>;
   readonly links: Readonly<Record<string, string>>;
+  readonly maybeBaseFiles: Option.Option<Readonly<Record<string, string>>>;
 }) {
   const rootDir = mkdtempSync(join(tmpdir(), "test-selection-"));
   packageDirs.push(rootDir);
@@ -37,16 +47,32 @@ async function selectIn(input: {
     mkdirSync(dirname(join(rootDir, link)), { recursive: true });
     symlinkSync(join(rootDir, target), join(rootDir, link));
   }
-  return { rootDir, result: await selectAt({ rootDir, trackedFiles: Object.keys(input.files), changedFiles: input.changedFiles }) };
+  return {
+    rootDir,
+    result: await selectAt({
+      rootDir,
+      trackedFiles: Object.keys(input.files),
+      changedFiles: input.changedFiles,
+      maybeBaseFiles: input.maybeBaseFiles,
+    }),
+  };
 }
 
-function selectAt(input: { readonly rootDir: string; readonly trackedFiles: ReadonlyArray<string>; readonly changedFiles: ReadonlyArray<string> }) {
+function selectAt(input: {
+  readonly rootDir: string;
+  readonly trackedFiles: ReadonlyArray<string>;
+  readonly changedFiles: ReadonlyArray<string>;
+  readonly maybeBaseFiles: Option.Option<Readonly<Record<string, string>>>;
+}) {
   const layer = pipe(
     TestSelectionImpl.Layer,
     Layer.provideMerge(
       GitImpl.mockLayer({
         *listTrackedFiles() {
           return input.trackedFiles;
+        },
+        *readFileAtCommit({ path }) {
+          return Option.flatMap(input.maybeBaseFiles, (baseFiles) => Option.fromUndefinedOr(baseFiles[path]));
         },
       }),
     ),
@@ -59,10 +85,14 @@ function selectAt(input: { readonly rootDir: string; readonly trackedFiles: Read
     ),
     Layer.provideMerge(BunFileSystem.layer),
   );
+  const maybeBaseCommit = Option.map(input.maybeBaseFiles, () => "base-sha");
   return Effect.runPromise(
     pipe(
       effunct(function* () {
-        return yield* (yield* libraryModules.TestSelection).selectTestsAffectedBy(input.changedFiles);
+        const selector = yield* libraryModules.TestSelection;
+        return Option.isSome(maybeBaseCommit)
+          ? yield* selector.selectTestsAffectedBy(input.changedFiles, maybeBaseCommit)
+          : yield* selector.selectTestsAffectedBy(input.changedFiles);
       })(),
       Effect.result,
       Effect.provide(layer),
@@ -94,14 +124,22 @@ describe("selects the tests that import a changed file", () => {
 });
 
 test.each([
-  { name: "the manifest", changed: "package.json" },
-  { name: "a workspace package's manifest", changed: "workspace/package.json" },
-  { name: "the lockfile", changed: "bun.lock" },
   { name: "the tsconfig", changed: "tsconfig.json" },
   { name: "a tsconfig another extends", changed: "tsconfig.base.json" },
   { name: "bunfig.toml", changed: "bunfig.toml" },
+  { name: "a binary bun.lockb", changed: "bun.lockb" },
 ])("selects every test when $name changed", async ({ changed }) => {
   expect(await select({ files: TWO_TESTS, changedFiles: ["src/a.ts", changed] })).toEqual(TestSelection.Everything({ reason: `${changed} changed` }));
+});
+
+test.each([
+  { name: "the manifest", changed: "package.json" },
+  { name: "a workspace package's manifest", changed: "workspace/package.json" },
+  { name: "the lockfile", changed: "bun.lock" },
+])("falls back to every test when $name changed without a base commit to diff", async ({ changed }) => {
+  expect(await select({ files: TWO_TESTS, changedFiles: ["src/a.ts", changed] })).toEqual(
+    TestSelection.Everything({ reason: `${changed} changed (no base commit available to diff)` }),
+  );
 });
 
 describe("selects every test when a test depends on an import nothing can follow", () => {
@@ -146,7 +184,12 @@ describe("follows what an import resolves to", () => {
       "src/uses.test.ts": `import { value } from "workspace-package";\nconsole.log(value);\n`,
       "src/other.test.ts": `console.log(1);\n`,
     };
-    const { result } = await selectIn({ files, changedFiles: ["workspace/index.ts"], links: { "node_modules/workspace-package": "workspace" } });
+    const { result } = await selectIn({
+      files,
+      changedFiles: ["workspace/index.ts"],
+      links: { "node_modules/workspace-package": "workspace" },
+      maybeBaseFiles: Option.none(),
+    });
     expect(result).toEqual(Result.succeed(TestSelection.Affected({ testFiles: ["src/uses.test.ts"], total: 2 })));
   });
 
@@ -215,10 +258,15 @@ test("follows a cycle of imports once around", async () => {
 });
 
 test("fails on a tsconfig.json TypeScript can't open, rather than resolving imports as if there were none", async () => {
-  const { rootDir, result } = await selectIn({ files: { ...TWO_TESTS, "tsconfig.json": "" }, changedFiles: ["src/b.ts"], links: {} });
+  const { rootDir, result } = await selectIn({
+    files: { ...TWO_TESTS, "tsconfig.json": "" },
+    changedFiles: ["src/b.ts"],
+    links: {},
+    maybeBaseFiles: Option.none(),
+  });
   expect(Result.isSuccess(result)).toBe(true);
   chmodSync(join(rootDir, "tsconfig.json"), 0o000);
-  const again = await selectAt({ rootDir, trackedFiles: Object.keys(TWO_TESTS), changedFiles: ["src/b.ts"] });
+  const again = await selectAt({ rootDir, trackedFiles: Object.keys(TWO_TESTS), changedFiles: ["src/b.ts"], maybeBaseFiles: Option.none() });
   expect(again).toEqual(
     expect.objectContaining({ _tag: "Failure", failure: expect.stringMatching(new RegExp(`^Cannot read ${join(rootDir, "tsconfig.json")}: `)) }),
   );
@@ -281,4 +329,247 @@ test("selectFilesAffectedBy selects only affected candidate files outside *.test
   expect(await runSelect(["e2e/support/onlyA.ts"])).toEqual(TestSelection.Affected({ testFiles: ["e2e/a.e2e.ts"], total: 2 }));
   expect(await runSelect(["e2e/support/shared.ts"])).toEqual(TestSelection.Affected({ testFiles: ["e2e/a.e2e.ts", "e2e/b.e2e.ts"], total: 2 }));
   expect(await runSelect(["README.md"])).toEqual(TestSelection.Affected({ testFiles: [], total: 2 }));
+});
+
+describe("dependency-aware package.json and bun.lock test selection", () => {
+  const BASE_PACKAGE_JSON = {
+    name: "@acme/app",
+    version: "1.0.0",
+    description: "App",
+    keywords: ["app"],
+    type: "module",
+    scripts: { test: "bun test" },
+    dependencies: {
+      effect: "^4.0.0",
+      "@jive-sh/server-client": "^1.0.0",
+      "@effect/platform-bun": "^4.0.0",
+      lodash: "^4.17.21",
+    },
+    devDependencies: {
+      "@types/bun": "^1.3.0",
+      "@types/lodash": "^4.17.0",
+      typescript: "^5.9.3",
+    },
+  };
+
+  const makeLock = (input: { readonly effectVersion: string; readonly wsVersion: string; readonly serverClientVersion: string }) => `{
+  "lockfileVersion": 1,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "@acme/app",
+      "dependencies": {
+        "effect": "^4.0.0",
+        "@jive-sh/server-client": "^1.0.0",
+        "@effect/platform-bun": "^4.0.0",
+        "lodash": "^4.17.21",
+      },
+      "devDependencies": {
+        "@types/bun": "^1.3.0",
+        "@types/lodash": "^4.17.0",
+        "typescript": "^5.9.3",
+      },
+    },
+  },
+  "packages": {
+    "effect": ["effect@${input.effectVersion}", "", {}, "sha512-eff"],
+    "@jive-sh/server-client": ["@jive-sh/server-client@${input.serverClientVersion}", "", {}, "sha512-sc"],
+    "@effect/platform-bun": ["@effect/platform-bun@4.2.2", "", { "dependencies": { "@effect/platform-node-shared": "4.2.2" } }, "sha512-pb"],
+    "@effect/platform-node-shared": ["@effect/platform-node-shared@4.2.2", "", { "dependencies": { "ws": "^8.23.1" } }, "sha512-pns"],
+    "ws": ["ws@${input.wsVersion}", "", {}, "sha512-ws"],
+    "lodash": ["lodash@4.17.21", "", {}, "sha512-ld"],
+  },
+}
+`;
+
+  const REPO_FILES = {
+    "package.json": JSON.stringify(BASE_PACKAGE_JSON),
+    "bun.lock": makeLock({ effectVersion: "4.0.0", wsVersion: "8.23.1", serverClientVersion: "1.0.0" }),
+    "src/effect-user.ts": `import { Schema } from "effect/Schema";\nexport const schema = Schema;\n`,
+    "src/effect.test.ts": `import { schema } from "./effect-user";\nconsole.log(schema);\n`,
+    "src/client-user.ts": `import type { Client } from "@jive-sh/server-client/foo";\nexport const label = "package.json";\nexport type C = Client;\n`,
+    "src/client.test.ts": `import { label } from "./client-user";\nconsole.log(label);\n`,
+    "src/platform-user.ts": `export { BunFileSystem } from "@effect/platform-bun";\n`,
+    "src/platform.test.ts": `import { BunFileSystem } from "./platform-user";\nconsole.log(BunFileSystem);\n`,
+    "src/lodash-user.ts": `export const load = async () => await import("lodash/chunk");\n`,
+    "src/lodash.test.ts": `import { load } from "./lodash-user";\nconsole.log(load);\n`,
+    "src/pure.ts": `import { version } from "../package.json";\nexport const v = version;\n`,
+    "src/pure.test.ts": `import { v } from "./pure";\nconsole.log(v);\n`,
+  };
+
+  test("package.json version-only bump marks zero files dirty and selects 0 tests even when source imports package.json", async () => {
+    const bumped = { ...BASE_PACKAGE_JSON, version: "1.1.0" };
+    const result = await selectWithBase({
+      baseFiles: REPO_FILES,
+      files: { ...REPO_FILES, "package.json": JSON.stringify(bumped) },
+      changedFiles: ["package.json"],
+    });
+    expect(result).toEqual(TestSelection.Affected({ testFiles: [], total: 5 }));
+  });
+
+  test("package.json metadata-only bump (description, keywords) selects 0 tests", async () => {
+    const bumped = { ...BASE_PACKAGE_JSON, description: "Better app", keywords: ["app", "fast"] };
+    const result = await selectWithBase({
+      baseFiles: REPO_FILES,
+      files: { ...REPO_FILES, "package.json": JSON.stringify(bumped) },
+      changedFiles: ["package.json"],
+    });
+    expect(result).toEqual(TestSelection.Affected({ testFiles: [], total: 5 }));
+  });
+
+  test("direct dependency upgrade (unscoped subpath and scoped subpath/type import) selects only affected tests", async () => {
+    const bumpedPkg = {
+      ...BASE_PACKAGE_JSON,
+      dependencies: { ...BASE_PACKAGE_JSON.dependencies, effect: "^4.2.2" },
+    };
+    const resultEffect = await selectWithBase({
+      baseFiles: REPO_FILES,
+      files: {
+        ...REPO_FILES,
+        "package.json": JSON.stringify(bumpedPkg),
+        "bun.lock": makeLock({ effectVersion: "4.2.2", wsVersion: "8.23.1", serverClientVersion: "1.0.0" }),
+      },
+      changedFiles: ["package.json", "bun.lock"],
+    });
+    expect(resultEffect).toEqual(TestSelection.Affected({ testFiles: ["src/effect.test.ts"], total: 5 }));
+
+    const bumpedScoped = {
+      ...BASE_PACKAGE_JSON,
+      dependencies: { ...BASE_PACKAGE_JSON.dependencies, "@jive-sh/server-client": "^1.1.0" },
+    };
+    const resultScoped = await selectWithBase({
+      baseFiles: REPO_FILES,
+      files: {
+        ...REPO_FILES,
+        "package.json": JSON.stringify(bumpedScoped),
+        "bun.lock": makeLock({ effectVersion: "4.0.0", wsVersion: "8.23.1", serverClientVersion: "1.1.0" }),
+      },
+      changedFiles: ["package.json", "bun.lock"],
+    });
+    expect(resultScoped).toEqual(TestSelection.Affected({ testFiles: ["src/client.test.ts"], total: 5 }));
+  });
+
+  test("transitive dependency upgrade in bun.lock traces to direct dependency and selects only its importing tests", async () => {
+    const result = await selectWithBase({
+      baseFiles: REPO_FILES,
+      files: {
+        ...REPO_FILES,
+        "bun.lock": makeLock({ effectVersion: "4.0.0", wsVersion: "8.23.4", serverClientVersion: "1.0.0" }),
+      },
+      changedFiles: ["bun.lock"],
+    });
+    expect(result).toEqual(TestSelection.Affected({ testFiles: ["src/platform.test.ts"], total: 5 }));
+  });
+
+  test("multiple dependencies upgraded at once select the union of importing tests", async () => {
+    const bumpedPkg = {
+      ...BASE_PACKAGE_JSON,
+      dependencies: { ...BASE_PACKAGE_JSON.dependencies, effect: "^4.2.2", "@jive-sh/server-client": "^1.2.0" },
+    };
+    const result = await selectWithBase({
+      baseFiles: REPO_FILES,
+      files: {
+        ...REPO_FILES,
+        "package.json": JSON.stringify(bumpedPkg),
+        "bun.lock": makeLock({ effectVersion: "4.2.2", wsVersion: "8.23.4", serverClientVersion: "1.2.0" }),
+      },
+      changedFiles: ["package.json", "bun.lock"],
+    });
+    expect(result).toEqual(TestSelection.Affected({ testFiles: ["src/effect.test.ts", "src/client.test.ts", "src/platform.test.ts"], total: 5 }));
+  });
+
+  test("@types/<pkg> upgrade maps to <pkg> and marks files importing <pkg> dirty", async () => {
+    const bumped = {
+      ...BASE_PACKAGE_JSON,
+      devDependencies: { ...BASE_PACKAGE_JSON.devDependencies, "@types/lodash": "^4.17.16" },
+    };
+    const result = await selectWithBase({
+      baseFiles: REPO_FILES,
+      files: { ...REPO_FILES, "package.json": JSON.stringify(bumped) },
+      changedFiles: ["package.json"],
+    });
+    expect(result).toEqual(TestSelection.Affected({ testFiles: ["src/lodash.test.ts"], total: 5 }));
+  });
+
+  test("removed or added dependency marks files importing it dirty cleanly", async () => {
+    const withoutEffect = {
+      ...BASE_PACKAGE_JSON,
+      dependencies: {
+        "@jive-sh/server-client": "^1.0.0",
+        "@effect/platform-bun": "^4.0.0",
+        lodash: "^4.17.21",
+      },
+    };
+    const removedResult = await selectWithBase({
+      baseFiles: REPO_FILES,
+      files: { ...REPO_FILES, "package.json": JSON.stringify(withoutEffect) },
+      changedFiles: ["package.json"],
+    });
+    expect(removedResult).toEqual(TestSelection.Affected({ testFiles: ["src/effect.test.ts"], total: 5 }));
+
+    const withUnused = {
+      ...BASE_PACKAGE_JSON,
+      dependencies: { ...BASE_PACKAGE_JSON.dependencies, "unused-helper": "^1.0.0" },
+    };
+    const addedUnusedResult = await selectWithBase({
+      baseFiles: REPO_FILES,
+      files: { ...REPO_FILES, "package.json": JSON.stringify(withUnused) },
+      changedFiles: ["package.json"],
+    });
+    expect(addedUnusedResult).toEqual(TestSelection.Affected({ testFiles: [], total: 5 }));
+  });
+
+  test.each([
+    { label: "scripts", patch: { scripts: { test: "bun test --bail" } }, expected: "package.json changed global field(s): scripts" },
+    { label: "exports", patch: { exports: { ".": "./dist/index.js" } }, expected: "package.json changed global field(s): exports" },
+    { label: "overrides", patch: { overrides: { ws: "8.23.4" } }, expected: "package.json changed global field(s): overrides" },
+    { label: "type", patch: { type: "commonjs" }, expected: "package.json changed global field(s): type" },
+  ])("global package.json field change ($label) runs all tests with explicit reason", async ({ patch, expected }) => {
+    const result = await selectWithBase({
+      baseFiles: REPO_FILES,
+      files: { ...REPO_FILES, "package.json": JSON.stringify({ ...BASE_PACKAGE_JSON, ...patch }) },
+      changedFiles: ["package.json"],
+    });
+    expect(result).toEqual(TestSelection.Everything({ reason: expected }));
+  });
+
+  test.each([
+    { pkg: "@types/bun", version: "^1.4.2" },
+    { pkg: "typescript", version: "^6.0.0" },
+  ])("global toolchain package change ($pkg) runs all tests with explicit reason", async ({ pkg, version }) => {
+    const bumped = {
+      ...BASE_PACKAGE_JSON,
+      devDependencies: { ...BASE_PACKAGE_JSON.devDependencies, [pkg]: version },
+    };
+    const result = await selectWithBase({
+      baseFiles: REPO_FILES,
+      files: { ...REPO_FILES, "package.json": JSON.stringify(bumped) },
+      changedFiles: ["package.json"],
+    });
+    expect(result).toEqual(TestSelection.Everything({ reason: `global/toolchain package "${pkg}" changed` }));
+  });
+
+  test("package referenced by bunfig.toml preload runs all tests when upgraded", async () => {
+    const withPreload = {
+      ...REPO_FILES,
+      "bunfig.toml": `[test]\npreload = ["happy-dom-preload"]\n`,
+      "package.json": JSON.stringify({
+        ...BASE_PACKAGE_JSON,
+        devDependencies: { ...BASE_PACKAGE_JSON.devDependencies, "happy-dom-preload": "^1.0.0" },
+      }),
+    };
+    const upgraded = {
+      ...withPreload,
+      "package.json": JSON.stringify({
+        ...BASE_PACKAGE_JSON,
+        devDependencies: { ...BASE_PACKAGE_JSON.devDependencies, "happy-dom-preload": "^2.0.0" },
+      }),
+    };
+    const result = await selectWithBase({
+      baseFiles: withPreload,
+      files: upgraded,
+      changedFiles: ["package.json"],
+    });
+    expect(result).toEqual(TestSelection.Everything({ reason: 'global/toolchain package "happy-dom-preload" changed' }));
+  });
 });

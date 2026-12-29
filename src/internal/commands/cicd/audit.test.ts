@@ -429,6 +429,63 @@ test("lints and checks the formatting when no test depends on a change", async (
   expect(output).toContain("Running bun fmt");
 }, 60_000);
 
+test("runs 0 tests and skips tsc when only package.json version changed since the last passed run", async () => {
+  const { dir } = makePackage();
+  writeFileSync(join(dir, "package.json"), `${JSON.stringify({ name: "sample", version: "1.0.0", type: "module" })}\n`);
+  git({ cwd: dir, args: ["add", "package.json"] });
+  git({ cwd: dir, args: ["commit", "--quiet", "-m", "add manifest"] });
+  const baseCommit = git({ cwd: dir, args: ["rev-parse", "HEAD"] });
+
+  writeFileSync(join(dir, "package.json"), `${JSON.stringify({ name: "sample", version: "1.1.0", type: "module" })}\n`);
+  git({ cwd: dir, args: ["commit", "--quiet", "-am", "bump version"] });
+
+  maybeLastPassedCommit = Option.some(baseCommit);
+  const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
+  expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+  expect(output).toContain("package.json changed only metadata field(s): version — 0 files marked dirty");
+  expect(output).toContain("None of the 2 test files depends on a changed file, so no test runs");
+  expect(output).toContain(`Skipping type-check: no TypeScript, JavaScript, config, or dependency inputs changed since ${baseCommit}`);
+  expect(output).not.toContain("Ran ");
+}, 60_000);
+
+test("runs only the test importing an upgraded dependency in package.json and bun.lock", async () => {
+  const { dir } = makePackage();
+  writeFileSync(join(dir, "src", "a.ts"), 'import { Option } from "effect";\nexport const a: number = Option.getOrElse(Option.some(1), () => 0);\n');
+  writeFileSync(
+    join(dir, "package.json"),
+    `${JSON.stringify({ name: "sample", version: "1.0.0", type: "module", dependencies: { effect: "^4.0.0" } })}\n`,
+  );
+  const lockV1 = `{
+  "lockfileVersion": 1,
+  "workspaces": { "": { "name": "sample", "dependencies": { "effect": "^4.0.0" } } },
+  "packages": { "effect": ["effect@4.0.0", "", {}, "sha512-v1"] }
+}
+`;
+  const lockV2 = `{
+  "lockfileVersion": 1,
+  "workspaces": { "": { "name": "sample", "dependencies": { "effect": "^4.2.2" } } },
+  "packages": { "effect": ["effect@4.2.2", "", {}, "sha512-v2"] }
+}
+`;
+  writeFileSync(join(dir, "bun.lock"), lockV1);
+  git({ cwd: dir, args: ["add", "."] });
+  git({ cwd: dir, args: ["commit", "--quiet", "-m", "add effect import"] });
+  const baseCommit = git({ cwd: dir, args: ["rev-parse", "HEAD"] });
+
+  writeFileSync(
+    join(dir, "package.json"),
+    `${JSON.stringify({ name: "sample", version: "1.0.0", type: "module", dependencies: { effect: "^4.2.2" } })}\n`,
+  );
+  writeFileSync(join(dir, "bun.lock"), lockV2);
+  git({ cwd: dir, args: ["commit", "--quiet", "-am", "upgrade effect"] });
+
+  maybeLastPassedCommit = Option.some(baseCommit);
+  const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
+  expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+  expect(output).toContain("Running the 1 of 2 test files that depend on a changed file:\n  src/a.test.ts");
+  expect(output).toContain("Ran 1 test across 1 file.");
+}, 60_000);
+
 test.skipIf(Option.isNone(maybeCompiled))(
   "the binary the build compiled, which a consumer runs, runs only the tests a change affects",
   async () => {

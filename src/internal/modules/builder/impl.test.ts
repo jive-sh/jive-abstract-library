@@ -387,3 +387,112 @@ describe("copying jive.library.copy into the base package", () => {
     expect(readdirSync(join(root, "dist", "base", "dist"))).toEqual(["index.js"]);
   });
 });
+
+describe("incremental build artifact reuse", () => {
+  const runTrackedBuild = async (input: {
+    readonly root: string;
+    readonly manifest: PackageJson;
+    readonly counters: { tsc: number; compile: number };
+  }) =>
+    Effect.runPromise(
+      pipe(
+        effunct(function* () {
+          return yield* (yield* libraryModules.Builder).build({ localOnly: true });
+        })(),
+        Effect.result,
+        Effect.provide(
+          pipe(
+            BuilderImpl.Layer,
+            Layer.provideMerge(
+              Layer.mergeAll(
+                GitImpl.mockLayer({
+                  *getRemoteOrigin() {
+                    return Option.none();
+                  },
+                }),
+                PackageImpl.mockLayer({
+                  *load() {
+                    return input.manifest;
+                  },
+                }),
+                DaemonImpl.mockLayer({
+                  *discoverNames() {
+                    return input.manifest.jive.library.daemons;
+                  },
+                }),
+                OSPlatformImpl.mockLayer({
+                  *getCurrentDirectory() {
+                    return input.root;
+                  },
+                  *getCurrentPlatform() {
+                    return { os: "linux", cpu: "x64" };
+                  },
+                  *getExecutablePath() {
+                    return process.execPath;
+                  },
+                  *spawnProcess({ args }: SpawnProcessInput) {
+                    const maybeOutDir = Arr.get(args, args.indexOf("--outDir") + 1);
+                    if (args.includes("--outDir") && Option.isSome(maybeOutDir)) {
+                      input.counters.tsc += 1;
+                      mkdirSync(maybeOutDir.value, { recursive: true });
+                      writeFileSync(join(maybeOutDir.value, "index.js"), "export const answer = 42;\n");
+                    }
+                    return { exitCode: 0, stdout: "not the protocol", stderr: "" };
+                  },
+                  *compileExecutable({ outfile }: CompileExecutableInput) {
+                    input.counters.compile += 1;
+                    writeFileSync(outfile, "binary-bytes");
+                  },
+                }),
+              ),
+            ),
+            Layer.provideMerge(BunFileSystem.layer),
+          ),
+        ),
+      ),
+    );
+
+  test("skips recompilation when inputs are unchanged or only package.json version bumps without source importing package.json", async () => {
+    const root = mkdtempSync(join(scratch, "incremental-build-"));
+    mkdirSync(join(root, "src", "entrypoints"), { recursive: true });
+    writeFileSync(join(root, "src", "index.ts"), "export const answer = 42;\n");
+    writeFileSync(join(root, "src", "entrypoints", "tool.ts"), "console.log('tool');\n");
+    writeFileSync(join(root, "README.md"), "# v1\n");
+
+    const counters = { tsc: 0, compile: 0 };
+    const manifestV1 = manifestWith({ fields: { version: "1.0.0" }, library: { daemons: [], copy: ["README.md"] } });
+    expect(Result.isSuccess(await runTrackedBuild({ root, manifest: manifestV1, counters }))).toBe(true);
+    expect(counters).toEqual({ tsc: 1, compile: 1 });
+
+    // Second build with identical inputs reuses compiled artifacts without calling tsc or compileExecutable.
+    expect(Result.isSuccess(await runTrackedBuild({ root, manifest: manifestV1, counters }))).toBe(true);
+    expect(counters).toEqual({ tsc: 1, compile: 1 });
+
+    // Version-only bump (no src file imports package.json) skips compilation and updates manifests.
+    const manifestV2 = manifestWith({ fields: { version: "1.1.0" }, library: { daemons: [], copy: ["README.md"] } });
+    expect(Result.isSuccess(await runTrackedBuild({ root, manifest: manifestV2, counters }))).toBe(true);
+    expect(counters).toEqual({ tsc: 1, compile: 1 });
+    expect(readFileSync(join(root, "dist", "base", "package.json"), "utf8")).toContain('"version": "1.1.0-local"');
+    expect(readFileSync(join(root, "dist", "linux-x64", "package.json"), "utf8")).toContain('"version": "1.1.0-local-linux-x64"');
+
+    // Editing a source file invalidates compileHash and triggers a full rebuild.
+    writeFileSync(join(root, "src", "index.ts"), "export const answer = 43;\n");
+    expect(Result.isSuccess(await runTrackedBuild({ root, manifest: manifestV2, counters }))).toBe(true);
+    expect(counters).toEqual({ tsc: 2, compile: 2 });
+  });
+
+  test("recompiles on a package.json version bump when a source file imports package.json", async () => {
+    const root = mkdtempSync(join(scratch, "incremental-build-pkg-import-"));
+    mkdirSync(join(root, "src", "entrypoints"), { recursive: true });
+    writeFileSync(join(root, "src", "entrypoints", "cli.ts"), 'import { version } from "../../package.json";\nconsole.log(version);\n');
+
+    const counters = { tsc: 0, compile: 0 };
+    const manifestV1 = manifestWith({ fields: { version: "1.0.0" }, library: { daemons: [], copy: [] } });
+    expect(Result.isSuccess(await runTrackedBuild({ root, manifest: manifestV1, counters }))).toBe(true);
+    expect(counters).toEqual({ tsc: 0, compile: 1 });
+
+    const manifestV2 = manifestWith({ fields: { version: "1.1.0" }, library: { daemons: [], copy: [] } });
+    expect(Result.isSuccess(await runTrackedBuild({ root, manifest: manifestV2, counters }))).toBe(true);
+    expect(counters).toEqual({ tsc: 0, compile: 2 });
+  });
+});

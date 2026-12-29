@@ -32,4 +32,9 @@ export interface IGit {
    * checkout) fetches it from origin first.
    */
   listFilesChangedSince(commit: string): EffectGen<ChangesSince, string>;
+  /**
+   * The UTF-8 contents of `path` (`/`-separated path from the current directory) at `commit`, or `None` when `path`
+   * did not exist (or was not a regular file blob) at `commit`. Fails if git cannot read `commit`.
+   */
+  readFileAtCommit(input: { readonly commit: string; readonly path: string }): EffectGen<Option.Option<string>, string>;
 }

@@ -34,6 +34,10 @@ interface Release {
   readonly build: string;
   /** A package (`base` or a platform) whose publish fails, as a run cancelled or failing there would stop. */
   readonly maybeFailingPublish: Option.Option<string>;
+  /** Real-time delay per `Npm.publish` call, to expose any overlapping concurrent publishes. */
+  readonly publishDelayMs: number;
+  /** Whether the registry already knows the package name before the first publish. */
+  readonly packageExistsInitially: boolean;
 }
 const AT_ONCE = { "darwin-arm64": 0, "linux-x64": 0 };
 const built = (): Release => ({
@@ -42,6 +46,8 @@ const built = (): Release => ({
   registry: new Map(),
   build: "a",
   maybeFailingPublish: Option.none(),
+  publishDelayMs: 0,
+  packageExistsInitially: true,
 });
 /** A registry that already lists the specs, with contents from another build. */
 const registryListing = (...specs: ReadonlyArray<string>) => new Map(specs.map((spec) => [spec, "sha512-another-build"]));
@@ -62,6 +68,9 @@ function release(input: Release) {
   for (const platform of PLATFORMS) write(platform, { name: `${PKG}-${platform}`, version: `1.0.0-local-${platform}` });
 
   const events: string[] = [];
+  const publishOrder: string[] = [];
+  let inFlightPublishes = 0;
+  let maxInFlightPublishes = 0;
   const registries: Array<Option.Option<string>> = [];
   const checks = new Map<string, number>();
   const listed = input.registry;
@@ -79,12 +88,20 @@ function release(input: Release) {
     *publish({ tarballPath }: { tarballPath: string }) {
       const label = basename(tarballPath, ".tgz");
       events.push(`publish ${label}`);
+      inFlightPublishes += 1;
+      maxInFlightPublishes = Math.max(maxInFlightPublishes, inFlightPublishes);
+      publishOrder.push(`start ${label}`);
+      if (input.publishDelayMs > 0) {
+        yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, input.publishDelayMs)));
+      }
+      publishOrder.push(`finish ${label}`);
+      inFlightPublishes -= 1;
       if (Option.contains(input.maybeFailingPublish, label)) return yield* Effect.fail(`npm publish failed for ${tarballPath} with exit code 1`);
       const { spec, integrity } = Option.getOrThrow(Option.fromUndefinedOr(packed.get(tarballPath)));
       listed.set(spec, integrity);
     },
     *packageExists() {
-      return true;
+      return input.packageExistsInitially || listed.size > 0;
     },
     *versionExists({ spec }: { spec: string }) {
       return listed.has(spec);
@@ -118,6 +135,8 @@ function release(input: Release) {
   return {
     dir,
     events,
+    publishOrder,
+    maxInFlightPublishes: () => maxInFlightPublishes,
     registries,
     listed,
     layer: pipe(DeployerImpl.Layer, Layer.provideMerge(npm), Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer)),
@@ -228,6 +247,26 @@ describe("publishing a release", () => {
         ],
       },
     ]);
+  });
+
+  test("publishes platform packages sequentially so npm never receives concurrent publishes for the same package", async () => {
+    const fixture = release({ ...built(), publishDelayMs: 20 });
+    const { result, logs } = await deploy(fixture);
+    expect(Result.isSuccess(result)).toBe(true);
+    expect(fixture.maxInFlightPublishes()).toBe(1);
+    expect(fixture.publishOrder).toEqual(["start darwin-arm64", "finish darwin-arm64", "start linux-x64", "finish linux-x64", "start base", "finish base"]);
+    expect(logs).toContain("Publishing 2 platform package(s) sequentially");
+  });
+
+  test("waits for a brand-new package to become visible after the first platform publish, then publishes remaining platforms sequentially", async () => {
+    const fixture = release({ ...built(), packageExistsInitially: false, publishDelayMs: 20 });
+    const { result, logs } = await deploy(fixture);
+    expect(Result.isSuccess(result)).toBe(true);
+    expect(fixture.maxInFlightPublishes()).toBe(1);
+    expect(fixture.publishOrder).toEqual(["start darwin-arm64", "finish darwin-arm64", "start linux-x64", "finish linux-x64", "start base", "finish base"]);
+    expect(logs).toContain(`${PKG} does not exist on the registry yet, so darwin-arm64 publishes first to create it`);
+    expect(logs).toContain(`Registry shows ${PKG} (check 1)`);
+    expect(logs).toContain("Publishing 1 platform package(s) sequentially");
   });
 
   test("checks the registry the package publishes to", async () => {

@@ -331,20 +331,31 @@ describe("CI command telemetry unit helpers", () => {
     });
   });
 
-  test("checkEnvironment strips OIDC request credentials, GITHUB_TOKEN, and step timings file", () => {
-    const keys = ["GITHUB_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", CI_STEP_TIMINGS_ENV] as const;
+  test("checkEnvironment strips OIDC request credentials, GITHUB_TOKEN, and telemetry session vars, and disables CI telemetry", () => {
+    const strippedKeys = [
+      "GITHUB_TOKEN",
+      "ACTIONS_ID_TOKEN_REQUEST_URL",
+      "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+      CI_STEP_TIMINGS_ENV,
+      CI_TELEMETRY_ACTIVE_ENV,
+    ] as const;
+    const allKeys = [...strippedKeys, CI_TELEMETRY_DISABLED_ENV] as const;
     const saved = new Map<string, Option.Option<string>>();
-    for (const key of keys) {
+    for (const key of allKeys) {
       saved.set(key, Option.fromUndefinedOr(process.env[key]));
+    }
+    for (const key of strippedKeys) {
       process.env[key] = `test-value-${key}`;
     }
+    process.env[CI_TELEMETRY_DISABLED_ENV] = "0";
     try {
       const checked = checkEnvironment();
-      for (const key of keys) {
+      for (const key of strippedKeys) {
         expect(key in checked).toBe(false);
       }
+      expect(Rec.get(checked, CI_TELEMETRY_DISABLED_ENV)).toEqual(Option.some("1"));
     } finally {
-      for (const key of keys) {
+      for (const key of allKeys) {
         const maybePrev = Option.flatten(Option.fromUndefinedOr(saved.get(key)));
         if (Option.isSome(maybePrev)) {
           process.env[key] = maybePrev.value;

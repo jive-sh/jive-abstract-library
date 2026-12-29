@@ -387,6 +387,40 @@ test("runs the tests without the token it reads the run history with", async () 
   expect(output).toContain("Ran 3 tests across 3 files.");
 }, 60_000);
 
+test("isolates bun test subprocesses from OIDC credentials and disables CI telemetry", async () => {
+  const { dir } = makePackage();
+  maybeLastPassedCommit = Option.none();
+  writeFileSync(
+    join(dir, "src", "telemetry-env.test.ts"),
+    [
+      'import { expect, test } from "bun:test";',
+      'import { Option } from "effect";',
+      "",
+      'test("has no OIDC or telemetry session vars and disables CI telemetry", () => {',
+      '  expect(Object.keys(process.env)).not.toContain("GITHUB_TOKEN");',
+      '  expect(Object.keys(process.env)).not.toContain("ACTIONS_ID_TOKEN_REQUEST_URL");',
+      '  expect(Object.keys(process.env)).not.toContain("ACTIONS_ID_TOKEN_REQUEST_TOKEN");',
+      '  expect(Object.keys(process.env)).not.toContain("JIVE_CI_STEP_TIMINGS_FILE");',
+      '  expect(Object.keys(process.env)).not.toContain("JIVE_CI_TELEMETRY_ACTIVE");',
+      '  expect(Option.fromUndefinedOr(process.env["JIVE_CI_TELEMETRY_DISABLED"])).toEqual(Option.some("1"));',
+      "});",
+      "",
+    ].join("\n"),
+  );
+  const { output, exitCode } = await audit(
+    { dir, launch: FROM_SOURCE },
+    {
+      ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.actions.githubusercontent.com/test",
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-test-token",
+      JIVE_CI_STEP_TIMINGS_FILE: "/tmp/test-timings.jsonl",
+      JIVE_CI_TELEMETRY_ACTIVE: "1",
+      JIVE_CI_TELEMETRY_DISABLED: "0",
+    },
+  );
+  expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+  expect(output).toContain("Ran 3 tests across 3 files.");
+}, 60_000);
+
 test("fails when every test runs and one fails", async () => {
   const { dir } = makePackage();
   maybeLastPassedCommit = Option.none();

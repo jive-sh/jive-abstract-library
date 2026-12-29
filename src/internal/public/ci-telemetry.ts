@@ -14,16 +14,14 @@ import { Array as Arr, Cause, Effect, Exit, Option, Record as Rec, Schema, pipe 
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { CI_TELEMETRY_ACTIVE_ENV, CI_TELEMETRY_DISABLED_ENV } from "../common/constants";
 import { currentEnvironment } from "../common/environment";
 import { CI_STEP_TIMINGS_ENV, type CiStepOutcome } from "./ci-step-timing";
 
+export { CI_TELEMETRY_ACTIVE_ENV, CI_TELEMETRY_DISABLED_ENV };
 export const TELEMETRY_NAMESPACE = "cicd";
 export const TELEMETRY_RESOURCE_TARGET = "observability.metric";
 export const TELEMETRY_ACTION = "ingestBatch";
-/** Set by the outermost abstraction hook so delegated `runLibraryHook` child processes do not double-emit. */
-export const CI_TELEMETRY_ACTIVE_ENV = "JIVE_CI_TELEMETRY_ACTIVE";
-/** Set to `"1"` or `"true"` to opt out of CI command telemetry emission. */
-export const CI_TELEMETRY_DISABLED_ENV = "JIVE_CI_TELEMETRY_DISABLED";
 export const DEFAULT_CI_TELEMETRY_TIMEOUT_MS = 15_000;
 export const UNKNOWN_ABSTRACTION = "unknown";
 

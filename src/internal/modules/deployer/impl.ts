@@ -111,7 +111,7 @@ export class DeployerImpl
   }
 
   /**
-   * A release publishes the platform packages together first: the base package's optional
+   * A release publishes the platform packages first, sequentially: the base package's optional
    * dependencies name their exact versions, so none of them may be missing once the base is
    * installable. npm accepts a publish minutes before it serves it, and serves a small base package
    * sooner than large platform packages, so the base is published only once every platform package
@@ -166,29 +166,26 @@ export class DeployerImpl
 
     const unpublished = yield* this.platformPackagesToPublish({ name, registry: maybeRegistry, platformPackages: packed.platformPackages });
 
-    // Platform packages publish under the base package's own name, told apart by version. The first
-    // publish of a new name is a create, and the registry refuses concurrent creates of one name
-    // (403 "too similar to existing package", 409 "Failed to save packument"). So when the package does
-    // not exist yet, one platform goes first and alone; once the registry shows it, the rest go in parallel.
+    // Platform packages publish under the base package's own name, told apart by version. Publishing
+    // multiple tarballs to the same package name concurrently triggers npm packument staging races
+    // (409 "Cannot publish over previously staged version"), so they publish sequentially. When the
+    // package does not exist yet, the first publish creates it and we wait until the registry shows it
+    // before publishing the remaining platforms.
     if (Arr.isReadonlyArrayNonEmpty(unpublished)) {
       const [first, ...rest] = unpublished;
-      let parallel: ReadonlyArray<PackedPlatformPackage> = unpublished;
       const exists = yield* this.dependencies.Npm.packageExists(name);
-      yield* Effect.log(
-        exists
-          ? `${name} exists on the registry, so every platform publishes in parallel`
-          : `${name} does not exist on the registry yet, so ${first.platform} publishes alone first to create it`,
-      );
       if (!exists) {
+        yield* Effect.log(`${name} does not exist on the registry yet, so ${first.platform} publishes first to create it`);
         yield* this.publishOne(first.platform, first.tarball.path, first.distTag);
         yield* this.waitUntilVisible(name);
-        parallel = rest;
       }
-      yield* Effect.log(`Publishing ${parallel.length} platform packages in parallel`);
-      yield* Effect.all(
-        parallel.map((p) => effunct(this.publishOne.bind(this))(p.platform, p.tarball.path, p.distTag)),
-        { concurrency: "unbounded" },
-      );
+      const remaining = exists ? unpublished : rest;
+      if (remaining.length > 0) {
+        yield* Effect.log(`Publishing ${remaining.length} platform package(s) sequentially`);
+        for (const p of remaining) {
+          yield* this.publishOne(p.platform, p.tarball.path, p.distTag);
+        }
+      }
     }
 
     if (platformPackages.length > 0) {
@@ -346,7 +343,7 @@ export class DeployerImpl
     );
   }
 
-  /** Polls until the registry reports the package, so the parallel publishes that follow are updates. */
+  /** Polls until the registry reports the package, so the publishes that follow are updates. */
   private *waitUntilVisible(name: string): EffectGen<void, string> {
     for (let attempt = 1; attempt <= 20; attempt++) {
       if (yield* this.dependencies.Npm.packageExists(name)) {

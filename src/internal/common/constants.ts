@@ -1,6 +1,10 @@
 export const BASE_PACKAGE_TAG = "latest";
 export const BIN_DIR = "bin";
 export const BUNFIG_FILE = "bunfig.toml";
+/** Set by the outermost abstraction hook so delegated `runLibraryHook` child processes do not double-emit. */
+export const CI_TELEMETRY_ACTIVE_ENV = "JIVE_CI_TELEMETRY_ACTIVE";
+/** Set to `"1"` or `"true"` to opt out of CI command telemetry emission. */
+export const CI_TELEMETRY_DISABLED_ENV = "JIVE_CI_TELEMETRY_DISABLED";
 export const CLI_CMD_NAME = "jive-library";
 /** What a built package's "bin" names: a launcher per command, which starts its program in `BIN_DIR` (`postinstall.cjs`). */
 export const COMMANDS_DIR = "commands";

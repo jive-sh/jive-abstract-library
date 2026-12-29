@@ -18,6 +18,9 @@
  *
  * Effect isn't there to run on, so what may be absent is written in plain JavaScript: a default for a key package.json may
  * leave out, an empty list, or an object whose first field says which case it is. Nothing here is null or undefined.
+ *
+ * Everything it prints goes to stderr, never stdout: a command's first run (`bun x`, which skips postinstall) runs it in
+ * front of the command, and whoever started the command may be parsing that command's stdout.
  */
 const { spawnSync } = require("child_process");
 const {
@@ -778,7 +781,7 @@ function removeDaemonLogs(record) {
 }
 
 function removeRegistration(record, reason) {
-  console.log(`Removing daemon ${record.id} (${reason})`);
+  console.error(`Removing daemon ${record.id} (${reason})`);
   if (record.unregister.length > 0) {
     run(record.unregister, false);
   }
@@ -899,13 +902,13 @@ function registerDaemons(pkg, repairOnly) {
   pruneRemovedDaemons(pkg, currentIds);
   pruneStaleLogsForPackage(pkg, currentIds);
   if (skip.skipped) {
-    if (pkg.daemons.length > 0) console.log(`${skip.why}: not registering ${pkg.daemons.join(", ")}`);
+    if (pkg.daemons.length > 0) console.error(`${skip.why}: not registering ${pkg.daemons.join(", ")}`);
     return;
   }
   if (names.length === 0) return;
 
   if (!Object.keys(DAEMON_REGISTRARS).includes(process.platform)) {
-    console.log(`No daemon support for ${process.platform}: ${names.join(", ")} will not start automatically`);
+    console.error(`No daemon support for ${process.platform}: ${names.join(", ")} will not start automatically`);
     return;
   }
   const registrar = DAEMON_REGISTRARS[process.platform];
@@ -928,7 +931,7 @@ function registerDaemons(pkg, repairOnly) {
     // that happens only when what it would run has changed; otherwise the daemon is left as it is, and only started if
     // it is not running. The record is left as it is too, since it still describes the running daemon.
     if (registrationIsCurrent({ previous, registration, executableDigest })) {
-      console.log(`Keeping daemon ${id} (${name} from ${pkg.name}): its unit file and executable are unchanged`);
+      console.error(`Keeping daemon ${id} (${name} from ${pkg.name}): its unit file and executable are unchanged`);
       rotateLogFile({ logPath, maxBytes: DAEMON_LOG_MAX_BYTES, maxFiles: DAEMON_LOG_MAX_FILES });
       if (!registration.keepRunning()) {
         console.error(`  ${id} is registered but could not be started; it will start at your next login`);
@@ -937,7 +940,7 @@ function registerDaemons(pkg, repairOnly) {
     }
 
     if (previous.state === "unreadable") console.error(`Replacing ${path}, which could not be read: ${previous.reason}`);
-    console.log(`${previous.state === "read" ? "Replacing existing" : "Creating"} daemon ${id}` + ` (${name} from ${pkg.name}) in ${workingDirectory}`);
+    console.error(`${previous.state === "read" ? "Replacing existing" : "Creating"} daemon ${id}` + ` (${name} from ${pkg.name}) in ${workingDirectory}`);
 
     rotateLogFile({ logPath, maxBytes: DAEMON_LOG_MAX_BYTES, maxFiles: DAEMON_LOG_MAX_FILES });
 

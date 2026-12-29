@@ -106,6 +106,12 @@ const DaemonRecord = Schema.Struct({
   unregister: Schema.Array(Schema.String),
 });
 const readRecord = (path: string) => Schema.decodeUnknownSync(Schema.fromJsonString(DaemonRecord))(readFileSync(path, "utf8"));
+/** What an install that registers a daemon for the first time prints, on stderr. */
+const creating = (record: typeof DaemonRecord.Type) =>
+  `Creating daemon ${record.id} (${record.name} from ${record.packageName}) in ${record.workingDirectory}\n`;
+/** What an install that finds a daemon's registration current prints, on stderr. */
+const keeping = (record: typeof DaemonRecord.Type) =>
+  `Keeping daemon ${record.id} (${record.name} from ${record.packageName}): its unit file and executable are unchanged\n`;
 
 function only<A>(items: ReadonlyArray<A>): A {
   expect(items).toHaveLength(1);
@@ -285,9 +291,10 @@ describe.skipIf(Option.isNone(maybeServiceManager))("postinstall.cjs", () => {
     const { home, env, calls, records, serviceManagerCalls } = scratchHome();
     const result = run({ ...HERE, cmd: ["node", installScript], env });
 
-    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: "" });
+    expect({ status: result.status, stdout: result.stdout }).toEqual({ status: 0, stdout: "" });
     expect(calls()).toEqual([`other ${SET_UP_MISSING_COMPLETION_FLAG}`]);
     const record = readRecord(only(records()));
+    expect(result.stderr).toBe(creating(record));
     expect(record).toMatchObject({
       name: "demo-daemon",
       packageName: PKG,
@@ -344,8 +351,8 @@ describe.skipIf(Option.isNone(maybeServiceManager))("postinstall.cjs", () => {
     const runs = ["Creating", "Keeping"].map((does) => ({ does, result: run({ ...HERE, cmd: ["node", installScript], env }) }));
 
     for (const { does, result } of runs) {
-      expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: "" });
-      expect(result.stdout).toContain(`${does} daemon ${DAEMON_ID_PREFIX}.test.demo.demo-daemon.`);
+      expect({ status: result.status, stdout: result.stdout }).toEqual({ status: 0, stdout: "" });
+      expect(result.stderr).toStartWith(`${does} daemon ${DAEMON_ID_PREFIX}.test.demo.demo-daemon.`);
     }
     expect(existsSync(installScript)).toBe(true);
     expect(run({ ...HERE, cmd: [launcher("demo"), "hello"] }).stdout.trim()).toBe(`${reported} hello`);
@@ -375,8 +382,8 @@ describe.skipIf(Option.isNone(maybeServiceManager))("postinstall.cjs", () => {
     writeFileSync(`${record.logPath}.1`, "rotated\n");
 
     const repair = run({ ...HERE, cmd: ["node", installScript, REPAIR_ONLY_FLAG], env });
-    expect(repair.status).toBe(0);
-    expect(repair.stdout).toContain(`${REPAIR_ONLY_FLAG} was passed: not registering demo-daemon`);
+    expect({ status: repair.status, stdout: repair.stdout }).toEqual({ status: 0, stdout: "" });
+    expect(repair.stderr).toBe(`Removing daemon ${record.id} (superseded by a new id)\n${REPAIR_ONLY_FLAG} was passed: not registering demo-daemon\n`);
     expect(records()).toEqual([]);
     expect(existsSync(record.logPath)).toBe(false);
     expect(existsSync(`${record.logPath}.1`)).toBe(false);
@@ -389,8 +396,7 @@ describe.skipIf(Option.isNone(maybeServiceManager))("postinstall.cjs", () => {
     const { installScript, binary, program } = install({ ...PLAIN, daemons: ["demo-daemon"] });
     const { env, records, serviceManagerCalls } = scratchHome();
     const result = run({ ...HERE, cmd: ["node", installScript], env: { ...env, CI: "true" } });
-    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: "" });
-    expect(result.stdout).toBe("CI is set: not registering demo-daemon\n");
+    expect(result).toEqual({ status: 0, stdout: "", stderr: "CI is set: not registering demo-daemon\n" });
     expect({ records: records(), calls: serviceManagerCalls() }).toEqual({ records: [], calls: [] });
     expect(sameFile(program("demo"), binary(reported))).toBe(true);
   });
@@ -408,7 +414,7 @@ describe.skipIf(Option.isNone(maybeServiceManager))("postinstall.cjs", () => {
     const manifest = Schema.decodeUnknownSync(PublishedManifest)(readFileSync(join(base, "package.json"), "utf8"));
     writeFileSync(join(base, "package.json"), JSON.stringify({ ...manifest, jive: { daemons: [], completionCommands: [] } }));
     const upgraded = run({ ...HERE, cmd: ["node", installScript], env });
-    expect(upgraded.stdout).toBe(`Removing daemon ${record.id} (no longer part of ${PKG})\n`);
+    expect(upgraded).toEqual({ status: 0, stdout: "", stderr: `Removing daemon ${record.id} (no longer part of ${PKG})\n` });
     expect({ records: records(), unitFileLeft: existsSync(unitFile) }).toEqual({ records: [anothers], unitFileLeft: false });
   });
 
@@ -421,9 +427,9 @@ describe.skipIf(Option.isNone(maybeServiceManager))("postinstall.cjs", () => {
     for (const path of [recordPath, unreadable]) writeFileSync(path, "{ not json");
 
     const second = run({ ...HERE, cmd: ["node", installScript], env });
-    expect(second.status).toBe(0);
+    expect({ status: second.status, stdout: second.stdout }).toEqual({ status: 0, stdout: "" });
     expect(second.stderr).toStartWith(`Replacing ${recordPath}, which could not be read: `);
-    expect(second.stdout).toContain(`Creating daemon ${DAEMON_ID_PREFIX}.test.demo.demo-daemon.`);
+    expect(second.stderr).toContain(`\nCreating daemon ${DAEMON_ID_PREFIX}.test.demo.demo-daemon.`);
     expect(readRecord(recordPath).name).toBe("demo-daemon");
     expect(readFileSync(unreadable, "utf8")).toBe("{ not json");
   });
@@ -435,14 +441,24 @@ describe.skipIf(Option.isNone(maybeServiceManager))("a command's first run, when
     const { env, calls, records } = scratchHome();
     const result = run({ ...HERE, cmd: ["node", launcher("other"), "hello"], env });
 
-    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: "" });
-    // The command's own stdout reaches the caller; what completion setup printed does not.
-    expect(result.stdout).toEndWith(`\n${reported} hello\n`);
+    // Only the command's own stdout reaches the caller; what setting up printed, completion setup's included, does not.
+    expect({ status: result.status, stdout: result.stdout }).toEqual({ status: 0, stdout: `${reported} hello\n` });
     expect(calls()).toEqual([`demo ${SET_UP_MISSING_COMPLETION_FLAG}`, "other hello"]);
     for (const command of ["demo", "other", "demo-daemon"]) {
       expect(sameFile(program(command), binary(reported))).toBe(true);
     }
-    expect(records()).toHaveLength(1);
+    expect(result.stderr).toBe(creating(readRecord(only(records()))));
+  });
+
+  /** What `bun x <package>` does on a build agent: Bun skips postinstall, so the command's first run sets the package up. */
+  test("in CI, leaves the command's stdout to the command alone", () => {
+    const { launcher, binary, program } = install({ ...PLAIN, completionCommands: ["demo"], daemons: ["demo-daemon"] });
+    const { env, records, serviceManagerCalls } = scratchHome();
+    const result = run({ ...HERE, cmd: ["node", launcher("demo"), "hello"], env: { ...env, CI: "true" } });
+
+    expect(result).toEqual({ status: 0, stdout: `${reported} hello\n`, stderr: "CI is set: not registering demo-daemon\n" });
+    expect({ records: records(), calls: serviceManagerCalls() }).toEqual({ records: [], calls: [] });
+    expect(sameFile(program("demo"), binary(reported))).toBe(true);
   });
 
   test("changes how the launcher begins, for one that a start already on its way through Node.js can read too", () => {
@@ -463,12 +479,13 @@ describe.skipIf(Option.isNone(maybeServiceManager))("a command's first run, when
       Arr.makeBy(24, async (index) => {
         const child = Bun.spawn([launcher(index % 2 === 0 ? "demo" : "other"), String(index)], { ...HERE, env, stdout: "pipe", stderr: "pipe" });
         const [status, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
-        return { status, last: stdout.trimEnd().split("\n").slice(-1), stderr };
+        return { status, stdout, stderr };
       }),
     );
-    expect(starts).toEqual(Arr.makeBy(24, (index) => ({ status: 0, last: [`${reported} ${index}`], stderr: "" })));
+    expect(starts.map(({ status, stdout }) => ({ status, stdout }))).toEqual(Arr.makeBy(24, (index) => ({ status: 0, stdout: `${reported} ${index}\n` })));
     expect(calls().filter((call) => call.includes(SET_UP_MISSING_COMPLETION_FLAG))).toHaveLength(1);
-    expect(records()).toHaveLength(1);
+    // The one start that set the package up says so; the others print nothing of their own.
+    expect(starts.map(({ stderr }) => stderr).filter((stderr) => stderr !== "")).toEqual([creating(readRecord(only(records())))]);
     expect(serviceManagerCalls().filter((call) => /bootstrap|restart/.test(call))).toHaveLength(1);
   });
 
@@ -687,8 +704,8 @@ describe.skipIf(process.platform === "win32").each([
     const machine = serviceManagerHome({ platform });
     const runInstall = () => run({ ...HERE, cmd: [machine.node, pkg.installScript], env: machine.env });
     const first = runInstall();
-    expect({ status: first.status, stderr: first.stderr }).toEqual({ status: 0, stderr: "" });
     const record = machine.record();
+    expect(first).toEqual({ status: 0, stdout: "", stderr: creating(record) });
     expect(machine.events()).toEqual([`start ${record.unit}`]);
     return { pkg, machine, runInstall, record };
   };
@@ -704,8 +721,11 @@ describe.skipIf(process.platform === "win32").each([
     writeFileSync(manifestPath, JSON.stringify({ ...manifest, jive: { daemons: [], completionCommands: [] } }));
     replaceCommand({ home: machine.home, command: platform === "darwin" ? "launchctl" : "systemctl", script: "echo refused >&2; exit 1" });
 
-    const { status, stderr } = runInstall();
-    expect({ status, stderr }).toEqual({ status: 0, stderr: `  ${record.unregister.join(" ")} failed: refused\n` });
+    expect(runInstall()).toEqual({
+      status: 0,
+      stdout: "",
+      stderr: `Removing daemon ${record.id} (no longer part of ${PKG})\n  ${record.unregister.join(" ")} failed: refused\n`,
+    });
     expect(recordsIn(machine.home)).toEqual([]);
   });
 
@@ -723,8 +743,7 @@ describe.skipIf(process.platform === "win32").each([
     const { machine, runInstall, record } = installed();
     const second = runInstall();
 
-    expect({ status: second.status, stderr: second.stderr }).toEqual({ status: 0, stderr: "" });
-    expect(second.stdout).toContain(`Keeping daemon ${record.id} (demo-daemon from ${PKG}): its unit file and executable are unchanged`);
+    expect(second).toEqual({ status: 0, stdout: "", stderr: keeping(record) });
     expect(machine.events()).toEqual([`start ${record.unit}`]);
     expect(machine.record()).toEqual(record);
   });
@@ -734,8 +753,8 @@ describe.skipIf(process.platform === "win32").each([
     replaceFile({ path: pkg.binary(reported), contents: "#!/bin/sh\necho upgraded\n" });
     const second = runInstall();
 
-    expect({ status: second.status, stderr: second.stderr }).toEqual({ status: 0, stderr: "" });
-    expect(second.stdout).toContain(`Replacing existing daemon ${record.id}`);
+    expect({ status: second.status, stdout: second.stdout }).toEqual({ status: 0, stdout: "" });
+    expect(second.stderr).toBe(`Replacing existing daemon ${record.id} (demo-daemon from ${PKG}) in ${record.workingDirectory}\n`);
     expect(machine.events()).toEqual([`start ${record.unit}`, `stop ${record.unit}`, `start ${record.unit}`]);
     expect(machine.record().executableDigest).not.toBe(record.executableDigest);
     expect(sameFile(pkg.program("demo-daemon"), pkg.binary(reported))).toBe(true);
@@ -748,7 +767,11 @@ describe.skipIf(process.platform === "win32").each([
     writeFileSync(unitFile, `${rendered}\n# changed\n`);
     const second = runInstall();
 
-    expect({ status: second.status, stderr: second.stderr }).toEqual({ status: 0, stderr: "" });
+    expect(second).toEqual({
+      status: 0,
+      stdout: "",
+      stderr: `Replacing existing daemon ${record.id} (demo-daemon from ${PKG}) in ${record.workingDirectory}\n`,
+    });
     expect(machine.events()).toEqual([`start ${record.unit}`, `stop ${record.unit}`, `start ${record.unit}`]);
     expect(readFileSync(unitFile, "utf8")).toBe(rendered);
   });
@@ -758,7 +781,7 @@ describe.skipIf(process.platform === "win32").each([
     machine.unload(record.unit);
     const second = runInstall();
 
-    expect({ status: second.status, stderr: second.stderr }).toEqual({ status: 0, stderr: "" });
+    expect(second).toEqual({ status: 0, stdout: "", stderr: keeping(record) });
     expect(machine.events()).toEqual([`start ${record.unit}`, `start ${record.unit}`]);
   });
 
@@ -826,7 +849,11 @@ describe.skipIf(process.platform === "win32").each([
     }
 
     // Reinstall prunes both the deleted copy's registration+logs and the already-orphaned logs for this package.
-    expect(runInstall()).toMatchObject({ status: 0, stderr: "" });
+    expect(runInstall()).toEqual({
+      status: 0,
+      stdout: "",
+      stderr: `Removing daemon ${replacedId} (${deletedPackageDir} is gone)\n${keeping(record)}`,
+    });
     expect(readdirSync(logDirectory).sort()).toEqual([
       "jive-daemon.restart-20261210.log",
       `${record.id}.log`,
@@ -839,7 +866,7 @@ describe.skipIf(process.platform === "win32").each([
     const manifestPath = join(pkg.base, "package.json");
     const manifest = Schema.decodeUnknownSync(PublishedManifest)(readFileSync(manifestPath, "utf8"));
     writeFileSync(manifestPath, JSON.stringify({ ...manifest, jive: { daemons: [], completionCommands: [] } }));
-    expect(runInstall()).toMatchObject({ status: 0, stderr: "" });
+    expect(runInstall()).toEqual({ status: 0, stdout: "", stderr: `Removing daemon ${record.id} (no longer part of ${PKG})\n` });
     expect(readdirSync(logDirectory).sort()).toEqual(["jive-daemon.restart-20261210.log", `${otherPkgId}.log`, "upgrades"]);
   });
 
@@ -848,8 +875,7 @@ describe.skipIf(process.platform === "win32").each([
     writeFileSync(record.logPath, Buffer.alloc(DAEMON_LOG_MAX_BYTES + 128, "a"));
     const inodeBefore = statSync(record.logPath).ino;
 
-    const second = runInstall();
-    expect({ status: second.status, stderr: second.stderr }).toEqual({ status: 0, stderr: "" });
+    expect(runInstall()).toEqual({ status: 0, stdout: "", stderr: keeping(record) });
     expect(statSync(record.logPath).ino).toBe(inodeBefore);
     expect(statSync(record.logPath).size).toBe(0);
     expect(statSync(`${record.logPath}.1`).size).toBe(DAEMON_LOG_MAX_BYTES);
@@ -906,8 +932,8 @@ test.skipIf(process.platform === "win32")("says why systemd could not reload its
   const { installScript } = install({ ...PLAIN, daemons: ["demo-daemon"] });
   const machine = serviceManagerHome({ platform: "linux" });
   replaceFile({ path: join(machine.home, "fake-bin", "systemctl"), contents: '#!/bin/sh\ncase "$*" in *daemon-reload*) echo "no bus" >&2; exit 1;; esac\n' });
-  const { status, stderr } = run({ ...HERE, cmd: [machine.node, installScript], env: machine.env });
-  expect({ status, stderr }).toEqual({ status: 0, stderr: "  systemctl --user daemon-reload failed: no bus\n" });
+  const result = run({ ...HERE, cmd: [machine.node, installScript], env: machine.env });
+  expect(result).toEqual({ status: 0, stdout: "", stderr: `${creating(machine.record())}  systemctl --user daemon-reload failed: no bus\n` });
 });
 
 describe.skipIf(Option.isNone(maybeServiceManager))("repairing a half-written daemon record", () => {

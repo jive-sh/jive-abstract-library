@@ -158,7 +158,9 @@ Every field is required: the schema is how an author finds out what can be confi
   So a daemon is stopped and started again only when the unit file the install would write, or the content of the
   executable it runs, differs from what is registered. An upgrade of the package changes the executable, so it
   restarts the daemon on the new version. Any other install leaves a running daemon alone, and starts it only if the
-  service manager no longer runs it.
+  service manager no longer runs it. With `CI` set, the install registers nothing. Everything the install step prints
+  goes to stderr: when the package manager skips it (`bun x`), a command's first run does it, and that command's stdout
+  stays the command's own.
   - **Bounded daemon log rotation**: each daemon logs to `~/.jive/logs/<daemon-id>.log` in append mode across macOS,
     Linux and Windows. Once that file reaches 10 MiB, copy-truncate rotation moves at most the last 10 MiB into
     `<daemon-id>.log.1`, shifts existing backups up to 3 rotated generations (`.log.1` through `.log.3`, capping each

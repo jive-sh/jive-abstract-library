@@ -9,6 +9,7 @@ import { BIN_DIR, BUNFIG_FILE, CLI_CMD_NAME, COMMANDS_DIR, PACKAGE_JSON_FILE, PO
 import { currentEnvironment, environmentVariable } from "../../common/environment";
 import { BUILD_TARGET_ENV_VAR_NAME } from "../../common/pipeline-context";
 import { COMMAND_LAUNCHER_SOURCE, POSTINSTALL_SOURCE } from "../../common/postinstall-script";
+import { TSCONFIG_FILE } from "../../common/typescript";
 import { platformBinaryFile } from "../builder/impl";
 import { BASE_PACKAGE_DIR, PLATFORMS } from "../builder/interface";
 import { OSPlatformImpl } from "../os-platform/impl";
@@ -65,12 +66,17 @@ function layOutBasePackage(targetDir: string, platformId: string): void {
   }
   writeFileSync(join(targetDir, POSTINSTALL_SCRIPT), POSTINSTALL_SOURCE);
   cpSync(join(root, BUNFIG_FILE), join(targetDir, BUNFIG_FILE));
+  cpSync(join(root, TSCONFIG_FILE), join(targetDir, TSCONFIG_FILE));
   writeFileSync(
     join(targetDir, PACKAGE_JSON_FILE),
     JSON.stringify({
       name: LIBRARY,
       version: `${LIBRARY_VERSION}-local`,
       type: "module",
+      exports: {
+        [`./${BUNFIG_FILE}`]: `./${BUNFIG_FILE}`,
+        [`./${TSCONFIG_FILE}`]: `./${TSCONFIG_FILE}`,
+      },
       bin: { [CLI_CMD_NAME]: `./${COMMANDS_DIR}/${CLI_CMD_NAME}` },
       optionalDependencies: { [`${LIBRARY}-${platformId}`]: `${LIBRARY_VERSION}-local-${platformId}` },
       jive: { daemons: [], completionCommands: [CLI_CMD_NAME] },

@@ -2,9 +2,10 @@ import { afterAll, expect, test } from "bun:test";
 import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { Array as Arr, Option, pipe } from "effect";
+import { Array as Arr, Option, Record, pipe } from "effect";
 import { BIN_DIR, BUNFIG_FILE, CLI_CMD_NAME, NODE_MODULES_DIR, OUTDIR, RENOVATE_CONFIG_FILE, RENOVATE_PRESET } from "../../common/constants";
-import { currentEnvironment } from "../../common/environment";
+import { currentEnvironment, environmentVariable } from "../../common/environment";
+import { BUILD_TARGET_ENV_VAR_NAME } from "../../common/pipeline-context";
 import { platformBinaryFile } from "../../modules/builder/impl";
 import { BASE_PACKAGE_DIR, PLATFORMS } from "../../modules/builder/interface";
 
@@ -22,7 +23,8 @@ const maybeCompiled = pipe(
   Option.map((platform) => resolve(PACKAGE_ROOT, OUTDIR, platform.id, platformBinaryFile(platform))),
   Option.filter((binary) => existsSync(binary)),
 );
-if (Option.isNone(maybeCompiled) && "CI" in process.env) {
+const isBaseBuildTarget = Option.exists(environmentVariable(BUILD_TARGET_ENV_VAR_NAME), (target) => target.trim() === BASE_PACKAGE_DIR);
+if (Option.isNone(maybeCompiled) && "CI" in process.env && !isBaseBuildTarget) {
   throw new Error(`${resolve(PACKAGE_ROOT, OUTDIR)} holds no ${CLI_CMD_NAME} for ${process.platform}-${process.arch}: CI runs the build before this test`);
 }
 
@@ -95,7 +97,7 @@ async function audit(input: { readonly dir: string; readonly launch: Launch }, e
     argv0: input.launch.argv0,
     cwd: input.dir,
     env: {
-      ...currentEnvironment(),
+      ...Record.remove(currentEnvironment(), BUILD_TARGET_ENV_VAR_NAME),
       GITHUB_TOKEN: "run-token",
       // tsc otherwise leaves a compile cache in the temporary folder.
       NODE_DISABLE_COMPILE_CACHE: "1",
@@ -528,17 +530,24 @@ test("fails when renovate.json is missing", async () => {
   expect(output).toContain(`✗ ${RENOVATE_CONFIG_FILE} is missing`);
 }, 60_000);
 
-test("on cross-compile JIVE_BUILD_TARGET legs, audit verifies the compiled platform artifact without running host tests or lint", async () => {
+test("on platform JIVE_BUILD_TARGET legs, audit verifies the compiled platform artifact and smoke-tests native binaries", async () => {
+  const hostPlatform = Option.getOrThrow(Arr.findFirst(PLATFORMS, (platform) => platform.os === process.platform && platform.cpu === process.arch));
+  const foreignPlatform = Option.getOrThrow(Arr.findFirst(PLATFORMS, (platform) => platform.id !== hostPlatform.id && platform.os !== "win32"));
+  const foreignBinary = platformBinaryFile(foreignPlatform);
+  const hostBinary = platformBinaryFile(hostPlatform);
+  const validNativeScript = "#!/bin/sh\necho 'Unknown acme-cli command \"multi-call-binary\". Expected one of: demo' >&2\nexit 1\n";
+  const brokenNativeScript = "#!/bin/sh\necho broken >&2\nexit 70\n";
+
   const dir = makePackageOf({
-    // Deliberately missing tsconfig.json and renovate.json: a cross-compile leg verifies only dist/<target>/.
-    "dist/darwin-arm64/package.json": JSON.stringify({
+    // Deliberately missing tsconfig.json and renovate.json: a platform leg verifies only dist/<target>/.
+    [`dist/${foreignPlatform.id}/package.json`]: JSON.stringify({
       name: "acme-cli",
-      version: "1.0.0-local-darwin-arm64",
-      os: ["darwin"],
-      cpu: ["arm64"],
-      files: ["multi-call-binary"],
+      version: `1.0.0-local-${foreignPlatform.id}`,
+      os: [foreignPlatform.os],
+      cpu: [foreignPlatform.cpu],
+      files: [foreignBinary],
     }),
-    "dist/darwin-arm64/multi-call-binary": "binary-bytes",
+    [`dist/${foreignPlatform.id}/${foreignBinary}`]: "binary-bytes",
     "dist/windows-x64/package.json": JSON.stringify({
       name: "acme-cli",
       version: "1.0.0-local-windows-x64",
@@ -547,29 +556,58 @@ test("on cross-compile JIVE_BUILD_TARGET legs, audit verifies the compiled platf
       files: ["multi-call-binary.exe"],
     }),
     "dist/windows-x64/multi-call-binary.exe": "win-binary-bytes",
+    [`dist/${hostPlatform.id}/package.json`]: JSON.stringify({
+      name: "acme-cli",
+      version: `1.0.0-local-${hostPlatform.id}`,
+      os: [hostPlatform.os],
+      cpu: [hostPlatform.cpu],
+      files: [hostBinary],
+    }),
+    [`dist/${hostPlatform.id}/${hostBinary}`]: validNativeScript,
   });
-  chmodSync(join(dir, "dist", "darwin-arm64", "multi-call-binary"), 0o755);
+  chmodSync(join(dir, "dist", foreignPlatform.id, foreignBinary), 0o755);
+  if (process.platform !== "win32") {
+    chmodSync(join(dir, "dist", hostPlatform.id, hostBinary), 0o755);
+  }
 
-  const darwin = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "darwin-arm64" });
-  expect({ exitCode: darwin.exitCode, output: darwin.output }).toMatchObject({ exitCode: 0 });
-  expect(darwin.output).toContain("Verified compiled platform package dist/darwin-arm64 (multi-call-binary, 12 bytes)");
-  expect(darwin.output).not.toContain("Running bun lint");
+  const foreign = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: foreignPlatform.id });
+  expect({ exitCode: foreign.exitCode, output: foreign.output }).toMatchObject({ exitCode: 0 });
+  expect(foreign.output).toContain(`Verified compiled platform package dist/${foreignPlatform.id} (${foreignBinary}, 12 bytes)`);
+  expect(foreign.output).not.toContain("Running bun lint");
 
-  const windows = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "windows-x64" });
-  expect({ exitCode: windows.exitCode, output: windows.output }).toMatchObject({ exitCode: 0 });
-  expect(windows.output).toContain("Verified compiled platform package dist/windows-x64 (multi-call-binary.exe, 16 bytes)");
+  if (process.platform !== "win32") {
+    const windows = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "windows-x64" });
+    expect({ exitCode: windows.exitCode, output: windows.output }).toMatchObject({ exitCode: 0 });
+    expect(windows.output).toContain("Verified compiled platform package dist/windows-x64 (multi-call-binary.exe, 16 bytes)");
+
+    // Native host leg actually executes the binary and passes when dispatcher responds cleanly.
+    const nativeOk = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: hostPlatform.id });
+    expect({ exitCode: nativeOk.exitCode, output: nativeOk.output }).toMatchObject({ exitCode: 0 });
+    expect(nativeOk.output).toContain(`Native binary smoke-test passed for dist/${hostPlatform.id}/${hostBinary}`);
+    expect(nativeOk.output).not.toContain("Running bun lint");
+
+    // Broken native binary fails the smoke-test loudly.
+    writeFileSync(join(dir, "dist", hostPlatform.id, hostBinary), brokenNativeScript);
+    chmodSync(join(dir, "dist", hostPlatform.id, hostBinary), 0o755);
+    const nativeBroken = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: hostPlatform.id });
+    expect(nativeBroken.exitCode).toBe(1);
+    expect(nativeBroken.output).toContain(`Native binary smoke-test failed for dist/${hostPlatform.id}/${hostBinary}`);
+  }
 
   // Empty binary fails.
-  writeFileSync(join(dir, "dist", "darwin-arm64", "multi-call-binary"), "");
-  chmodSync(join(dir, "dist", "darwin-arm64", "multi-call-binary"), 0o755);
-  const emptyBin = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "darwin-arm64" });
+  writeFileSync(join(dir, "dist", foreignPlatform.id, foreignBinary), "");
+  chmodSync(join(dir, "dist", foreignPlatform.id, foreignBinary), 0o755);
+  const emptyBin = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: foreignPlatform.id });
   expect(emptyBin.exitCode).toBe(1);
-  expect(emptyBin.output).toContain("dist/darwin-arm64/multi-call-binary is empty (0 bytes)");
+  expect(emptyBin.output).toContain(`dist/${foreignPlatform.id}/${foreignBinary} is empty (0 bytes)`);
 
   // Missing platform dir fails.
-  const missing = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "linux-arm64" });
+  const missingPlatform = Option.getOrThrow(
+    Arr.findFirst(PLATFORMS, (platform) => platform.id !== hostPlatform.id && platform.id !== foreignPlatform.id && platform.id !== "windows-x64"),
+  );
+  const missing = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: missingPlatform.id });
   expect(missing.exitCode).toBe(1);
-  expect(missing.output).toContain("dist/linux-arm64/package.json is missing or unreadable");
+  expect(missing.output).toContain(`dist/${missingPlatform.id}/package.json is missing or unreadable`);
 
   // Unknown JIVE_BUILD_TARGET fails.
   const unknown = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "plan9-mips" });
@@ -591,7 +629,8 @@ test.skipIf(Option.isNone(maybeCompiled))(
     const command = join(installed, BIN_DIR, CLI_CMD_NAME);
     mkdirSync(join(installed, BIN_DIR));
     linkSync(Option.getOrThrow(maybeCompiled), command);
-    copyFileSync(resolve(PACKAGE_ROOT, OUTDIR, BASE_PACKAGE_DIR, BUNFIG_FILE), join(installed, BUNFIG_FILE));
+    const distBunfig = resolve(PACKAGE_ROOT, OUTDIR, BASE_PACKAGE_DIR, BUNFIG_FILE);
+    copyFileSync(existsSync(distBunfig) ? distBunfig : resolve(PACKAGE_ROOT, BUNFIG_FILE), join(installed, BUNFIG_FILE));
     // The multi-call binary runs the command it is invoked as.
     const { output, exitCode } = await audit({ dir, launch: { cmd: [command, "cicd", "audit"], argv0: CLI_CMD_NAME } });
     expect({ exitCode, output }).toMatchObject({ exitCode: 0 });

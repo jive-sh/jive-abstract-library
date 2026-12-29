@@ -4,14 +4,17 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Array as Arr, Effect, Option, Result, Schema, pipe } from "effect";
 import { effunct } from "effective-modules";
-import { name as LIBRARY } from "../../../../package.json";
-import { CLI_CMD_NAME } from "../../common/constants";
+import { name as LIBRARY, version as LIBRARY_VERSION } from "../../../../package.json";
+import { BIN_DIR, BUNFIG_FILE, CLI_CMD_NAME, COMMANDS_DIR, PACKAGE_JSON_FILE, POSTINSTALL_SCRIPT } from "../../common/constants";
 import { currentEnvironment, environmentVariable } from "../../common/environment";
-import { PLATFORMS } from "../builder/interface";
+import { BUILD_TARGET_ENV_VAR_NAME } from "../../common/pipeline-context";
+import { COMMAND_LAUNCHER_SOURCE, POSTINSTALL_SOURCE } from "../../common/postinstall-script";
+import { platformBinaryFile } from "../builder/impl";
+import { BASE_PACKAGE_DIR, PLATFORMS } from "../builder/interface";
 import { OSPlatformImpl } from "../os-platform/impl";
 import type { SpawnProcessInput } from "../os-platform/interface";
 import { printFinding } from "./checks";
-import { requireLintingBun, runBunTool } from "./shipped-bun";
+import { ensureLintingBun, requireLintingBun, runBunTool } from "./shipped-bun";
 
 /**
  * The audit's lint and format checks as a consumer gets them: the packages this library's build wrote (`bun run
@@ -22,10 +25,13 @@ import { requireLintingBun, runBunTool } from "./shipped-bun";
 const root = resolve(import.meta.dir, "../../../..");
 const maybeBuiltPlatform = pipe(
   Arr.findFirst(PLATFORMS, (platform) => platform.os === process.platform && platform.cpu === process.arch),
-  Option.map((platform) => ({ id: platform.id, dir: join(root, "dist", platform.id) })),
-  Option.filter(({ dir }) => existsSync(dir) && existsSync(join(root, "dist", "base", "bunfig.toml"))),
+  Option.map((platform) => ({ id: platform.id, dir: join(root, "dist", platform.id), binary: join(root, "dist", platform.id, platformBinaryFile(platform)) })),
+  Option.filter(({ binary }) => existsSync(binary)),
 );
-if (Option.isNone(maybeBuiltPlatform) && "CI" in process.env) throw new Error(`${join(root, "dist")} has no build: CI runs the build before this test`);
+const isBaseBuildTarget = Option.exists(environmentVariable(BUILD_TARGET_ENV_VAR_NAME), (target) => target.trim() === BASE_PACKAGE_DIR);
+if (Option.isNone(maybeBuiltPlatform) && "CI" in process.env && !isBaseBuildTarget) {
+  throw new Error(`${join(root, "dist")} has no build: CI runs the build before this test`);
+}
 const testBuilt = test.skipIf(Option.isNone(maybeBuiltPlatform) || process.platform === "win32");
 const AUDIT_TIMEOUT_MS = 60_000;
 
@@ -44,12 +50,40 @@ function run(input: { readonly cmd: ReadonlyArray<string>; readonly cwd: string 
   return { exitCode: result.exitCode, output: `${result.stdout.toString()}\n${result.stderr.toString()}` };
 }
 
+/** Populates an installed copy of the base package in scratch when `dist/base/` was built on another CI matrix leg. */
+function layOutBasePackage(targetDir: string, platformId: string): void {
+  if (existsSync(join(root, "dist", BASE_PACKAGE_DIR, BUNFIG_FILE))) {
+    cpSync(join(root, "dist", BASE_PACKAGE_DIR), targetDir, { recursive: true });
+    return;
+  }
+  mkdirSync(targetDir, { recursive: true });
+  for (const folder of [COMMANDS_DIR, BIN_DIR]) {
+    const dir = join(targetDir, folder);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, CLI_CMD_NAME), COMMAND_LAUNCHER_SOURCE, { mode: 0o755 });
+    writeFileSync(join(dir, PACKAGE_JSON_FILE), `${JSON.stringify({ type: "commonjs" })}\n`);
+  }
+  writeFileSync(join(targetDir, POSTINSTALL_SCRIPT), POSTINSTALL_SOURCE);
+  cpSync(join(root, BUNFIG_FILE), join(targetDir, BUNFIG_FILE));
+  writeFileSync(
+    join(targetDir, PACKAGE_JSON_FILE),
+    JSON.stringify({
+      name: LIBRARY,
+      version: `${LIBRARY_VERSION}-local`,
+      type: "module",
+      bin: { [CLI_CMD_NAME]: `./${COMMANDS_DIR}/${CLI_CMD_NAME}` },
+      optionalDependencies: { [`${LIBRARY}-${platformId}`]: `${LIBRARY_VERSION}-local-${platformId}` },
+      jive: { daemons: [], completionCommands: [CLI_CMD_NAME] },
+    }),
+  );
+}
+
 beforeAll(() => {
   if (Option.isNone(maybeBuiltPlatform)) return;
   mkdirSync(env.HOME, { recursive: true });
   for (const nodeModules of [installed, isolated]) {
     mkdirSync(nodeModules, { recursive: true });
-    cpSync(join(root, "dist", "base"), join(nodeModules, LIBRARY), { recursive: true });
+    layOutBasePackage(join(nodeModules, LIBRARY), maybeBuiltPlatform.value.id);
     symlinkSync(maybeBuiltPlatform.value.dir, join(nodeModules, `${LIBRARY}-${maybeBuiltPlatform.value.id}`));
     // What an install puts beside it: TypeScript 7.1's API and its compiler for this machine, and its peer, TypeScript.
     for (const dependency of ["typescript7", "@typescript", "typescript"]) symlinkSync(join(root, "node_modules", dependency), join(nodeModules, dependency));
@@ -955,7 +989,7 @@ testBuilt(
     expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
     expect(output).toContain("\nsrc/unformatted.ts\n");
     expect(output).toContain("No problems in 3 files");
-    const command = Option.getOrThrow(Arr.findFirst(output.split("\n"), (line) => line.trim().startsWith("BUN_BE_BUN=1 ")));
+    const command = Option.getOrThrow(Arr.findFirst(output.split("\n"), (line) => line.trim().startsWith("bun --config=")));
     expect(run({ cmd: ["sh", "-c", command], cwd: dir })).toMatchObject({ exitCode: 0 });
     expect(readFileSync(join(dir, "src", "unformatted.ts"), "utf8")).toBe(`export const a = "single";\n`);
     expect(readFileSync(join(dir, "convex", "_generated", "server.js"), "utf8")).toBe("export const a = 'generated'\n");
@@ -1160,11 +1194,14 @@ testBuilt(
   AUDIT_TIMEOUT_MS,
 );
 
-test("runs Bun's tools as this process's own Bun, without the pipeline's token and without BUN_OPTIONS", async () => {
+test("runs Bun's tools via bun on PATH, without BUN_BE_BUN, the pipeline's token, or BUN_OPTIONS", async () => {
   const spawned: Array<SpawnProcessInput> = [];
   const osPlatform = OSPlatformImpl.mockLayer({
     *getExecutablePath() {
-      return "/bin/this-bun";
+      return process.execPath;
+    },
+    *findExecutable(command) {
+      return command === "bun" ? Option.some("/usr/local/bin/bun") : Option.none();
     },
     *spawnProcess(input) {
       spawned.push(input);
@@ -1179,13 +1216,28 @@ test("runs Bun's tools as this process's own Bun, without the pipeline's token a
     for (const name of ["GITHUB_TOKEN", "BUN_OPTIONS", "KEPT"]) delete process.env[name];
     Object.assign(process.env, before);
   }
-  expect(spawned.map(({ command, args }) => [command, ...args])).toEqual([
-    ["/bin/this-bun", `--config=${join(root, "bunfig.toml")}`, "lint", "--no-script", "--all"],
-  ]);
+  expect(spawned.map(({ command, args }) => [command, ...args])).toEqual([["bun", `--config=${join(root, "bunfig.toml")}`, "lint", "--no-script", "--all"]]);
   const given = Option.getOrThrow(Option.flatMap(Arr.head(spawned), ({ maybeEnv }) => maybeEnv));
-  expect(given).toMatchObject({ BUN_BE_BUN: "1", KEPT: "kept" });
+  expect(given).toMatchObject({ KEPT: "kept" });
+  expect(Object.keys(given)).not.toContain("BUN_BE_BUN");
   expect(Object.keys(given)).not.toContain("GITHUB_TOKEN");
   expect(Object.keys(given)).not.toContain("BUN_OPTIONS");
+});
+
+test("fails with a clear error when bun is missing from PATH", async () => {
+  const missingBun = OSPlatformImpl.mockLayer({
+    *findExecutable() {
+      return Option.none();
+    },
+  });
+  const runResult = await Effect.runPromise(pipe(effunct(runBunTool)({ tool: "lint", args: [], stdout: "pipe" }), Effect.result, Effect.provide(missingBun)));
+  expect(runResult).toMatchObject({
+    failure: 'Cannot run "bun lint": "bun" was not found on PATH. Install Bun 1.5.0 or later and ensure it is on PATH',
+  });
+  const ensureResult = await Effect.runPromise(pipe(effunct(ensureLintingBun)(), Effect.result, Effect.provide(missingBun)));
+  expect(ensureResult).toMatchObject({
+    failure: 'The audit lints and formats with Bun 1.5.0 or later, and "bun" was not found on PATH. Install Bun 1.5.0 or later and ensure it is on PATH',
+  });
 });
 
 testBuilt(
@@ -1203,9 +1255,7 @@ testBuilt(
 test("refuses to lint on a Bun without the linter's rules, naming the version it needs", () => {
   const checkVersion = (version: string) => Effect.runSync(Effect.result(effunct(requireLintingBun)(version)));
   expect(checkVersion("1.4.4")).toMatchObject({
-    failure:
-      "The audit lints and formats with Bun 1.5.0 or later, and this jive-library runs on Bun 1.4.4." +
-      " Run it from source with Bun 1.5.0, or install a jive-abstract-library built with it",
+    failure: 'The audit lints and formats with Bun 1.5.0 or later, and "bun" on PATH is 1.4.4. Upgrade Bun to 1.5.0 or later',
   });
   expect(["1.5.0", "1.5.1", "1.10.0", "2.0.0"].map((version) => Result.isSuccess(checkVersion(version)))).toEqual([true, true, true, true]);
 });

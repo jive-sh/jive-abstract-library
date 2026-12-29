@@ -576,16 +576,20 @@ describe("CI step timings during deploy", () => {
 });
 
 test.skipIf(process.platform === "win32")(
-  "deploy restores 0755 on non-Windows multi-call-binary before packing so executable bits survive into tarballs",
+  "deploy restores 0755 on all non-Windows multi-call-binary files before packing so executable bits survive into tarballs",
   async () => {
     const fixture = release(built());
+    const darwinBin = join(fixture.dir, "dist", "darwin-arm64", "multi-call-binary");
     const linuxBin = join(fixture.dir, "dist", "linux-x64", "multi-call-binary");
-    writeFileSync(linuxBin, "#!/bin/sh\necho ok\n");
-    chmodSync(linuxBin, 0o644);
-    expect(statSync(linuxBin).mode & 0o777).toBe(0o644);
+    for (const bin of [darwinBin, linuxBin]) {
+      writeFileSync(bin, "#!/bin/sh\necho ok\n");
+      chmodSync(bin, 0o644);
+      expect(statSync(bin).mode & 0o777).toBe(0o644);
+    }
 
     const { result } = await deploy(fixture);
     expect(Result.isSuccess(result)).toBe(true);
+    expect(statSync(darwinBin).mode & 0o777).toBe(0o755);
     expect(statSync(linuxBin).mode & 0o777).toBe(0o755);
   },
 );

@@ -19,16 +19,19 @@ const readSchemaLink = (file: string) =>
 
 const SCRATCH = join(import.meta.dir, "..", "..", "..", "..", ".scratch", "build-writes-package-schema");
 
-test("a build writes package.schema.json and points package.json's $schema at it", async () => {
+test("a local build (JIVE_BUILD_TARGET unset) uses localOnly=true, writes package.schema.json, and installs locally", async () => {
   rmSync(SCRATCH, { recursive: true, force: true });
   mkdirSync(SCRATCH, { recursive: true });
   writeFileSync(join(SCRATCH, "package.json"), jsonFileText({ name: "@acme/widget", version: "0.1.0" }));
   const steps: string[] = [];
+  const receivedInputs: Array<{ readonly localOnly: boolean; readonly maybeTarget: Option.Option<string> }> = [];
   const timingsFile = join(SCRATCH, "build-timings.jsonl");
   const maybePrevTimings = Option.fromUndefinedOr(process.env[CI_STEP_TIMINGS_ENV]);
+  const maybePrevTarget = Option.fromUndefinedOr(process.env[BUILD_TARGET_ENV_VAR_NAME]);
   const previous = process.cwd();
   process.chdir(SCRATCH);
   process.env[CI_STEP_TIMINGS_ENV] = timingsFile;
+  Reflect.deleteProperty(process.env, BUILD_TARGET_ENV_VAR_NAME);
   try {
     await Effect.runPromise(
       pipe(
@@ -37,9 +40,10 @@ test("a build writes package.schema.json and points package.json's $schema at it
           pipe(
             Layer.mergeAll(
               BuilderImpl.mockLayer({
-                *build() {
+                *build(input) {
                   steps.push("build");
-                  return { platforms: [] };
+                  receivedInputs.push(input);
+                  return { platforms: [], hasCommands: false };
                 },
               }),
               DeployerImpl.mockLayer({
@@ -55,6 +59,7 @@ test("a build writes package.schema.json and points package.json's $schema at it
       ),
     );
     expect(steps).toEqual(["build", "install"]);
+    expect(receivedInputs).toEqual([{ localOnly: true, maybeTarget: Option.none() }]);
     expect(existsSync(join(SCRATCH, PACKAGE_SCHEMA_FILE))).toBe(true);
     expect(readSchemaLink(PACKAGE_SCHEMA_FILE)).toBe("http://json-schema.org/draft-07/schema#");
     expect(readSchemaLink("package.json")).toBe(`./${PACKAGE_SCHEMA_FILE}`);
@@ -68,21 +73,26 @@ test("a build writes package.schema.json and points package.json's $schema at it
     } else {
       Reflect.deleteProperty(process.env, CI_STEP_TIMINGS_ENV);
     }
+    if (Option.isSome(maybePrevTarget)) {
+      process.env[BUILD_TARGET_ENV_VAR_NAME] = maybePrevTarget.value;
+    } else {
+      Reflect.deleteProperty(process.env, BUILD_TARGET_ENV_VAR_NAME);
+    }
     process.chdir(previous);
     rmSync(SCRATCH, { recursive: true, force: true });
   }
 });
 
-test("JIVE_BUILD_TARGET=darwin-arm64 passes target to Builder and skips package.schema.json and installLocally", async () => {
+test.each(["darwin-arm64", "linux-x64"])("JIVE_BUILD_TARGET=%s passes target to Builder and skips package.schema.json and installLocally", async (target) => {
   rmSync(SCRATCH, { recursive: true, force: true });
   mkdirSync(SCRATCH, { recursive: true });
   writeFileSync(join(SCRATCH, "package.json"), jsonFileText({ name: "@acme/widget", version: "0.1.0" }));
   const steps: string[] = [];
-  const receivedTargets: Array<Option.Option<string>> = [];
+  const receivedInputs: Array<{ readonly localOnly: boolean; readonly maybeTarget: Option.Option<string> }> = [];
   const maybePrevTarget = Option.fromUndefinedOr(process.env[BUILD_TARGET_ENV_VAR_NAME]);
   const previous = process.cwd();
   process.chdir(SCRATCH);
-  process.env[BUILD_TARGET_ENV_VAR_NAME] = "darwin-arm64";
+  process.env[BUILD_TARGET_ENV_VAR_NAME] = target;
   try {
     await Effect.runPromise(
       pipe(
@@ -93,8 +103,8 @@ test("JIVE_BUILD_TARGET=darwin-arm64 passes target to Builder and skips package.
               BuilderImpl.mockLayer({
                 *build(input) {
                   steps.push("build");
-                  receivedTargets.push(input.maybeTarget);
-                  return { platforms: ["darwin-arm64"] };
+                  receivedInputs.push(input);
+                  return { platforms: [target], hasCommands: true };
                 },
               }),
               DeployerImpl.mockLayer({
@@ -110,8 +120,55 @@ test("JIVE_BUILD_TARGET=darwin-arm64 passes target to Builder and skips package.
       ),
     );
     expect(steps).toEqual(["build"]);
-    expect(receivedTargets).toEqual([Option.some("darwin-arm64")]);
+    expect(receivedInputs).toEqual([{ localOnly: false, maybeTarget: Option.some(target) }]);
     expect(existsSync(join(SCRATCH, PACKAGE_SCHEMA_FILE))).toBe(false);
+  } finally {
+    if (Option.isSome(maybePrevTarget)) {
+      process.env[BUILD_TARGET_ENV_VAR_NAME] = maybePrevTarget.value;
+    } else {
+      Reflect.deleteProperty(process.env, BUILD_TARGET_ENV_VAR_NAME);
+    }
+    process.chdir(previous);
+    rmSync(SCRATCH, { recursive: true, force: true });
+  }
+});
+
+test("JIVE_BUILD_TARGET=base writes package.schema.json and skips installLocally for CLI packages without host binary", async () => {
+  rmSync(SCRATCH, { recursive: true, force: true });
+  mkdirSync(SCRATCH, { recursive: true });
+  writeFileSync(join(SCRATCH, "package.json"), jsonFileText({ name: "@acme/widget", version: "0.1.0" }));
+  const steps: string[] = [];
+  const maybePrevTarget = Option.fromUndefinedOr(process.env[BUILD_TARGET_ENV_VAR_NAME]);
+  const previous = process.cwd();
+  process.chdir(SCRATCH);
+  process.env[BUILD_TARGET_ENV_VAR_NAME] = "base";
+  try {
+    await Effect.runPromise(
+      pipe(
+        effunct(buildAndInstall)(),
+        Effect.provide(
+          pipe(
+            Layer.mergeAll(
+              BuilderImpl.mockLayer({
+                *build() {
+                  steps.push("build");
+                  return { platforms: [], hasCommands: true };
+                },
+              }),
+              DeployerImpl.mockLayer({
+                *installLocally() {
+                  steps.push("install");
+                },
+              }),
+              JsonSchemaImpl.Layer,
+            ),
+            Layer.provideMerge(BunFileSystem.layer),
+          ),
+        ),
+      ),
+    );
+    expect(steps).toEqual(["build"]);
+    expect(existsSync(join(SCRATCH, PACKAGE_SCHEMA_FILE))).toBe(true);
   } finally {
     if (Option.isSome(maybePrevTarget)) {
       process.env[BUILD_TARGET_ENV_VAR_NAME] = maybePrevTarget.value;

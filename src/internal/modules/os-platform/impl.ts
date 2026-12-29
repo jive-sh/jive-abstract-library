@@ -77,8 +77,11 @@ export class OSPlatformImpl extends implementing(libraryModules.OSPlatform) impl
             "bun",
             "build",
             "--compile",
+            "--aot",
+            "--trim",
             // A compiled command resolves a package it imports from disk at run time (jive importing an abstract's
-            // create code) only when it may read package.json files then, which Bun leaves off by default.
+            // create code) only when it may read package.json files and load uncompiled modules from disk.
+            "--aot-allow-code-from-disk",
             "--compile-autoload-package-json",
             "--target",
             input.target,
@@ -86,7 +89,6 @@ export class OSPlatformImpl extends implementing(libraryModules.OSPlatform) impl
             input.outfile,
             "--root",
             input.root,
-            "--sourcemap=inline",
             input.entrypoint,
           ],
           { stdout: "pipe", stderr: "pipe" },
@@ -98,6 +100,9 @@ export class OSPlatformImpl extends implementing(libraryModules.OSPlatform) impl
     });
     if (result.exitCode !== 0) {
       return yield* Effect.fail(`Failed to compile ${input.target}:\n${result.output}`);
+    }
+    if (result.output.length > 0) {
+      yield* Effect.log(result.output);
     }
   }
 

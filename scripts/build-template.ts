@@ -1,7 +1,7 @@
 /**
  * Runs `jive-abstract-abstraction`'s `buildTemplate` step against `dist/base/` for this package.
  *
- * Skips cleanly when `JIVE_BUILD_TARGET` is a cross-compile-only platform leg (which compiles only
+ * Skips cleanly when `JIVE_BUILD_TARGET` is a platform binary leg (which compiles only
  * `dist/<platform>/` without `dist/base/`). Invokes `buildTemplate` in a child Bun process so TypeScript
  * never type-checks `jive-abstract-abstraction`'s bundled source (which depends on an earlier release of
  * this library).
@@ -12,7 +12,7 @@ import { resolve } from "node:path";
 import { environmentVariable } from "../src/internal/common/environment";
 import { readManifestFile } from "../src/internal/common/manifest-file";
 import { BUILD_TARGET_ENV_VAR_NAME } from "../src/internal/common/pipeline-context";
-import { isCrossCompileOnlyTarget } from "../src/internal/modules/builder/interface";
+import { isPlatformTarget } from "../src/internal/modules/builder/interface";
 
 const ROOT = resolve(import.meta.dir, "..");
 const MANIFEST = resolve(ROOT, "package.json");
@@ -27,8 +27,8 @@ const AbstractManifest = Schema.Struct({
 
 const runTemplateBuild = Effect.gen(function* () {
   const maybeTarget = environmentVariable(BUILD_TARGET_ENV_VAR_NAME);
-  if (Option.isSome(maybeTarget) && isCrossCompileOnlyTarget(maybeTarget.value.trim())) {
-    yield* Effect.log(`Skipping template build for cross-compile target ${maybeTarget.value.trim()}`);
+  if (Option.isSome(maybeTarget) && isPlatformTarget(maybeTarget.value.trim())) {
+    yield* Effect.log(`Skipping template build for platform target ${maybeTarget.value.trim()}`);
     return;
   }
 

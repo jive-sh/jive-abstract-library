@@ -5,39 +5,37 @@ import { resolve } from "node:path";
 import { makeCicdCommand } from "../../common/command";
 import { DAEMON_SOURCE_DIR, ENTRYPOINT_SOURCE_DIR } from "../../common/constants";
 import { readOptionalPipelineContext, type PipelineContext } from "../../common/pipeline-context";
-import { BASE_PACKAGE_DIR, PLATFORMS, PRIMARY_PLATFORM_TARGET } from "../../modules/builder/interface";
+import { BASE_PACKAGE_DIR, PLATFORMS } from "../../modules/builder/interface";
 import { BuildPlan } from "../../public/build-plan";
 import { packageRootDir } from "../../public/daemons";
 
 const DEFAULT_BUILD_RUNNER = "ubuntu-latest";
+const PR_PLATFORM_TARGET = "linux-x64";
 const COMMAND_SOURCE_DIRS = [ENTRYPOINT_SOURCE_DIR, DAEMON_SOURCE_DIR] as const;
 const SOURCE_SUFFIX = ".ts";
 const TEST_SUFFIX = ".test.ts";
 
 /** Computes the plan-driven CI/CD `BuildPlan` for a library or CLI/daemon package. */
 export function computeBuildPlan(input: { readonly hasCommands: boolean; readonly maybeContext: Option.Option<PipelineContext> }): BuildPlan {
-  const assemble = { runsOn: DEFAULT_BUILD_RUNNER, requiredSecrets: [] };
+  const baseTask = { id: BASE_PACKAGE_DIR, runsOn: DEFAULT_BUILD_RUNNER, requiredSecrets: [] };
   if (!input.hasCommands) {
     return {
-      tasks: [{ id: BASE_PACKAGE_DIR, runsOn: DEFAULT_BUILD_RUNNER, requiredSecrets: [] }],
+      tasks: [baseTask],
       ordering: "parallel",
-      assemble,
     };
   }
 
   const isPullRequest = Option.exists(input.maybeContext, (context) => context.event.type === "PULL_REQUEST");
   if (isPullRequest) {
     return {
-      tasks: [{ id: PRIMARY_PLATFORM_TARGET, runsOn: DEFAULT_BUILD_RUNNER, requiredSecrets: [] }],
+      tasks: [baseTask, { id: PR_PLATFORM_TARGET, runsOn: DEFAULT_BUILD_RUNNER, requiredSecrets: [] }],
       ordering: "parallel",
-      assemble,
     };
   }
 
   return {
-    tasks: PLATFORMS.map((platform) => ({ id: platform.id, runsOn: DEFAULT_BUILD_RUNNER, requiredSecrets: [] })),
+    tasks: [baseTask, ...PLATFORMS.map((platform) => ({ id: platform.id, runsOn: platform.runsOn, requiredSecrets: [] }))],
     ordering: "parallel",
-    assemble,
   };
 }
 
@@ -62,21 +60,17 @@ export function* hasCommandSources(rootDir: string): EffectGen<boolean, string, 
   return false;
 }
 
-export const buildPlan = makeCicdCommand(
-  "build-plan",
-  "print the CI/CD build plan (matrix targets and post-matrix assemble runner) as JSON for Jive's context job",
-  function* () {
-    const maybeContext = yield* readOptionalPipelineContext("build-plan");
-    const rootDir = yield* packageRootDir;
-    const hasCommands = yield* Effect.provide(
-      Effect.gen(() => hasCommandSources(rootDir)),
-      BunFileSystem.layer,
-    );
-    const plan = computeBuildPlan({ hasCommands, maybeContext });
-    const encoded = yield* pipe(
-      Schema.encodeUnknownEffect(BuildPlan, { onExcessProperty: "error" })(plan),
-      Effect.mapError((e) => `build-plan produced an invalid plan: ${e.message}`),
-    );
-    process.stdout.write(`${JSON.stringify(encoded)}\n`);
-  },
-);
+export const buildPlan = makeCicdCommand("build-plan", "print the CI/CD build plan (matrix targets and ordering) as JSON for Jive's context job", function* () {
+  const maybeContext = yield* readOptionalPipelineContext("build-plan");
+  const rootDir = yield* packageRootDir;
+  const hasCommands = yield* Effect.provide(
+    Effect.gen(() => hasCommandSources(rootDir)),
+    BunFileSystem.layer,
+  );
+  const plan = computeBuildPlan({ hasCommands, maybeContext });
+  const encoded = yield* pipe(
+    Schema.encodeUnknownEffect(BuildPlan, { onExcessProperty: "error" })(plan),
+    Effect.mapError((e) => `build-plan produced an invalid plan: ${e.message}`),
+  );
+  process.stdout.write(`${JSON.stringify(encoded)}\n`);
+});

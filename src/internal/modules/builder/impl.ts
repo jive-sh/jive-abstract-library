@@ -24,16 +24,7 @@ import { withCiStepTiming } from "../../public/ci-step-timing";
 import { BUILD_TARGET_ENV_VAR_NAME } from "../../common/pipeline-context";
 import { libraryModules } from "../index";
 import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";
-import {
-  BASE_PACKAGE_DIR,
-  PLATFORMS,
-  PRIMARY_PLATFORM_TARGET,
-  findPlatformById,
-  type BuildInput,
-  type BuildResult,
-  type IBuilder,
-  type Platform,
-} from "./interface";
+import { BASE_PACKAGE_DIR, PLATFORMS, findPlatformById, type BuildInput, type BuildResult, type IBuilder, type Platform } from "./interface";
 import { LOCAL_ENVIRONMENT } from "../../public/manifest";
 import { compiledArtifactsPresent, computeBuildFingerprint, readBuildManifest, writeBuildManifest, type BuildFingerprint } from "./build-cache";
 import emitSourceText from "./emit-source.cjs" with { type: "text" };
@@ -121,7 +112,7 @@ export class BuilderImpl
           yield* this.writePackageJson(resolve(context.outDir, platform.id), this.generatePlatformPackageJson(context, platform));
         }
         yield* Effect.log("Build inputs unchanged — reusing existing dist/ artifacts");
-        return { platforms: platformIds };
+        return { platforms: platformIds, hasCommands: context.commandSources.length > 0 };
       }
 
       // Compiled source and platform binaries match: update only copied files and package manifests.
@@ -153,7 +144,7 @@ export class BuilderImpl
         fs,
       );
       yield* Effect.log("Compiled source and platform binaries unchanged — updated manifests and copied files only");
-      return { platforms: platformIds };
+      return { platforms: platformIds, hasCommands: context.commandSources.length > 0 };
     }
 
     yield* Effect.log(
@@ -210,14 +201,6 @@ export class BuilderImpl
 
     if (target === BASE_PACKAGE_DIR) {
       const existingPlatforms = yield* this.discoverExistingPlatforms(outDir);
-      // GitHub Actions artifact zipping strips POSIX executable bits; restore 0755 on every non-Windows binary.
-      for (const platform of existingPlatforms) {
-        if (platform.os === "win32") continue;
-        const binaryPath = resolve(outDir, platform.id, platformBinaryFile(platform));
-        if (yield* this.exists(binaryPath)) {
-          yield* this.fsOp(fs.chmod(binaryPath, 0o755));
-        }
-      }
 
       const completionCommands = hasEntrypoints
         ? yield* withCiStepTiming(
@@ -243,12 +226,11 @@ export class BuilderImpl
       };
 
       yield* Effect.log(
-        `Assembling ${context.packageJson.name} ${context.packageJson.version} (${BASE_PACKAGE_DIR}) into ${OUTDIR}:` +
-          ` ${existingPlatforms.length} pre-built platform(s)` +
-          `${existingPlatforms.length > 0 ? ` (${existingPlatforms.map((platform) => platform.id).join(", ")})` : ""}`,
+        `Building ${context.packageJson.name} ${context.packageJson.version} (${BASE_PACKAGE_DIR}) into ${OUTDIR}` +
+          `${existingPlatforms.length > 0 ? ` (preserving ${existingPlatforms.map((platform) => platform.id).join(", ")})` : ""}`,
       );
 
-      // Rebuild dist/base/ in place without wiping pre-existing dist/<platform-id>/ directories downloaded from matrix legs.
+      // Build dist/base/ in place without wiping pre-existing dist/<platform-id>/ directories if present locally.
       yield* this.fsOp(fs.remove(resolve(outDir, BASE_PACKAGE_DIR), { recursive: true, force: true }));
       yield* withCiStepTiming(
         "build:base",
@@ -256,7 +238,7 @@ export class BuilderImpl
       );
       const preservedIds = existingPlatforms.map((platform) => platform.id);
       yield* Effect.log(`Built ${BASE_PACKAGE_DIR}${preservedIds.length > 0 ? ` alongside ${preservedIds.join(", ")}` : ""}`);
-      return { platforms: preservedIds };
+      return { platforms: preservedIds, hasCommands: commandSources.length > 0 };
     }
 
     const maybePlatform = findPlatformById(target);
@@ -269,20 +251,10 @@ export class BuilderImpl
       return yield* Effect.fail(`Cannot build platform target "${platform.id}": this package has no entrypoints or daemons`);
     }
 
-    const includeBase = platform.id === PRIMARY_PLATFORM_TARGET;
-    const completionCommands = includeBase
-      ? hasEntrypoints
-        ? yield* withCiStepTiming(
-            "build:completions",
-            Effect.gen(() => this.listCompletionCommands(rootDir)),
-          )
-        : yield* this.listCompletionCommands(rootDir)
-      : [];
-
     const context: BuildContext = {
       rootDir,
       daemons,
-      completionCommands,
+      completionCommands: [],
       outDir,
       workDir: resolve(outDir, WORKDIR),
       packageJson,
@@ -294,10 +266,7 @@ export class BuilderImpl
       localOnly: false,
     };
 
-    yield* Effect.log(
-      `Building ${context.packageJson.name} ${context.packageJson.version} target ${platform.id}` +
-        `${includeBase ? ` (with ${BASE_PACKAGE_DIR})` : " (platform binary only)"} into ${OUTDIR}`,
-    );
+    yield* Effect.log(`Building ${context.packageJson.name} ${context.packageJson.version} target ${platform.id} (platform binary only) into ${OUTDIR}`);
 
     yield* this.fsOp(fs.remove(context.outDir, { recursive: true, force: true }));
     yield* Effect.acquireUseRelease(
@@ -305,12 +274,6 @@ export class BuilderImpl
       () =>
         effunct(function* (self: BuilderImpl) {
           yield* self.fsOp(fs.writeFileString(multiCallEntrypointPath(context), generateMultiCallEntrypoint(context)));
-          if (includeBase) {
-            yield* withCiStepTiming(
-              "build:base",
-              Effect.gen(() => self.buildBasePackage(context)),
-            );
-          }
           yield* withCiStepTiming(
             `build:compile:${platform.id}`,
             Effect.gen(() => self.buildPlatformPackage(context, platform)),
@@ -319,8 +282,8 @@ export class BuilderImpl
       () => this.fsOp(fs.remove(context.workDir, { recursive: true, force: true })),
     );
 
-    yield* Effect.log(`Built ${includeBase ? `${BASE_PACKAGE_DIR} and ` : ""}${platform.id}`);
-    return { platforms: [platform.id] };
+    yield* Effect.log(`Built ${platform.id}`);
+    return { platforms: [platform.id], hasCommands: true };
   }
 
   private *discoverExistingPlatforms(outDir: string): EffectGen<ReadonlyArray<Platform>, string> {
@@ -356,7 +319,7 @@ export class BuilderImpl
 
     const platforms = context.platforms.map((platform) => platform.id);
     yield* Effect.log(`Built ${BASE_PACKAGE_DIR}${platforms.length > 0 ? ` and ${platforms.join(", ")}` : ""}`);
-    return { platforms };
+    return { platforms, hasCommands: context.commandSources.length > 0 };
   }
 
   private *resolveBuildPlan(input: BuildInput): EffectGen<

@@ -12,7 +12,7 @@ import { LINT_CHECKS, SOURCE_CHECKS, type SourceCheck } from "./checks";
 import type { ISourceChecks, LintInput } from "./interface";
 import { ESLINT_FILES, isSettingsFile, settingsInBunfig, settingsInPackageJson } from "./package-settings";
 import type { PackageFiles } from "./package-files";
-import { lintCommand, requireLintingBun, runBunTool, shippedSettingsPath, type BunToolInput } from "./shipped-bun";
+import { ensureLintingBun, lintCommand, runBunTool, shippedSettingsPath, type BunToolInput } from "./shipped-bun";
 import { findUntypedFiles } from "./untyped-files";
 
 /** The files `bun lint` and `bun fmt` check. */
@@ -46,7 +46,7 @@ export class SourceChecksImpl
   }
 
   private *check(asked: Asked): EffectGen<void, string> {
-    yield* requireLintingBun(Bun.version);
+    yield* this.provided(ensureLintingBun());
     const settingsPath = yield* this.provided(shippedSettingsPath());
     if (!(yield* this.fsOp(this.getDependency(FileSystem.FileSystem).exists(settingsPath)))) {
       return yield* Effect.fail(`${settingsPath}, the lint and format settings, is missing: reinstall ${PACKAGE_NAME}`);

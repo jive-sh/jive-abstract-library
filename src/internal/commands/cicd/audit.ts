@@ -2,7 +2,7 @@ import { BunFileSystem } from "@effect/platform-bun";
 import { Effect, FileSystem, Option, Schema, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
 import { resolve } from "node:path";
-import { OUTDIR, PACKAGE_JSON_FILE } from "../../common/constants";
+import { MULTI_CALL_BINARY, OUTDIR, PACKAGE_JSON_FILE, WINDOWS_EXECUTABLE_SUFFIX } from "../../common/constants";
 import { checkEnvironment, environmentVariable } from "../../common/environment";
 import { parseJson } from "../../common/json";
 import { BUILD_TARGET_ENV_VAR_NAME } from "../../common/pipeline-context";
@@ -11,7 +11,7 @@ import { TSCONFIG_FILE, TYPESCRIPT_FILE, cannotFollowLinks, readTsconfig, typeSc
 import { makeCicdCommand } from "../../common/command";
 import { libraryModules, type LibraryModules } from "../../modules";
 import { platformBinaryFile } from "../../modules/builder/impl";
-import { BASE_PACKAGE_DIR, PLATFORMS, PRIMARY_PLATFORM_TARGET, findPlatformById, type Platform } from "../../modules/builder/interface";
+import { BASE_PACKAGE_DIR, PLATFORMS, findPlatformById, type Platform } from "../../modules/builder/interface";
 import { SPAWN_PROCESS_DEFAULTS } from "../../modules/os-platform/interface";
 import { TestSelection } from "../../modules/test-selection/interface";
 import { hasTestFile } from "../../modules/test-selection/test-files";
@@ -33,10 +33,19 @@ const PlatformManifest = Schema.Struct({
   files: Schema.Array(Schema.NonEmptyString),
 });
 
-/** Verifies a cross-compile-only platform leg's compiled package under `dist/<platform.id>/`. */
-export function* verifyPlatformArtifact(platform: Platform): EffectGen<void, string, LibraryModules.OSPlatform | FileSystem.FileSystem> {
+const SMOKE_TEST_TIMEOUT_MS = 30_000;
+
+/**
+ * Verifies a platform leg's compiled package under `dist/<platform.id>/`, and when running on that platform's
+ * native OS/arch, executes the compiled AOT binary to confirm it boots cleanly (plus `--version` and `--help`
+ * for every `Cli` entrypoint).
+ */
+export function* verifyPlatformArtifact(
+  platform: Platform,
+): EffectGen<void, string, LibraryModules.OSPlatform | LibraryModules.Builder | FileSystem.FileSystem> {
   const fs = yield* FileSystem.FileSystem;
-  const rootDir = yield* (yield* libraryModules.OSPlatform).getCurrentDirectory();
+  const osPlatform = yield* libraryModules.OSPlatform;
+  const rootDir = yield* osPlatform.getCurrentDirectory();
   const packageDir = resolve(rootDir, OUTDIR, platform.id);
   const manifestPath = resolve(packageDir, PACKAGE_JSON_FILE);
   const binaryFile = platformBinaryFile(platform);
@@ -75,7 +84,97 @@ export function* verifyPlatformArtifact(platform: Platform): EffectGen<void, str
     return yield* Effect.fail(`${OUTDIR}/${platform.id}/${binaryFile} is not executable (mode ${(stat.mode & 0o777).toString(8)})`);
   }
 
+  const host = yield* osPlatform.getCurrentPlatform();
+  if (host.os === platform.os && host.cpu === platform.cpu) {
+    yield* smokeTestNativeBinary({
+      platform,
+      packageName: manifest.name,
+      binaryPath,
+      binaryFile,
+      rootDir,
+    });
+  } else {
+    yield* Effect.log(`Skipping native execution smoke-test for ${platform.id} on host ${host.os}-${host.cpu}`);
+  }
+
   yield* Effect.log(`Verified compiled platform package ${OUTDIR}/${platform.id} (${binaryFile}, ${Number(stat.size)} bytes)`);
+}
+
+/** Executes the compiled multi-call binary on its native runner to verify the AOT runtime and every `Cli` command boot cleanly. */
+function* smokeTestNativeBinary(input: {
+  readonly platform: Platform;
+  readonly packageName: string;
+  readonly binaryPath: string;
+  readonly binaryFile: string;
+  readonly rootDir: string;
+}): EffectGen<void, string, LibraryModules.OSPlatform | LibraryModules.Builder | FileSystem.FileSystem> {
+  const osPlatform = yield* libraryModules.OSPlatform;
+  const builder = yield* libraryModules.Builder;
+  const fs = yield* FileSystem.FileSystem;
+  const env = yield* Effect.sync(checkEnvironment);
+
+  const direct = yield* osPlatform.spawnProcess({
+    ...SPAWN_PROCESS_DEFAULTS,
+    command: input.binaryPath,
+    args: [],
+    maybeEnv: Option.some(env),
+    maybeTimeoutMs: Option.some(SMOKE_TEST_TIMEOUT_MS),
+  });
+  const directOutput = [direct.stdout, direct.stderr].join("\n").trim();
+  const expectedNotice = `Unknown ${input.packageName} command "${MULTI_CALL_BINARY}"`;
+  if (direct.exitCode !== 1 || !directOutput.includes(expectedNotice)) {
+    return yield* Effect.fail(
+      `Native binary smoke-test failed for ${OUTDIR}/${input.platform.id}/${input.binaryFile}:` +
+        ` expected exit 1 with "${expectedNotice}", got exit ${direct.exitCode}${directOutput.length > 0 ? `:\n${directOutput}` : " (no output)"}`,
+    );
+  }
+
+  const cliCommands = yield* builder.listCompletionCommands(input.rootDir);
+  if (cliCommands.length === 0) {
+    yield* Effect.log(`Native binary smoke-test passed for ${OUTDIR}/${input.platform.id}/${input.binaryFile} (dispatcher verified)`);
+    return;
+  }
+
+  const fsOp = <A>(effect: Effect.Effect<A, { readonly message: string }>): Effect.Effect<A, string> =>
+    pipe(
+      effect,
+      Effect.mapError((e) => e.message),
+    );
+
+  yield* Effect.acquireUseRelease(
+    fsOp(fs.makeTempDirectory({ prefix: "jive-smoke-" })),
+    (smokeDir) =>
+      Effect.gen(function* () {
+        for (const cmd of cliCommands) {
+          const executableName = input.platform.os === "win32" ? `${cmd}${WINDOWS_EXECUTABLE_SUFFIX}` : cmd;
+          const cmdPath = resolve(smokeDir, executableName);
+          yield* fsOp(fs.copyFile(input.binaryPath, cmdPath));
+          if (input.platform.os !== "win32") {
+            yield* fsOp(fs.chmod(cmdPath, 0o755));
+          }
+          for (const flag of ["--version", "--help"] as const) {
+            const ran = yield* osPlatform.spawnProcess({
+              ...SPAWN_PROCESS_DEFAULTS,
+              command: cmdPath,
+              args: [flag],
+              maybeCwd: Option.some(smokeDir),
+              maybeEnv: Option.some(env),
+              maybeTimeoutMs: Option.some(SMOKE_TEST_TIMEOUT_MS),
+            });
+            const output = [ran.stdout, ran.stderr].join("\n").trim();
+            if (ran.exitCode !== 0 || ran.stdout.trim().length === 0) {
+              return yield* Effect.fail(
+                `Native binary smoke-test failed for "${cmd} ${flag}" (${OUTDIR}/${input.platform.id}/${input.binaryFile}):` +
+                  ` exit ${ran.exitCode}${output.length > 0 ? `:\n${output}` : " (no output)"}`,
+              );
+            }
+          }
+        }
+      }),
+    (smokeDir) => fsOp(fs.remove(smokeDir, { recursive: true, force: true })),
+  );
+
+  yield* Effect.log(`Native binary smoke-test passed for ${OUTDIR}/${input.platform.id}/${input.binaryFile} (${cliCommands.join(", ")})`);
 }
 
 /** Runs one check's program in the package's folder, and says how it exited. */
@@ -166,12 +265,12 @@ function* selectTests(changed: ChangedFiles): EffectGen<TestSelection, string, A
 
 export const audit = makeCicdCommand(
   "audit",
-  "type-check every TypeScript file git tracks, run the test files that depend on a file changed since the branch's last passed pipeline run, lint it, check its formatting and validate renovate.json (or verify the compiled platform artifact on cross-compile-only JIVE_BUILD_TARGET legs)",
+  "type-check every TypeScript file git tracks, run the test files that depend on a file changed since the branch's last passed pipeline run, lint it, check its formatting and validate renovate.json (or verify and smoke-test the compiled platform binary on platform JIVE_BUILD_TARGET legs)",
   function* () {
     const maybeTarget = yield* Effect.sync(() => environmentVariable(BUILD_TARGET_ENV_VAR_NAME));
     if (Option.isSome(maybeTarget)) {
       const target = maybeTarget.value.trim();
-      if (target !== BASE_PACKAGE_DIR && target !== PRIMARY_PLATFORM_TARGET) {
+      if (target !== BASE_PACKAGE_DIR) {
         const maybePlatform = findPlatformById(target);
         if (Option.isNone(maybePlatform)) {
           const valid = [BASE_PACKAGE_DIR, ...PLATFORMS.map((platform) => platform.id)].join(", ");

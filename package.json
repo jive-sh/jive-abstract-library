@@ -2,7 +2,7 @@
   "$schema": "./package.schema.json",
   "license": "MIT",
   "name": "jive-abstract-library",
-  "version": "0.32.0",
+  "version": "0.33.0",
   "type": "module",
   "publishConfig": {
     "access": "public",
@@ -27,7 +27,7 @@
   "scripts": {
     "jive:cicd:build:plan": "bun src/entrypoints/jive-library.ts cicd build-plan",
     "jive:cicd:build": "bun src/entrypoints/jive-library.ts cicd build && bun scripts/build-template.ts && bun scripts/pin-template-version.ts",
-    "jive:cicd:audit": "bun src/entrypoints/jive-library.ts cicd audit",
+    "jive:cicd:audit": "bun src/entrypoints/jive-library.ts cicd audit && bun scripts/audit-compiled-binary.ts",
     "jive:cicd:deploy:plan": "bun src/entrypoints/jive-library.ts cicd deploy-plan",
     "jive:cicd:upload-artifacts": "bun src/entrypoints/jive-library.ts cicd upload-artifacts",
     "jive:cicd:deploy": "JIVE_ORGANIZATION=jive-sh bun src/entrypoints/jive-library.ts cicd deploy",

@@ -20,9 +20,32 @@ export interface BunToolInput {
 export function* requireLintingBun(version: string): EffectGen<void, string> {
   if (Bun.semver.order(version, OLDEST_BUN) >= 0) return;
   return yield* Effect.fail(
-    `The audit lints and formats with Bun ${OLDEST_BUN} or later, and this jive-library runs on Bun ${version}.` +
-      ` Run it from source with Bun ${OLDEST_BUN}, or install a jive-abstract-library built with it`,
+    `The audit lints and formats with Bun ${OLDEST_BUN} or later, and "bun" on PATH is ${version}.` + ` Upgrade Bun to ${OLDEST_BUN} or later`,
   );
+}
+
+/** Verifies that `bun` is available on PATH and meets `OLDEST_BUN` for linting and formatting. */
+export function* ensureLintingBun(): EffectGen<void, string, LibraryModules.OSPlatform> {
+  const osPlatform = yield* libraryModules.OSPlatform;
+  const maybeBun = yield* osPlatform.findExecutable("bun");
+  if (Option.isNone(maybeBun)) {
+    return yield* Effect.fail(
+      `The audit lints and formats with Bun ${OLDEST_BUN} or later, and "bun" was not found on PATH.` +
+        ` Install Bun ${OLDEST_BUN} or later and ensure it is on PATH`,
+    );
+  }
+  const env = Record.remove(yield* Effect.sync(checkEnvironment), "BUN_OPTIONS");
+  const result = yield* osPlatform.spawnProcess({
+    ...SPAWN_PROCESS_DEFAULTS,
+    command: "bun",
+    args: ["--version"],
+    maybeEnv: Option.some(env),
+  });
+  const version = result.stdout.trim();
+  if (result.exitCode !== 0 || version.length === 0) {
+    return yield* Effect.fail(`Failed to determine "bun" version on PATH (exit ${result.exitCode}): ${result.stderr.trim() || "no output"}`);
+  }
+  yield* requireLintingBun(version);
 }
 
 /** The lint and format settings in this library's own package. */
@@ -31,19 +54,26 @@ export function* shippedSettingsPath(): EffectGen<string, never, LibraryModules.
 }
 
 /**
- * Runs `bun lint` or `bun fmt` on the Bun inside this process's own executable, which a compiled command becomes when
- * BUN_BE_BUN is set, so a package needs no Bun of its own. `--config` before the tool's name replaces the package's
- * bunfig.toml; after it, the package's would win. `--no-script` runs the tool even when package.json has a script by its name.
+ * Runs `bun lint` or `bun fmt` using `bun` on PATH with this package's shipped settings.
+ *
+ * Bun 1.5 AOT `--trim` binaries omit the embedded `bun` CLI (`BUN_BE_BUN=1` exits 70), so linting and formatting
+ * invoke `bun` on PATH just like `bun test` does. `--config` before the tool's name replaces the package's
+ * bunfig.toml; after it, the package's would win. `--no-script` runs the tool even when package.json has a script
+ * by its name.
  */
 export function* runBunTool(input: BunToolInput): EffectGen<ProcessResult, string, LibraryModules.OSPlatform> {
   const osPlatform = yield* libraryModules.OSPlatform;
+  const maybeBun = yield* osPlatform.findExecutable("bun");
+  if (Option.isNone(maybeBun)) {
+    return yield* Effect.fail(`Cannot run "bun ${input.tool}": "bun" was not found on PATH. Install Bun ${OLDEST_BUN} or later and ensure it is on PATH`);
+  }
   // BUN_OPTIONS adds arguments to every bun command, and `bun run` sets it from a package's .env file.
   const env = Record.remove(yield* Effect.sync(checkEnvironment), "BUN_OPTIONS");
   return yield* osPlatform.spawnProcess({
     ...SPAWN_PROCESS_DEFAULTS,
-    command: yield* osPlatform.getExecutablePath(),
+    command: "bun",
     args: [`--config=${yield* shippedSettingsPath()}`, input.tool, "--no-script", ...input.args],
-    maybeEnv: Option.some({ ...env, BUN_BE_BUN: "1" }),
+    maybeEnv: Option.some(env),
     stdout: input.stdout,
     stderr: "inherit",
   });
@@ -62,6 +92,5 @@ export function* bunToolCommand(input: Pick<BunToolInput, "tool" | "args">): Eff
   const osPlatform = yield* libraryModules.OSPlatform;
   const rootDir = yield* osPlatform.getCurrentDirectory();
   const settings = relative(rootDir, yield* shippedSettingsPath());
-  const command = Bun.isStandaloneExecutable ? `BUN_BE_BUN=1 ${Bun.$.escape(relative(rootDir, yield* osPlatform.getExecutablePath()))}` : "bun";
-  return [command, `--config=${Bun.$.escape(settings)}`, input.tool, "--no-script", ...input.args].join(" ");
+  return ["bun", `--config=${Bun.$.escape(settings)}`, input.tool, "--no-script", ...input.args].join(" ");
 }

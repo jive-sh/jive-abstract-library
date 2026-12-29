@@ -8,13 +8,18 @@ import { withCiStepTiming } from "../../public/ci-step-timing";
 import { packageRootDir } from "../../public/daemons";
 import { genPackageJsonSchema } from "../../public/dev-server";
 import { libraryModules, type LibraryModules } from "../../modules";
-import { BASE_PACKAGE_DIR, PLATFORMS, isCrossCompileOnlyTarget } from "../../modules/builder/interface";
+import { BASE_PACKAGE_DIR, PLATFORMS, isPlatformTarget } from "../../modules/builder/interface";
 import { makeCicdCommand } from "../../common/command";
 
 /**
  * Builds the package folders under dist/, writes package.schema.json, then installs the result on this machine.
- * When `JIVE_BUILD_TARGET` names a cross-compile-only platform leg (`darwin-arm64`, `darwin-x64`, `linux-arm64`,
- * `windows-x64`), builds only `dist/<target>/` and skips `package.schema.json` and local install.
+ *
+ * - When `JIVE_BUILD_TARGET` is unset (local build), compiles `dist/base/` and the current host platform only
+ *   (`localOnly: true`), since Bun 1.5 `--aot` builds natively per runner and does not cross-compile.
+ * - When `JIVE_BUILD_TARGET` names a platform target (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`,
+ *   `windows-x64`), builds only `dist/<target>/` and skips `package.schema.json` and local install.
+ * - When `JIVE_BUILD_TARGET=base`, builds `dist/base/` without wiping pre-existing platform folders and installs
+ *   locally only when no platform binary is needed or the host platform folder is already present.
  */
 export function* buildAndInstall(): EffectGen<void, string, LibraryModules.Builder | LibraryModules.JsonSchema | LibraryModules.Deployer> {
   const builder = yield* libraryModules.Builder;
@@ -22,10 +27,10 @@ export function* buildAndInstall(): EffectGen<void, string, LibraryModules.Build
   const maybeTarget = yield* Effect.sync(() => environmentVariable(BUILD_TARGET_ENV_VAR_NAME));
   const result = yield* withCiStepTiming(
     "build:compile",
-    Effect.gen(() => builder.build({ localOnly: false, maybeTarget })),
+    Effect.gen(() => builder.build({ localOnly: Option.isNone(maybeTarget), maybeTarget })),
   );
 
-  if (Option.isSome(maybeTarget) && isCrossCompileOnlyTarget(maybeTarget.value.trim())) {
+  if (Option.isSome(maybeTarget) && isPlatformTarget(maybeTarget.value.trim())) {
     yield* Effect.log(`Build complete (${maybeTarget.value.trim()})`);
     return;
   }
@@ -38,10 +43,10 @@ export function* buildAndInstall(): EffectGen<void, string, LibraryModules.Build
 
   const isBaseTarget = Option.exists(maybeTarget, (target) => target.trim() === BASE_PACKAGE_DIR);
   const maybeHostPlatform = Arr.findFirst(PLATFORMS, (platform) => platform.os === process.platform && platform.cpu === process.arch);
-  const canInstallHost = result.platforms.length === 0 || Option.exists(maybeHostPlatform, (host) => result.platforms.includes(host.id));
+  const canInstallHost = !result.hasCommands || Option.exists(maybeHostPlatform, (host) => result.platforms.includes(host.id));
 
   if (isBaseTarget && !canInstallHost) {
-    yield* Effect.log(`Skipping local install during ${BASE_PACKAGE_DIR} assembly (host platform ${process.platform}-${process.arch} is not present in dist/)`);
+    yield* Effect.log(`Skipping local install during ${BASE_PACKAGE_DIR} build (host platform ${process.platform}-${process.arch} is not present in dist/)`);
     yield* Effect.log("Build complete");
     return;
   }

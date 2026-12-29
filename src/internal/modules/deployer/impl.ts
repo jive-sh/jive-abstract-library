@@ -7,7 +7,7 @@ import { isPrivateManifest, privatePackageLine, readManifestFile, updateManifest
 import type { DeployPlan } from "../../public/deploy-plan";
 import { withCiStepTiming } from "../../public/ci-step-timing";
 import { libraryModules } from "../index";
-import { BASE_PACKAGE_DIR, PLATFORMS } from "../builder/interface";
+import { BASE_PACKAGE_DIR, PLATFORMS, findPlatformById } from "../builder/interface";
 import type { PackedTarball } from "../npm/interface";
 import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";
 import type { DeployInput, IDeployer, PlanInput } from "./interface";
@@ -103,7 +103,7 @@ export class DeployerImpl
       // published as a separate package (`<name>-linux-x64`) instead of a version of `<name>`.
       yield* this.updateManifest(packageDir, { name, version: stamped });
       // Restore 0755 on non-Windows binaries before packing: GitHub Actions artifact zipping strips POSIX mode bits.
-      if (platform !== "windows-x64") {
+      if (Option.exists(findPlatformById(platform), (entry) => entry.os !== "win32")) {
         const binaryPath = resolve(packageDir, MULTI_CALL_BINARY);
         const fs = this.getDependency(FileSystem.FileSystem);
         const exists = yield* pipe(

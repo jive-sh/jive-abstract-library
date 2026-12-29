@@ -39,17 +39,9 @@ export const BuildPlanTask = Schema.Struct({
 });
 export type BuildPlanTask = typeof BuildPlanTask.Type;
 
-/** Post-matrix `assemble` job configuration in `jive:cicd:build:plan` stdout. */
-export const AssembleConfig = Schema.Struct({
-  runsOn: RunsOn,
-  requiredSecrets: RequiredSecrets,
-});
-export type AssembleConfig = typeof AssembleConfig.Type;
-
 /**
- * What the `jive:cicd:build:plan` hook prints on stdout: the matrix of build targets, whether they run in
- * parallel or sequentially, and the post-matrix `assemble` runner configuration (required whenever `tasks`
- * is non-empty).
+ * What the `jive:cicd:build:plan` hook prints on stdout: the matrix of build targets and whether they run in
+ * parallel or sequentially.
  *
  * Exported so every abstract prints the exact shape Jive's reusable pipeline validates (`CICD_API.md`).
  */
@@ -65,10 +57,5 @@ export const BuildPlan = Schema.Struct({
     }),
   ),
   ordering: PlanOrdering,
-  assemble: Schema.optionalKey(AssembleConfig),
-}).check(
-  Schema.makeFilter((plan) =>
-    plan.tasks.length === 0 || Option.isSome(Option.fromUndefinedOr(plan.assemble)) ? true : "assemble is required when tasks is non-empty",
-  ),
-);
+});
 export type BuildPlan = typeof BuildPlan.Type;

@@ -23,36 +23,36 @@ const WORKFLOW_RUN_CONTEXT: PipelineContext = {
   event: { type: "DIRECT_WORKFLOW_RUN" },
 };
 
-test("computeBuildPlan returns base task for pure libraries and platform tasks for CLI/daemon packages", () => {
+test("computeBuildPlan returns base task for pure libraries and parallel base + native platform tasks for CLI/daemon packages", () => {
   expect(computeBuildPlan({ hasCommands: false, maybeContext: Option.some(PIPELINE_CONTEXT_EXAMPLE) })).toEqual({
     tasks: [{ id: "base", runsOn: "ubuntu-latest", requiredSecrets: [] }],
     ordering: "parallel",
-    assemble: { runsOn: "ubuntu-latest", requiredSecrets: [] },
   });
 
   expect(computeBuildPlan({ hasCommands: false, maybeContext: Option.some(PR_CONTEXT) })).toEqual({
     tasks: [{ id: "base", runsOn: "ubuntu-latest", requiredSecrets: [] }],
     ordering: "parallel",
-    assemble: { runsOn: "ubuntu-latest", requiredSecrets: [] },
   });
 
   expect(computeBuildPlan({ hasCommands: true, maybeContext: Option.some(PR_CONTEXT) })).toEqual({
-    tasks: [{ id: "linux-x64", runsOn: "ubuntu-latest", requiredSecrets: [] }],
+    tasks: [
+      { id: "base", runsOn: "ubuntu-latest", requiredSecrets: [] },
+      { id: "linux-x64", runsOn: "ubuntu-latest", requiredSecrets: [] },
+    ],
     ordering: "parallel",
-    assemble: { runsOn: "ubuntu-latest", requiredSecrets: [] },
   });
 
   for (const maybeContext of [Option.some(PIPELINE_CONTEXT_EXAMPLE), Option.some(WORKFLOW_RUN_CONTEXT), Option.none<PipelineContext>()]) {
     expect(computeBuildPlan({ hasCommands: true, maybeContext })).toEqual({
       tasks: [
-        { id: "darwin-arm64", runsOn: "ubuntu-latest", requiredSecrets: [] },
-        { id: "darwin-x64", runsOn: "ubuntu-latest", requiredSecrets: [] },
-        { id: "linux-arm64", runsOn: "ubuntu-latest", requiredSecrets: [] },
+        { id: "base", runsOn: "ubuntu-latest", requiredSecrets: [] },
+        { id: "darwin-arm64", runsOn: "macos-latest", requiredSecrets: [] },
+        { id: "darwin-x64", runsOn: "macos-15-intel", requiredSecrets: [] },
+        { id: "linux-arm64", runsOn: "ubuntu-24.04-arm", requiredSecrets: [] },
         { id: "linux-x64", runsOn: "ubuntu-latest", requiredSecrets: [] },
-        { id: "windows-x64", runsOn: "ubuntu-latest", requiredSecrets: [] },
+        { id: "windows-x64", runsOn: "windows-latest", requiredSecrets: [] },
       ],
       ordering: "parallel",
-      assemble: { runsOn: "ubuntu-latest", requiredSecrets: [] },
     });
   }
 });
@@ -79,7 +79,7 @@ async function runBuildPlan(input: { readonly files: Readonly<Record<string, str
   return { stdout, stderr, exitCode };
 }
 
-test("CLI prints pure JSON BuildPlan for pure libraries, PR CLI builds, and full 5-platform CLI/daemon builds", async () => {
+test("CLI prints pure JSON BuildPlan for pure libraries, PR CLI builds, and full 6-task CLI/daemon builds", async () => {
   const pureLib = await runBuildPlan({
     files: { "src/index.ts": "export const x = 1;\n", "src/entrypoints/helper.test.ts": "export {};\n" },
     maybePipelineContext: Option.some(JSON.stringify(PIPELINE_CONTEXT_EXAMPLE)),
@@ -88,7 +88,6 @@ test("CLI prints pure JSON BuildPlan for pure libraries, PR CLI builds, and full
   expect(Schema.decodeUnknownSync(Schema.fromJsonString(BuildPlan), { onExcessProperty: "error" })(pureLib.stdout)).toEqual({
     tasks: [{ id: "base", runsOn: "ubuntu-latest", requiredSecrets: [] }],
     ordering: "parallel",
-    assemble: { runsOn: "ubuntu-latest", requiredSecrets: [] },
   });
 
   const prCli = await runBuildPlan({
@@ -97,9 +96,11 @@ test("CLI prints pure JSON BuildPlan for pure libraries, PR CLI builds, and full
   });
   expect(prCli.exitCode).toBe(0);
   expect(Schema.decodeUnknownSync(Schema.fromJsonString(BuildPlan), { onExcessProperty: "error" })(prCli.stdout)).toEqual({
-    tasks: [{ id: "linux-x64", runsOn: "ubuntu-latest", requiredSecrets: [] }],
+    tasks: [
+      { id: "base", runsOn: "ubuntu-latest", requiredSecrets: [] },
+      { id: "linux-x64", runsOn: "ubuntu-latest", requiredSecrets: [] },
+    ],
     ordering: "parallel",
-    assemble: { runsOn: "ubuntu-latest", requiredSecrets: [] },
   });
 
   const daemonCommit = await runBuildPlan({
@@ -108,6 +109,7 @@ test("CLI prints pure JSON BuildPlan for pure libraries, PR CLI builds, and full
   });
   expect(daemonCommit.exitCode).toBe(0);
   expect(Schema.decodeUnknownSync(Schema.fromJsonString(BuildPlan), { onExcessProperty: "error" })(daemonCommit.stdout).tasks.map((t) => t.id)).toEqual([
+    "base",
     "darwin-arm64",
     "darwin-x64",
     "linux-arm64",
@@ -121,7 +123,7 @@ test("CLI prints pure JSON BuildPlan for pure libraries, PR CLI builds, and full
     maybePipelineContext: Option.none(),
   });
   expect(localCli.exitCode).toBe(0);
-  expect(Schema.decodeUnknownSync(Schema.fromJsonString(BuildPlan), { onExcessProperty: "error" })(localCli.stdout).tasks).toHaveLength(5);
+  expect(Schema.decodeUnknownSync(Schema.fromJsonString(BuildPlan), { onExcessProperty: "error" })(localCli.stdout).tasks).toHaveLength(6);
 
   // Malformed JIVE_PIPELINE_CONTEXT fails loudly without polluting stdout.
   const badContext = await runBuildPlan({

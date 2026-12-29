@@ -6,45 +6,45 @@ export interface Platform {
   readonly target: string;
   readonly os: string;
   readonly cpu: string;
+  readonly runsOn: string;
 }
 
 export const PLATFORMS = [
-  { id: "darwin-arm64", target: "bun-darwin-arm64", os: "darwin", cpu: "arm64" },
-  { id: "darwin-x64", target: "bun-darwin-x64", os: "darwin", cpu: "x64" },
-  { id: "linux-arm64", target: "bun-linux-arm64", os: "linux", cpu: "arm64" },
-  { id: "linux-x64", target: "bun-linux-x64", os: "linux", cpu: "x64" },
-  { id: "windows-x64", target: "bun-windows-x64", os: "win32", cpu: "x64" },
+  { id: "darwin-arm64", target: "bun-darwin-arm64", os: "darwin", cpu: "arm64", runsOn: "macos-latest" },
+  { id: "darwin-x64", target: "bun-darwin-x64", os: "darwin", cpu: "x64", runsOn: "macos-15-intel" },
+  { id: "linux-arm64", target: "bun-linux-arm64", os: "linux", cpu: "arm64", runsOn: "ubuntu-24.04-arm" },
+  { id: "linux-x64", target: "bun-linux-x64", os: "linux", cpu: "x64", runsOn: "ubuntu-latest" },
+  { id: "windows-x64", target: "bun-windows-x64", os: "win32", cpu: "x64", runsOn: "windows-latest" },
 ] as const satisfies readonly Platform[];
 
 /** Folder the base package is built into, alongside one folder per platform id. */
 export const BASE_PACKAGE_DIR = "base";
-
-/** Primary host leg that builds `dist/base/`, installs locally, and runs the full audit suite in CI. */
-export const PRIMARY_PLATFORM_TARGET = "linux-x64";
 
 /** Looks up a supported AoT platform target by its `JIVE_BUILD_TARGET` id (e.g. `"linux-x64"`). */
 export function findPlatformById(id: string): Option.Option<Platform> {
   return Arr.findFirst(PLATFORMS, (platform) => platform.id === id);
 }
 
-/** True for the 4 cross-compile-only legs (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `windows-x64`). */
-export function isCrossCompileOnlyTarget(id: string): boolean {
-  return id !== PRIMARY_PLATFORM_TARGET && PLATFORMS.some((platform) => platform.id === id);
+/** True when `id` names one of the native platform binary targets (`PLATFORMS`). */
+export function isPlatformTarget(id: string): boolean {
+  return PLATFORMS.some((platform) => platform.id === id);
 }
 
 export interface BuildInput {
-  /** Build only the current machine's platform package, for a faster local turnaround. */
+  /** Build only the current machine's platform package, for a faster local turnaround (and native Bun AOT builds). */
   readonly localOnly: boolean;
   /**
    * Optional `JIVE_BUILD_TARGET` value (`"base"` or a platform id from `PLATFORMS`).
-   * When none, builds `dist/base/` and all target platforms (or the local platform when `localOnly` is true).
+   * When none, builds `dist/base/` and the local platform (or all platforms when `localOnly` is false).
    */
   readonly maybeTarget: Option.Option<string>;
 }
 
 export interface BuildResult {
-  /** Platform ids built (or preserved during `"base"` assembly), each of which has a folder under dist/. */
+  /** Platform ids built (or preserved during `"base"`), each of which has a folder under dist/. */
   readonly platforms: ReadonlyArray<string>;
+  /** Whether this package defines CLI entrypoints or daemons (which require a host platform binary to install locally). */
+  readonly hasCommands: boolean;
 }
 
 export interface IBuilder {

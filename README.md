@@ -61,10 +61,10 @@ Jive's reusable pipeline runs each `jive:cicd:*` script with no arguments
 
 | Hook | What `jive-library` does |
 | --- | --- |
-| `build-plan` | Inspects `src/entrypoints/` and `src/daemons/` plus `JIVE_PIPELINE_CONTEXT` (optional when run locally) and prints a `BuildPlan` JSON on stdout: pure libraries plan a single `base` task; CLI/daemon packages plan a fast single `linux-x64` task on `PULL_REQUEST`, and all 5 platform targets (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, `windows-x64`) in parallel on `COMMIT` / `DIRECT_WORKFLOW_RUN`, each followed by post-matrix `assemble` on `ubuntu-latest` |
-| `build` | Target-aware via `JIVE_BUILD_TARGET`. When unset (local dev or legacy callers), builds `dist/base` and all 5 platforms (reusing compiled emit and binaries via `dist/.jive-build-manifest.json` when build inputs are unchanged or only metadata/copied files changed and no source file imports `package.json`), writes `package.schema.json`, and installs locally. When set to `linux-x64`, builds `dist/base` and `dist/linux-x64`, writes `package.schema.json`, and installs locally for full audit. When set to a cross-compile-only platform (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `windows-x64`), compiles only `dist/<target>/` and skips `dist/base/` and local install. When set to `base` (post-matrix `assemble` or pure-library matrix leg), builds `dist/base/` without wiping pre-existing `dist/<platform>/` directories, restores `0755` permissions on non-Windows `multi-call-binary` files stripped by GitHub Actions artifact zipping, and never recompiles pre-built platform binaries |
-| `audit` | Target-aware via `JIVE_BUILD_TARGET`. When unset, `base`, or `linux-x64`, runs the full audit: `tsc --noEmit -p tsconfig.json` (skipped when comparing against a passed run with zero code, config, or dependency changes, such as a `package.json` version-only bump), `bun test` on the test files that depend on a file or dependency changed since the branch last passed ([below](#which-tests-the-audit-runs)), `renovate.json` validation, and `bun lint` / type-aware rules / `bun fmt` ([below](#the-shared-lint-and-format-settings)). When set to one of the 4 cross-compile-only targets (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `windows-x64`), verifies the compiled `dist/<target>/package.json` and non-empty `multi-call-binary(.exe)` artifact without redundantly re-running the host test and lint suite |
-| `deploy-plan` | In unified plan mode (`JIVE_DEPLOY_ENVIRONMENT` unset, called from `assemble`), reads `JIVE_PIPELINE_CONTEXT` and prints a `UnifiedDeployPlan` JSON: when the package is not `private`, the event is `COMMIT` or `DIRECT_WORKFLOW_RUN`, `sourceBranch` is `"main"`, and npm does not already list `dist/base/package.json`'s version, schedules `Publish Tag latest` on `ubuntu-latest` requiring `["NPM_TOKEN"]`; otherwise prints `{"tasks":[],"ordering":"sequential"}`. When `JIVE_DEPLOY_ENVIRONMENT` is set (legacy fallback), prints `{"deploy":false}` or `{"deploy":true,"url":"<its npm page>"}` |
+| `build-plan` | Inspects `src/entrypoints/` and `src/daemons/` plus `JIVE_PIPELINE_CONTEXT` (optional when run locally) and prints a `BuildPlan` JSON (`{ tasks, ordering }`) on stdout: pure libraries plan a single `base` task on `ubuntu-latest`; CLI/daemon packages plan 2 parallel tasks (`base`, `linux-x64`) on `ubuntu-latest` for `PULL_REQUEST`, and 6 parallel tasks (`base` on `ubuntu-latest`, `darwin-arm64` on `macos-latest`, `darwin-x64` on `macos-15-intel`, `linux-arm64` on `ubuntu-24.04-arm`, `linux-x64` on `ubuntu-latest`, `windows-x64` on `windows-latest`) on `COMMIT` / `DIRECT_WORKFLOW_RUN` / local |
+| `build` | Target-aware via `JIVE_BUILD_TARGET`. When unset (local dev), builds `dist/base/` and the current host platform only (`localOnly: true`, since Bun 1.5 `--aot --trim` compiles natively and does not cross-compile; reusing emit and binaries via `dist/.jive-build-manifest.json` when inputs are unchanged), writes `package.schema.json`, and installs locally. When set to `base`, builds only `dist/base/` (without wiping pre-existing `dist/<platform>/` directories if present locally), writes `package.schema.json`, and skips local install for CLI/daemon packages when no host platform binary is present. When set to any platform target (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, `windows-x64`), compiles only `dist/<target>/` with Bun 1.5 native AOT (`--compile --aot --trim --aot-allow-code-from-disk --compile-autoload-package-json`) without writing `dist/base/` (preventing artifact merge collisions) and skips `package.schema.json` and local install |
+| `audit` | Target-aware via `JIVE_BUILD_TARGET`. When unset or `base`, runs the full source audit: `tsc --noEmit -p tsconfig.json` (skipped when comparing against a passed run with zero code, config, or dependency changes, such as a `package.json` version-only bump), `bun test` on the test files that depend on a file or dependency changed since the branch last passed ([below](#which-tests-the-audit-runs)), `renovate.json` validation, and `bun lint` / type-aware rules / `bun fmt` ([below](#the-shared-lint-and-format-settings)). When set to any platform target (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, `windows-x64`), verifies `dist/<target>/package.json` and `multi-call-binary(.exe)` and natively smoke-tests the compiled AOT binary on its native runner (multi-call dispatcher plus `--version` and `--help` on every `Cli` command) without redundantly re-running host tests or lint |
+| `deploy-plan` | In unified plan mode (`JIVE_DEPLOY_ENVIRONMENT` unset, called post-matrix after `dist/` artifacts merge), reads `JIVE_PIPELINE_CONTEXT` and prints a `UnifiedDeployPlan` JSON: when the package is not `private`, the event is `COMMIT` or `DIRECT_WORKFLOW_RUN`, `sourceBranch` is `"main"`, and npm does not already list `dist/base/package.json`'s version, schedules `Publish Tag latest` on `ubuntu-latest` requiring `["NPM_TOKEN"]`; otherwise prints `{"tasks":[],"ordering":"sequential"}`. When `JIVE_DEPLOY_ENVIRONMENT` is set (legacy fallback), prints `{"deploy":false}` or `{"deploy":true,"url":"<its npm page>"}` |
 | `upload-artifacts` | Nothing; publishing happens in `deploy`, per planned task |
 | `deploy` | Stamps `dist/base/` and every `dist/<platform>/` folder with the environment's version (bare on `latest`, a prerelease elsewhere), ensures `0755` on non-Windows binaries before packing so executable bits survive into tarballs, and publishes them under the environment's dist-tag |
 
@@ -83,7 +83,7 @@ When `JIVE_CI_STEP_TIMINGS_FILE` is set (automatically managed in CI by `withCiC
 - `build`: `build:compile`, `build:completions` (when probing entrypoints), `build:base`, `build:compile:<platform>`
   (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, `windows-x64`), `build:install-local`
 - `audit`: `audit:tsc`, `audit:test`, `audit:renovate`, `audit:lint`, `audit:type-aware-lint`, `audit:fmt` (or
-  `audit:platform-artifact` on cross-compile-only legs)
+  `audit:platform-artifact` on platform binary legs)
 - `deploy`: `deploy:pack`, `deploy:publish:<platform>`, `deploy:wait-npm`, `deploy:publish:base`
 
 Other abstracts can reuse the exported `withCiStepTiming` and `recordCiStepTiming` helpers from `src/index.ts` to record
@@ -285,9 +285,9 @@ After the type check and the tests, the audit runs [`bun lint`](https://bun.com/
 **A package turns this on by running the audit**, with no setting to add: its `jive:cicd:audit` script is
 `jive-library cicd audit`, as [above](#a-package-built-with-it), and the lint comes with the version of
 `jive-abstract-library` it installs. A package of another abstract gets it when that abstract's audit runs
-[`runLibraryHook("audit")`](#for-abstracts-extending-this-one). Both tools run on the Bun that `jive-library` was
-compiled with, and the three rules on the TypeScript 7.1 this package installs, so a package's own versions of Bun and
-TypeScript don't matter. A new version of `jive-abstract-library` can bring new rules.
+[`runLibraryHook("audit")`](#for-abstracts-extending-this-one). Both tools run via `bun` on `PATH` (Bun 1.5.0 or later),
+and the three rules on the TypeScript 7.1 this package installs, so a package's own version of TypeScript doesn't matter.
+A new version of `jive-abstract-library` can bring new rules.
 
 **`null` and `undefined` are banned**, in every written form. A value that may be absent is an Effect
 [`Option`](https://effect.website/docs/data-types/option/):
@@ -373,7 +373,7 @@ src/ages.ts
 ✗ type-aware rules failed: fix each finding above: it names the file, the line, the rule and what to use instead
     Lint again, without the rest of the audit: node_modules/jive-abstract-library/bin/jive-library lint
 ✗ bun fmt failed: the files listed above aren't formatted. Format them with:
-    BUN_BE_BUN=1 node_modules/jive-abstract-library/bin/jive-library --config=node_modules/jive-abstract-library/bunfig.toml fmt --no-script --no-config --no-editorconfig
+    bun --config=node_modules/jive-abstract-library/bunfig.toml fmt --no-script --no-config --no-editorconfig
 ```
 
 Under GitHub Actions, the findings of `bun lint` and the type-aware rules are also annotations on their lines.
@@ -416,11 +416,10 @@ it left them out.
 **To format a package**, run this in its folder. The audit prints the command when a file needs it:
 
 ```sh
-BUN_BE_BUN=1 node_modules/.bin/jive-library --config=node_modules/jive-abstract-library/bunfig.toml fmt --no-script --no-config --no-editorconfig
+bun --config=node_modules/jive-abstract-library/bunfig.toml fmt --no-script --no-config --no-editorconfig
 ```
 
-`BUN_BE_BUN=1` makes a compiled command act as the `bun` inside it. Lines are up to 160 characters, and the rest of the layout
-is Bun's default (2 spaces, double quotes, semicolons).
+Lines are up to 160 characters, and the rest of the layout is Bun's default (2 spaces, double quotes, semicolons).
 
 **Formatting changes a file's layout and leaves its strings alone, with three exceptions.** By default, Bun also formats the
 GraphQL, CSS, HTML and Markdown inside template literals, which changes the strings the program reads. The settings here turn
@@ -450,7 +449,7 @@ An `.editorconfig` and scripts named `lint` or `fmt` may stay: the audit doesn't
 Every other abstract builds its CLI from this package's exports in [`src/index.ts`](src/index.ts) rather than
 restating them: `Cli` (the command tree, its help and Tab completion), `makeCicdCommandFactory` (the hooks' input
 reading, output printing, telemetry, and exit codes, including `makeBuildPlanCommand` and `makeUnifiedDeployPlanCommand`),
-shared plan schemas (`RunsOn`, `PlanOrdering`, `BuildPlanTask`, `AssembleConfig`, `BuildPlan`, `UnifiedDeployPlanTask`,
+shared plan schemas (`RunsOn`, `PlanOrdering`, `BuildPlanTask`, `BuildPlan`, `UnifiedDeployPlanTask`,
 `UnifiedDeployPlan`, and legacy `DeployPlan`), `makeJivePackageJsonSchema` (the fields every Jive package has, plus the
 abstract's own block), `OSPlatform` (running processes, and reading the environment and the machine),
 `Git`, `PipelineHistory`, `TestSelector`, `ChangeImpact`, `findChangedFiles`, `diffPackageJson`, and `diffBunLock` (shared change detection, structural manifest/lockfile diffing, and dependency-graph selection for custom test suites such as E2E tests), `discoverLibrarySchema` and `resolveCopyEntries` (the `library` block narrowed to a package's

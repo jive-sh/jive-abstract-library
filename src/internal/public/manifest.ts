@@ -129,29 +129,6 @@ export const CicdSchema = Schema.Struct({
 export type CicdConfig = Schema.Schema.Type<typeof CicdSchema>;
 
 /**
- * The daemons a package ships, by `src/daemons/` file name without its extension.
- *
- * A list and not a map: there is nothing left to configure per daemon, because **where the package is
- * installed decides how many of its daemons exist**. The registration id is derived from the installed
- * package's directory, so a globally installed copy has one daemon and each project that installs its own
- * copy has its own — which is what the person installing it already decided, in the only place that can
- * honour the decision.
- *
- * An earlier version had each daemon declare `local` or `global` instead. That was a second source of truth
- * that disagreed with the real one: a `global` daemon installed into two projects registered once, pointing
- * at whichever installed last, so uninstalling the second took the first project's daemon away — the exact
- * failure `local` was there to prevent. A `local` daemon installed globally collapsed to one id anyway.
- *
- * The list still has to be written down, because it is not configuration: a file dropped into
- * `src/daemons/` would otherwise acquire a start-at-login registration on every user's machine without the
- * manifest ever saying so.
- */
-const DaemonDeclarations = Schema.Array(Schema.NonEmptyString);
-
-const daemonsDescription =
-  'Every `src/daemons/` entry, by file name without its extension, e.g. ["ozy-signing-agent"]. The build fails if this and the files disagree. Each installed copy of the package gets its own registration, so how many daemons run is decided by where the package is installed, not here.';
-
-/**
  * Files and folders copied verbatim into the published package, by path from the package root. Which paths are
  * allowed is decided by the package's files (`listCopyablePaths`), so the decoder takes any list and the build checks
  * it against them, while the generated JSON Schema offers exactly the allowed paths.
@@ -163,34 +140,21 @@ const copyDescription =
   RESERVED_COPY_PATHS.map((path) => `"${path}"`).join(", ") +
   ", and a node_modules or .git folder at any depth. The build fails on an entry that does not exist.";
 
-/** What `makeLibrarySchema` narrows the `library` block to: the daemons and copyable paths a package actually has. */
+/** What `makeLibrarySchema` narrows the `library` block to: the copyable paths a package actually has. */
 export interface LibrarySchemaInput {
-  readonly daemonNames: ReadonlyArray<string>;
   readonly copyablePaths: ReadonlyArray<string>;
 }
 
 /**
  * The `library` block — configuration owned by this template, as `cicd` is owned by the pipeline.
  *
- * `daemonNames` pins the rendered JSON Schema to exactly the daemons a package actually has: any order,
- * no duplicates, nothing missing and nothing extra. `copyablePaths` limits `copy` to the package's own files and
- * folders that the build neither generates nor manages. The decoded type is unchanged, so the same
- * `PackageJson` type describes both forms.
+ * `copyablePaths` limits `copy` to the package's own files and folders that the build neither generates nor
+ * manages. The decoded type is unchanged, so the same `PackageJson` type describes both forms.
  *
  * Exported so other templates can embed it rather than restate it.
  */
 export function makeLibrarySchema(input: LibrarySchemaInput): typeof LibrarySchema {
   return Schema.Struct({
-    daemons: DaemonDeclarations.annotate({ description: daemonsDescription }).check(
-      Schema.makeFilter(() => true, {
-        toJsonSchema: () => ({
-          items: { enum: [...input.daemonNames] },
-          uniqueItems: true,
-          minItems: input.daemonNames.length,
-          maxItems: input.daemonNames.length,
-        }),
-      }),
-    ),
     copy: CopyDeclarations.annotate({ description: copyDescription }).check(
       Schema.makeFilter(() => true, {
         toJsonSchema: () => ({
@@ -203,7 +167,6 @@ export function makeLibrarySchema(input: LibrarySchemaInput): typeof LibrarySche
 }
 
 export const LibrarySchema = Schema.Struct({
-  daemons: DaemonDeclarations.annotate({ description: daemonsDescription }),
   copy: CopyDeclarations.annotate({ description: copyDescription }),
 });
 export type LibraryConfig = Schema.Schema.Type<typeof LibrarySchema>;
@@ -294,11 +257,10 @@ export function makeJivePackageJsonSchema<const AbstractFields extends Schema.St
 }
 
 /**
- * This template's package.json schema, narrowed to the daemons a package actually ships and the paths it may copy.
+ * This template's package.json schema, narrowed to the paths a package may copy.
  *
- * This is the function a template's `genPackageJsonSchema` hook ultimately returns: given the daemon
- * entrypoints and files found on disk, it yields the schema that makes declaring the daemons mandatory and offers
- * only copyable paths.
+ * This is the function a template's `genPackageJsonSchema` hook ultimately returns: given the files found on disk,
+ * it yields the schema that offers only copyable paths.
  */
 export function makePackageJsonSchema(input: LibrarySchemaInput): typeof PackageJsonSchema {
   return withCicdPlanCheck(

@@ -55,7 +55,7 @@ test("another abstract's block decodes beside cicd", async () => {
 
 test("a private package needs no npm token among its secrets, and says that it is private", async () => {
   const cicd = { ...manifest.jive.cicd, requiredSecrets: [] };
-  const library = { daemons: [], copy: [] };
+  const library = { copy: [] };
   const result = await loadWith(PackageJsonSchema, JSON.stringify({ ...manifest, jive: { cicd, library } }));
   expect(
     Result.map(result, (loaded) => ({
@@ -84,7 +84,7 @@ test("a reserved environment name is rejected for every abstract, not only the l
   expect(() => Schema.decodeUnknownSync(OtherAbstractSchema)(withLocal)).toThrow(/reserved/);
 });
 
-test("a legacy library package.json with an excess provisionWithJive key still decodes cleanly", async () => {
+test("a legacy library package.json with excess daemons or provisionWithJive keys still decodes cleanly", async () => {
   const legacyLibraryManifest = JSON.stringify({
     $schema: manifest.$schema,
     name: manifest.name,
@@ -93,11 +93,11 @@ test("a legacy library package.json with an excess provisionWithJive key still d
     scripts: manifest.scripts,
     jive: {
       cicd: manifest.jive.cicd,
-      library: { daemons: [], copy: ["README.md"] },
+      library: { daemons: ["watcher"], copy: ["README.md"] },
     },
   }).replace('"copy":["README.md"]', '"copy":["README.md"],"provisionWithJive":null');
   const result = await loadWith(PackageJsonSchema, legacyLibraryManifest);
-  expect(Result.isSuccess(result) && result.success.jive.library).toEqual({ daemons: [], copy: ["README.md"] });
+  expect(Result.isSuccess(result) && result.success.jive.library).toEqual({ copy: ["README.md"] });
 });
 
 test("a plan-driven package defining jive:cicd:build:plan needs neither jive:cicd:get-config nor jive.cicd", async () => {
@@ -115,7 +115,7 @@ test("a plan-driven package defining jive:cicd:build:plan needs neither jive:cic
       "jive:cicd:deploy": "jive-library cicd deploy",
     },
     jive: {
-      library: { daemons: [], copy: ["README.md"] },
+      library: { copy: ["README.md"] },
     },
   };
   const result = await loadWith(PackageJsonSchema, JSON.stringify(planManifest));

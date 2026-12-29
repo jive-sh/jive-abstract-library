@@ -34,7 +34,7 @@ configuration of its own:
   },
   "devDependencies": { "jive-abstract-library": "<this package's version>" },
   "jive": {
-    "library": { "daemons": [], "copy": ["README.md"] }
+    "library": { "copy": ["README.md"] }
   }
 }
 ```
@@ -51,7 +51,7 @@ What each folder under `src` means:
 | --- | --- |
 | `src/index.ts` | The library's exports, published as the package's `"."` export |
 | `src/entrypoints/<command>.ts` | One command on the installer's PATH, named after the file |
-| `src/daemons/<name>.ts` | A daemon started at login, which `jive.library.daemons` must list |
+| `src/daemons/<name>.ts` | A daemon started at login, discovered automatically by the build |
 
 ## The six hooks
 
@@ -157,27 +157,6 @@ A package with no test files runs none, which is not a failure. One whose test f
 
 Every field is required: the schema is how an author finds out what can be configured.
 
-- **`daemons`**: every `src/daemons/` entry, by file name without its extension. The build fails if this list and the
-  files disagree. Installing the package registers each daemon to start at login (a LaunchAgent on macOS, a
-  `systemctl --user` unit on Linux, a scheduled task on Windows) and starts it. A package manager may rerun that step
-  on installs of other packages: bun reruns a trusted folder dependency's postinstall on every later global install.
-  So a daemon is stopped and started again only when the unit file the install would write, or the content of the
-  executable it runs, differs from what is registered. An upgrade of the package changes the executable, so it
-  restarts the daemon on the new version. Any other install leaves a running daemon alone, and starts it only if the
-  service manager no longer runs it. With `CI` set, the install registers nothing. Everything the install step prints
-  goes to stderr: when the package manager skips it (`bun x`), a command's first run does it, and that command's stdout
-  stays the command's own.
-  - **Bounded daemon log rotation**: each daemon logs to `~/.jive/logs/<daemon-id>.log` in append mode across macOS,
-    Linux and Windows. Once that file reaches 10 MiB, copy-truncate rotation moves at most the last 10 MiB into
-    `<daemon-id>.log.1`, shifts existing backups up to 3 rotated generations (`.log.1` through `.log.3`, capping each
-    daemon at ~40 MiB total), preserves file permissions, and truncates `<daemon-id>.log` in place so a long-running
-    daemon's open descriptor resumes at offset 0 without restarting. Rotation runs on startup and periodically inside
-    `exitWhenUninstalled()`, as well as during install/upgrade in `postinstall.cjs`, and rotation errors are non-fatal.
-  - **Stale daemon log cleanup**: when a daemon registration is removed, replaced, or uninstalled (in `postinstall.cjs`
-    or `exitWhenUninstalled()`), its `<daemon-id>.log` and rotated `<daemon-id>.log.*` files are deleted. Running
-    `repairDaemonRecords` (as `jive daemons` does) and reinstalling a package also prune orphaned daemon log files
-    under `~/.jive/logs/` whose daemon ID is no longer registered, leaving active daemon logs and unrelated files (such
-    as `upgrades/`) untouched.
 - **`copy`**: the files and folders, by path from the package root, that the build copies verbatim into the published
   package and adds to its `files` and `exports` (a file as `"./<path>"`, a folder as `"./<path>/*"`). A README or
   LICENSE ships only when `copy` lists it. Anything the build generates or manages can't be listed: `package.json`,
@@ -187,6 +166,33 @@ Every field is required: the schema is how an author finds out what can be confi
   `template`). The generated `package.schema.json` offers exactly the package's other files and folders, and the
   build fails, naming each entry, on one that is reserved, doesn't exist, isn't written from the package root, or is
   listed twice.
+
+## Daemons
+
+Daemons are discovered automatically from `src/daemons/<name>.ts` (sorted, excluding `*.test.ts`), with no duplicate
+declaration in `package.json`. The build records the discovered daemon names in the generated `dist/base/package.json`
+(`jive.daemons`) for `postinstall.cjs`.
+
+Installing the package registers each daemon to start at login (a LaunchAgent on macOS, a `systemctl --user` unit on
+Linux, a scheduled task on Windows) and starts it. A package manager may rerun that step on installs of other packages:
+bun reruns a trusted folder dependency's postinstall on every later global install. So a daemon is stopped and started
+again only when the unit file the install would write, or the content of the executable it runs, differs from what is
+registered. An upgrade of the package changes the executable, so it restarts the daemon on the new version. Any other
+install leaves a running daemon alone, and starts it only if the service manager no longer runs it. With `CI` set, the
+install registers nothing. Everything the install step prints goes to stderr: when the package manager skips it
+(`bun x`), a command's first run does it, and that command's stdout stays the command's own.
+
+- **Bounded daemon log rotation**: each daemon logs to `~/.jive/logs/<daemon-id>.log` in append mode across macOS,
+  Linux and Windows. Once that file reaches 10 MiB, copy-truncate rotation moves at most the last 10 MiB into
+  `<daemon-id>.log.1`, shifts existing backups up to 3 rotated generations (`.log.1` through `.log.3`, capping each
+  daemon at ~40 MiB total), preserves file permissions, and truncates `<daemon-id>.log` in place so a long-running
+  daemon's open descriptor resumes at offset 0 without restarting. Rotation runs on startup and periodically inside
+  `exitWhenUninstalled()`, as well as during install/upgrade in `postinstall.cjs`, and rotation errors are non-fatal.
+- **Stale daemon log cleanup**: when a daemon registration is removed, replaced, or uninstalled (in `postinstall.cjs`
+  or `exitWhenUninstalled()`), its `<daemon-id>.log` and rotated `<daemon-id>.log.*` files are deleted. Running
+  `repairDaemonRecords` (as `jive daemons` does) and reinstalling a package also prune orphaned daemon log files
+  under `~/.jive/logs/` whose daemon ID is no longer registered, leaving active daemon logs and unrelated files (such
+  as `upgrades/`) untouched.
 
 `files`, `exports` and `repository` are refused in a source `package.json`: the build writes them.
 

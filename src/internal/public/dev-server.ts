@@ -6,7 +6,7 @@ import { stderrLogger } from "../common/logger";
 import { PACKAGE_JSON_FILE, PACKAGE_SCHEMA_FILE, SOURCE_DIR } from "../common/constants";
 import type { LibraryModules } from "../modules";
 import { libraryModules } from "../modules";
-import { discoverDaemonNames, packageRootDir } from "./daemons";
+import { packageRootDir } from "./daemons";
 import { listCopyablePaths } from "./copy";
 import { makeLibrarySchema, makePackageJsonSchema, type LibrarySchema, type LibrarySchemaInput } from "./manifest";
 
@@ -16,7 +16,7 @@ import { makeLibrarySchema, makePackageJsonSchema, type LibrarySchema, type Libr
  *
  * A template's build validates; this keeps a package's derived files true while it is being edited. The
  * derived file today is `package.schema.json`, which exists for the **editor** — and an editor needs it the
- * moment a daemon file is added, not at the next build. Generating it during the build meant the schema
+ * moment a package file changes, not at the next build. Generating it during the build meant the schema
  * describing your package was always one build behind your package.
  *
  * Not a daemon, which is the other thing this template can register: its lifetime is a working session, so
@@ -58,28 +58,20 @@ export interface DiscoverLibrarySchemaInput {
 }
 
 function discoverLibrarySchemaInput(input: DiscoverLibrarySchemaInput): Effect.Effect<LibrarySchemaInput, string, FileSystem.FileSystem> {
-  return Effect.gen(function* () {
-    return {
-      daemonNames: yield* discoverDaemonNames(input.rootDir),
-      copyablePaths: yield* listCopyablePaths(input),
-    };
-  });
+  return Effect.map(listCopyablePaths(input), (copyablePaths) => ({ copyablePaths }));
 }
 
 /**
- * The `library` block narrowed to a package's files, for an abstract that embeds it beside its own block: the daemons
- * in `src/daemons/`, and the paths `copy` may name once the extending abstract's own outputs are reserved too.
+ * The `library` block narrowed to a package's files, for an abstract that embeds it beside its own block: the paths
+ * `copy` may name once the extending abstract's own outputs are reserved too.
  */
 export function discoverLibrarySchema(input: DiscoverLibrarySchemaInput): Effect.Effect<typeof LibrarySchema, string, FileSystem.FileSystem> {
   return Effect.map(discoverLibrarySchemaInput(input), makeLibrarySchema);
 }
 
 /**
- * This template's own generator: a package built by `jive-abstract-library` must list every daemon in
- * `src/daemons/` and nothing else, and may copy only its own files the build neither generates nor manages. That a
- * daemon exists is readable from the files, but listing it cannot be skipped — a file dropped in that directory would
- * otherwise acquire a start-at-login registration on every user's machine without the manifest ever saying so — so
- * the editor is what asks for it.
+ * This template's own generator: a package built by `jive-abstract-library` may copy only its own files the build
+ * neither generates nor manages.
  */
 export const genPackageJsonSchema: PackageJsonSchemaGenerator = Effect.gen(function* () {
   const rootDir = yield* packageRootDir;

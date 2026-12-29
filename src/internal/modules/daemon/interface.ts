@@ -59,8 +59,8 @@ export interface DaemonStatus {
 
 export interface IDaemon {
   /**
-   * Daemon entry names found in `src/daemons/`, sorted. This is the authority on which daemons a package
-   * has: `jive.library.daemons` declares their scope, but the files decide that they exist.
+   * Daemon entry names found in `src/daemons/`, sorted. This is the single authority on which daemons a
+   * package ships.
    */
   discoverNames(rootDir: string): EffectGen<ReadonlyArray<string>, string>;
   /** The registration this process is running under, named by the `JIVE_DAEMON_ID` its unit file sets. */

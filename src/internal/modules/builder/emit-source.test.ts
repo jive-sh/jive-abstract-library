@@ -47,7 +47,7 @@ const manifest = Schema.decodeUnknownSync(PackageJsonSchema)({
       runsOn: "ubuntu-latest",
       requiredSecrets: [],
     },
-    library: { daemons: [], copy: [] },
+    library: { copy: [] },
   },
 });
 

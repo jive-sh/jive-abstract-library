@@ -68,7 +68,7 @@ interface BuildContext {
   readonly packageJson: PackageJson;
   readonly repositoryUrl: Option.Option<string>;
   readonly commandSources: ReadonlyArray<CommandSource>;
-  /** Daemon entries found in src/daemons/, which the manifest must list exactly. */
+  /** Daemon entries discovered in src/daemons/. */
   readonly daemons: ReadonlyArray<string>;
   /**
    * The commands built with `Cli` from this library, found by asking each one for Tab completion; after an install,
@@ -187,7 +187,7 @@ export class BuilderImpl
     const packageJson = yield* this.dependencies.Package.load();
     const maybeRemote = yield* this.dependencies.Git.getRemoteOrigin();
     const commandSources = yield* this.collectCommandSources(rootDir);
-    const daemons = yield* this.resolveDaemons(rootDir, packageJson);
+    const daemons = yield* this.dependencies.Daemon.discoverNames(rootDir);
     const outDir = resolve(rootDir, OUTDIR);
     const maybeRepositoryUrl = Option.map(maybeRemote, (remote) => remote.packageJsonUrl);
     const copyEntries = yield* Effect.provideService(
@@ -335,7 +335,7 @@ export class BuilderImpl
     const packageJson = yield* this.dependencies.Package.load();
     const maybeRemote = yield* this.dependencies.Git.getRemoteOrigin();
     const commandSources = yield* this.collectCommandSources(rootDir);
-    const daemons = yield* this.resolveDaemons(rootDir, packageJson);
+    const daemons = yield* this.dependencies.Daemon.discoverNames(rootDir);
     const outDir = resolve(rootDir, OUTDIR);
     const maybeRepositoryUrl = Option.map(maybeRemote, (remote) => remote.packageJsonUrl);
     const copyEntries = yield* Effect.provideService(
@@ -572,40 +572,6 @@ export class BuilderImpl
         yield* this.fsOp(fs.copyFile(from, to));
       }
     }
-  }
-
-  /**
-   * Checks the manifest's daemon list against the files, and fails when they disagree.
-   *
-   * The files are what decide that a daemon exists, so the list adds no information — but it has to be
-   * written down anyway, because a file dropped into `src/daemons/` would otherwise acquire a
-   * start-at-login registration on every machine that installs the package without the manifest ever
-   * saying so. Checking it here rather than at install time means the error reaches the author instead of
-   * a user. The dev server makes the editor ask for the same thing while the file is being added; this is
-   * the check that holds in CI, where no dev server is running.
-   */
-  private *resolveDaemons(rootDir: string, packageJson: PackageJson): EffectGen<ReadonlyArray<string>, string> {
-    const discovered = yield* this.dependencies.Daemon.discoverNames(rootDir);
-    const declared = packageJson.jive.library.daemons;
-
-    const unlisted = discovered.filter((name) => !declared.includes(name));
-    if (unlisted.length > 0) {
-      return yield* Effect.fail(
-        `jive.library.daemons does not list ${unlisted.map((name) => `"${name}"`).join(", ")},` +
-          ` but ${unlisted.map((name) => `${DAEMON_SOURCE_DIR}/${name}.ts`).join(" and ")} exists.` +
-          ` Every daemon has to be listed: installing the package registers it to start at login.`,
-      );
-    }
-
-    const stale = declared.filter((name) => !discovered.includes(name));
-    if (stale.length > 0) {
-      return yield* Effect.fail(
-        `jive.library.daemons lists ${stale.map((name) => `"${name}"`).join(", ")},` +
-          ` but there is no ${stale.map((name) => `${DAEMON_SOURCE_DIR}/${name}.ts`).join(" or ")}.`,
-      );
-    }
-
-    return discovered;
   }
 
   /** Tests are part of the repo, not of the package, and a shipped test file is also a test the

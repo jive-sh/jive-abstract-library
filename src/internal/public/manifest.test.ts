@@ -12,39 +12,31 @@ const objectWith = <Fields extends Schema.Struct.Fields>(properties: Fields) => 
 const LibraryNode = Schema.Struct({
   required: Schema.Array(Schema.String),
   properties: Schema.Struct({
-    daemons: Schema.Struct({ allOf: Schema.Tuple([Schema.Unknown]) }),
     copy: Schema.Struct({ description: Schema.String, allOf: Schema.Tuple([Schema.Unknown]) }),
   }),
 });
+const LibraryProperties = Schema.Struct({ properties: Schema.Record(Schema.String, Schema.Unknown) });
+const readLibraryProperties = Schema.decodeUnknownSync(objectWith({ jive: objectWith({ library: LibraryProperties }) }));
 const readDocument = Schema.decodeUnknownSync(objectWith({ jive: objectWith({ library: LibraryNode }) }));
 const libraryNode = (input: LibrarySchemaInput): typeof LibraryNode.Type =>
   readDocument(JsonSchema.toDocumentDraft07(Schema.toJsonSchemaDocument(makePackageJsonSchema(input))).schema).properties.jive.properties.library;
 
-test("the generated schema pins the list to exactly the daemons that exist", () => {
-  // Bounded on both sides, so neither a missing nor a repeated name passes; order is left free.
-  expect(libraryNode({ daemonNames: ["alpha", "beta"], copyablePaths: [] }).properties.daemons.allOf).toEqual([
-    { items: { enum: ["alpha", "beta"] }, uniqueItems: true, minItems: 2, maxItems: 2 },
-  ]);
-});
-
-test("the generated schema offers exactly the copyable paths for copy, each once, and requires the field", () => {
+test("the generated schema offers exactly the copyable paths for copy, requires copy, and omits daemons", () => {
   const copyablePaths = ["LICENSE", "README.md", "docs", "docs/guide.md"];
   const {
     required,
     properties: { copy },
-  } = libraryNode({ daemonNames: [], copyablePaths });
+  } = libraryNode({ copyablePaths });
   expect(copy.allOf).toEqual([{ items: { enum: copyablePaths }, uniqueItems: true }]);
-  expect(required).toContain("copy");
+  expect(required).toEqual(["copy"]);
   expect(copy.description).toContain('"package.json", "package.schema.json", "src", "dist"');
-});
-
-test("a package with no daemons gets a schema that accepts only an empty list", () => {
-  expect(libraryNode({ daemonNames: [], copyablePaths: [] }).properties.daemons.allOf).toEqual([expect.objectContaining({ minItems: 0, maxItems: 0 })]);
+  const rawLibrary = readLibraryProperties(JsonSchema.toDocumentDraft07(Schema.toJsonSchemaDocument(makePackageJsonSchema({ copyablePaths }))).schema);
+  expect(Object.keys(rawLibrary.properties.jive.properties.library.properties)).toEqual(["copy"]);
 });
 
 /**
  * The pinning is for the editor alone. The decoder runs in CI and inside a published binary, where
- * `src/daemons/` may not be present to read, so it must stay the looser shape — and one `PackageJson`
+ * package files may not be present to read, so it must stay the looser shape — and one `PackageJson`
  * type has to describe both.
  */
 function manifestWith(library: object) {
@@ -73,9 +65,8 @@ function manifestWith(library: object) {
 }
 
 test("pinning the schema does not narrow what it decodes", () => {
-  const manifest = manifestWith({ daemons: ["unlisted"], copy: ["not-on-disk.md"] });
-  for (const schema of [PackageJsonSchema, makePackageJsonSchema({ daemonNames: ["alpha"], copyablePaths: ["README.md"] })]) {
-    expect(Schema.decodeUnknownSync(schema)(manifest).jive.library.daemons).toEqual(["unlisted"]);
+  const manifest = manifestWith({ copy: ["not-on-disk.md"] });
+  for (const schema of [PackageJsonSchema, makePackageJsonSchema({ copyablePaths: ["README.md"] })]) {
     expect(Schema.decodeUnknownSync(schema)(manifest).jive.library.copy).toEqual(["not-on-disk.md"]);
   }
 });

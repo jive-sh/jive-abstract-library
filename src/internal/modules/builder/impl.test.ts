@@ -79,10 +79,7 @@ test("a process still running at its timeout is stopped with a nonzero exit", as
 });
 
 /** A manifest with none of the optional fields, and whatever `fields` and `library` say on top. */
-const manifestWith = (input: {
-  readonly fields: object;
-  readonly library: { readonly daemons: ReadonlyArray<string>; readonly copy: ReadonlyArray<string> };
-}) =>
+const manifestWith = (input: { readonly fields: object; readonly library: { readonly copy: ReadonlyArray<string> } }) =>
   Schema.decodeUnknownSync(PackageJsonSchema)({
     $schema: "./package.schema.json",
     name: "@acme/docs-only",
@@ -123,42 +120,40 @@ const buildWith = (input: { readonly root: string; readonly manifest: PackageJso
                   return input.manifest;
                 },
               }),
-              DaemonImpl.mockLayer({
-                *discoverNames() {
-                  return input.manifest.jive.library.daemons;
-                },
-              }),
-              OSPlatformImpl.mockLayer({
-                *getCurrentDirectory() {
-                  return input.root;
-                },
-                *getCurrentPlatform() {
-                  return { os: "linux", cpu: "x64" };
-                },
-                *getExecutablePath() {
-                  return process.execPath;
-                },
-                *spawnProcess({ args }: SpawnProcessInput) {
-                  // As tsc, whose output folder follows --outDir, emits a source file and its tests, one of each extension.
-                  const maybeOutDir = Arr.get(args, args.indexOf("--outDir") + 1);
-                  if (args.includes("--outDir") && Option.isSome(maybeOutDir)) {
-                    mkdirSync(maybeOutDir.value, { recursive: true });
-                    for (const file of [
-                      "index.js",
-                      ...["js", "mjs", "cjs", "jsx"].flatMap((extension) => [`a.test.${extension}`, `a.test.${extension}.map`]),
-                    ]) {
-                      writeFileSync(join(maybeOutDir.value, file), "");
-                    }
-                  }
-                  return { exitCode: 0, stdout: "not the protocol", stderr: "" };
-                },
-                *compileExecutable({ entrypoint, outfile }: CompileExecutableInput) {
-                  mkdirSync(dirname(keptProgram(input.root)), { recursive: true });
-                  copyFileSync(entrypoint, keptProgram(input.root));
-                  writeFileSync(outfile, "");
-                },
-              }),
+              DaemonImpl.Layer,
             ),
+          ),
+          Layer.provideMerge(
+            OSPlatformImpl.mockLayer({
+              *getCurrentDirectory() {
+                return input.root;
+              },
+              *getCurrentPlatform() {
+                return { os: "linux", cpu: "x64" };
+              },
+              *getExecutablePath() {
+                return process.execPath;
+              },
+              *spawnProcess({ args }: SpawnProcessInput) {
+                // As tsc, whose output folder follows --outDir, emits a source file and its tests, one of each extension.
+                const maybeOutDir = Arr.get(args, args.indexOf("--outDir") + 1);
+                if (args.includes("--outDir") && Option.isSome(maybeOutDir)) {
+                  mkdirSync(maybeOutDir.value, { recursive: true });
+                  for (const file of [
+                    "index.js",
+                    ...["js", "mjs", "cjs", "jsx"].flatMap((extension) => [`a.test.${extension}`, `a.test.${extension}.map`]),
+                  ]) {
+                    writeFileSync(join(maybeOutDir.value, file), "");
+                  }
+                }
+                return { exitCode: 0, stdout: "not the protocol", stderr: "" };
+              },
+              *compileExecutable({ entrypoint, outfile }: CompileExecutableInput) {
+                mkdirSync(dirname(keptProgram(input.root)), { recursive: true });
+                copyFileSync(entrypoint, keptProgram(input.root));
+                writeFileSync(outfile, "");
+              },
+            }),
           ),
           Layer.provideMerge(BunFileSystem.layer),
         ),
@@ -176,7 +171,7 @@ describe("building a package with commands", () => {
     }
     return root;
   };
-  const library = { daemons: ["watcher"], copy: [] };
+  const library = { copy: [] };
   const manifestFile = (root: string, folder: string) => readFileSync(join(root, "dist", folder, "package.json"), "utf8");
 
   test.each([
@@ -315,7 +310,7 @@ describe("building a package with commands", () => {
 
 describe("copying jive.library.copy into the base package", () => {
   const build = (root: string, copy: ReadonlyArray<string>) =>
-    buildWith({ root, manifest: manifestWith({ fields: {}, library: { daemons: [], copy } }), maybeRemote: Option.none() });
+    buildWith({ root, manifest: manifestWith({ fields: {}, library: { copy } }), maybeRemote: Option.none() });
   const Published = Schema.fromJsonString(
     Schema.Struct({
       files: Schema.Array(Schema.String),
@@ -413,36 +408,34 @@ describe("incremental build artifact reuse", () => {
                     return input.manifest;
                   },
                 }),
-                DaemonImpl.mockLayer({
-                  *discoverNames() {
-                    return input.manifest.jive.library.daemons;
-                  },
-                }),
-                OSPlatformImpl.mockLayer({
-                  *getCurrentDirectory() {
-                    return input.root;
-                  },
-                  *getCurrentPlatform() {
-                    return { os: "linux", cpu: "x64" };
-                  },
-                  *getExecutablePath() {
-                    return process.execPath;
-                  },
-                  *spawnProcess({ args }: SpawnProcessInput) {
-                    const maybeOutDir = Arr.get(args, args.indexOf("--outDir") + 1);
-                    if (args.includes("--outDir") && Option.isSome(maybeOutDir)) {
-                      input.counters.tsc += 1;
-                      mkdirSync(maybeOutDir.value, { recursive: true });
-                      writeFileSync(join(maybeOutDir.value, "index.js"), "export const answer = 42;\n");
-                    }
-                    return { exitCode: 0, stdout: "not the protocol", stderr: "" };
-                  },
-                  *compileExecutable({ outfile }: CompileExecutableInput) {
-                    input.counters.compile += 1;
-                    writeFileSync(outfile, "binary-bytes");
-                  },
-                }),
+                DaemonImpl.Layer,
               ),
+            ),
+            Layer.provideMerge(
+              OSPlatformImpl.mockLayer({
+                *getCurrentDirectory() {
+                  return input.root;
+                },
+                *getCurrentPlatform() {
+                  return { os: "linux", cpu: "x64" };
+                },
+                *getExecutablePath() {
+                  return process.execPath;
+                },
+                *spawnProcess({ args }: SpawnProcessInput) {
+                  const maybeOutDir = Arr.get(args, args.indexOf("--outDir") + 1);
+                  if (args.includes("--outDir") && Option.isSome(maybeOutDir)) {
+                    input.counters.tsc += 1;
+                    mkdirSync(maybeOutDir.value, { recursive: true });
+                    writeFileSync(join(maybeOutDir.value, "index.js"), "export const answer = 42;\n");
+                  }
+                  return { exitCode: 0, stdout: "not the protocol", stderr: "" };
+                },
+                *compileExecutable({ outfile }: CompileExecutableInput) {
+                  input.counters.compile += 1;
+                  writeFileSync(outfile, "binary-bytes");
+                },
+              }),
             ),
             Layer.provideMerge(BunFileSystem.layer),
           ),
@@ -458,7 +451,7 @@ describe("incremental build artifact reuse", () => {
     writeFileSync(join(root, "README.md"), "# v1\n");
 
     const counters = { tsc: 0, compile: 0 };
-    const manifestV1 = manifestWith({ fields: { version: "1.0.0" }, library: { daemons: [], copy: ["README.md"] } });
+    const manifestV1 = manifestWith({ fields: { version: "1.0.0" }, library: { copy: ["README.md"] } });
     expect(Result.isSuccess(await runTrackedBuild({ root, manifest: manifestV1, counters }))).toBe(true);
     expect(counters).toEqual({ tsc: 1, compile: 1 });
 
@@ -467,7 +460,7 @@ describe("incremental build artifact reuse", () => {
     expect(counters).toEqual({ tsc: 1, compile: 1 });
 
     // Version-only bump (no src file imports package.json) skips compilation and updates manifests.
-    const manifestV2 = manifestWith({ fields: { version: "1.1.0" }, library: { daemons: [], copy: ["README.md"] } });
+    const manifestV2 = manifestWith({ fields: { version: "1.1.0" }, library: { copy: ["README.md"] } });
     expect(Result.isSuccess(await runTrackedBuild({ root, manifest: manifestV2, counters }))).toBe(true);
     expect(counters).toEqual({ tsc: 1, compile: 1 });
     expect(readFileSync(join(root, "dist", "base", "package.json"), "utf8")).toContain('"version": "1.1.0-local"');
@@ -485,11 +478,11 @@ describe("incremental build artifact reuse", () => {
     writeFileSync(join(root, "src", "entrypoints", "cli.ts"), 'import { version } from "../../package.json";\nconsole.log(version);\n');
 
     const counters = { tsc: 0, compile: 0 };
-    const manifestV1 = manifestWith({ fields: { version: "1.0.0" }, library: { daemons: [], copy: [] } });
+    const manifestV1 = manifestWith({ fields: { version: "1.0.0" }, library: { copy: [] } });
     expect(Result.isSuccess(await runTrackedBuild({ root, manifest: manifestV1, counters }))).toBe(true);
     expect(counters).toEqual({ tsc: 0, compile: 1 });
 
-    const manifestV2 = manifestWith({ fields: { version: "1.1.0" }, library: { daemons: [], copy: [] } });
+    const manifestV2 = manifestWith({ fields: { version: "1.1.0" }, library: { copy: [] } });
     expect(Result.isSuccess(await runTrackedBuild({ root, manifest: manifestV2, counters }))).toBe(true);
     expect(counters).toEqual({ tsc: 0, compile: 2 });
   });
@@ -508,7 +501,7 @@ describe("CI step timings during build", () => {
     const timingsFile = join(options.root, "step-timings.jsonl");
     const maybePrev = Option.fromUndefinedOr(process.env[CI_STEP_TIMINGS_ENV]);
     process.env[CI_STEP_TIMINGS_ENV] = timingsFile;
-    const manifest = manifestWith({ fields: { version: "1.0.0" }, library: { daemons: [], copy: [] } });
+    const manifest = manifestWith({ fields: { version: "1.0.0" }, library: { copy: [] } });
     try {
       const result = await Effect.runPromise(
         pipe(
@@ -681,7 +674,7 @@ describe("target-scoped builds and post-matrix base assembly (JIVE_BUILD_TARGET)
     readonly compiledTargets: Array<string>;
     readonly timingsFile: string;
   }) => {
-    const manifest = manifestWith({ fields: { version: "1.0.0" }, library: { daemons: [], copy: [] } });
+    const manifest = manifestWith({ fields: { version: "1.0.0" }, library: { copy: [] } });
     const maybePrev = Option.fromUndefinedOr(process.env[CI_STEP_TIMINGS_ENV]);
     process.env[CI_STEP_TIMINGS_ENV] = input.timingsFile;
     try {

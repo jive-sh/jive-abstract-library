@@ -67,7 +67,7 @@ function build(root: string) {
   return Effect.runPromise(
     pipe(
       effunct(function* () {
-        yield* (yield* libraryModules.Builder).build({ localOnly: true });
+        yield* (yield* libraryModules.Builder).build({ localOnly: true, maybeTarget: Option.none() });
       })(),
       Effect.result,
       Effect.provide(

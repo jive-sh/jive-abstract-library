@@ -73,6 +73,8 @@ describe("CI command telemetry unit helpers", () => {
 
   test("resolves job, organization, repository, and ref category with low cardinality", () => {
     expect(resolveCiJob({ command: "get-config", maybeGithubJob: Option.none() })).toBe("context");
+    expect(resolveCiJob({ command: "build-plan", maybeGithubJob: Option.none() })).toBe("context");
+    expect(resolveCiJob({ command: "build:plan", maybeGithubJob: Option.none() })).toBe("context");
     expect(resolveCiJob({ command: "build", maybeGithubJob: Option.none() })).toBe("build");
     expect(resolveCiJob({ command: "audit", maybeGithubJob: Option.none() })).toBe("build");
     expect(resolveCiJob({ command: "deploy-plan", maybeGithubJob: Option.none() })).toBe("build");

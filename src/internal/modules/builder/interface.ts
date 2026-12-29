@@ -1,3 +1,4 @@
+import { Array as Arr, type Option } from "effect";
 import type { EffectGen } from "effective-modules";
 
 export interface Platform {
@@ -18,20 +19,38 @@ export const PLATFORMS = [
 /** Folder the base package is built into, alongside one folder per platform id. */
 export const BASE_PACKAGE_DIR = "base";
 
+/** Primary host leg that builds `dist/base/`, installs locally, and runs the full audit suite in CI. */
+export const PRIMARY_PLATFORM_TARGET = "linux-x64";
+
+/** Looks up a supported AoT platform target by its `JIVE_BUILD_TARGET` id (e.g. `"linux-x64"`). */
+export function findPlatformById(id: string): Option.Option<Platform> {
+  return Arr.findFirst(PLATFORMS, (platform) => platform.id === id);
+}
+
+/** True for the 4 cross-compile-only legs (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `windows-x64`). */
+export function isCrossCompileOnlyTarget(id: string): boolean {
+  return id !== PRIMARY_PLATFORM_TARGET && PLATFORMS.some((platform) => platform.id === id);
+}
+
 export interface BuildInput {
   /** Build only the current machine's platform package, for a faster local turnaround. */
   readonly localOnly: boolean;
+  /**
+   * Optional `JIVE_BUILD_TARGET` value (`"base"` or a platform id from `PLATFORMS`).
+   * When none, builds `dist/base/` and all target platforms (or the local platform when `localOnly` is true).
+   */
+  readonly maybeTarget: Option.Option<string>;
 }
 
 export interface BuildResult {
-  /** Platform ids built, each of which has a folder of its own under dist/. */
+  /** Platform ids built (or preserved during `"base"` assembly), each of which has a folder under dist/. */
   readonly platforms: ReadonlyArray<string>;
 }
 
 export interface IBuilder {
   /**
-   * Lays out the package folders under dist/ — `base` plus one per platform — with every manifest
-   * stamped at the local environment's version. Turning those into a release is the deployer's job.
+   * Lays out the package folders under dist/ — `base` plus one per platform (or the requested `maybeTarget`) —
+   * with every manifest stamped at the local environment's version. Turning those into a release is the deployer's job.
    */
   build(input: BuildInput): EffectGen<BuildResult, string>;
   /**

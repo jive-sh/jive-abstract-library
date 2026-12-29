@@ -24,7 +24,7 @@ configuration of its own:
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "jive:cicd:get-config": "jive-library cicd get-config",
+    "jive:cicd:build:plan": "jive-library cicd build-plan",
     "jive:cicd:build": "jive-library cicd build",
     "jive:cicd:audit": "jive-library cicd audit",
     "jive:cicd:deploy:plan": "jive-library cicd deploy-plan",
@@ -34,12 +34,6 @@ configuration of its own:
   },
   "devDependencies": { "jive-abstract-library": "<this package's version>" },
   "jive": {
-    "cicd": {
-      "deploy": { "verb": "Publish Tag", "branches": { "main": ["latest"] }, "previews": false, "sequentially": true },
-      "runsOnPullRequests": true,
-      "runsOn": "ubuntu-latest",
-      "requiredSecrets": ["NPM_TOKEN"]
-    },
     "library": { "daemons": [], "copy": ["README.md"] }
   }
 }
@@ -62,16 +56,21 @@ What each folder under `src` means:
 ## The six hooks
 
 Jive's reusable pipeline runs each `jive:cicd:*` script with no arguments
-([`CICD_API.md`](https://github.com/jive-sh/jive/blob/main/CICD_API.md) is the contract).
+([`CICD_API.md`](https://github.com/jive-sh/jive/blob/main/CICD_API.md) is the contract). Migrated packages define
+`jive:cicd:build:plan` and omit `jive.cicd` and `jive:cicd:get-config` from `package.json`.
 
 | Hook | What `jive-library` does |
 | --- | --- |
-| `get-config` | Prints the package's `jive` block, checked against the schema, as JSON on stdout |
-| `build` | Builds `dist/base` and one package per platform under `dist/` (reusing compiled emit and binaries via `dist/.jive-build-manifest.json` when build inputs are unchanged or only metadata/copied files changed and no source file imports `package.json`; fresh CI checkouts always emit full `dist/` artifacts for `deploy-plan` and `deploy`), writes `package.schema.json`, then installs the result on this machine, so the audit sees the package as a consumer would |
-| `audit` | Runs the package's own `tsc --noEmit -p tsconfig.json` (skipped when comparing against a passed run with zero code, config, or dependency changes, such as a `package.json` version-only bump), `bun test` on the test files that depend on a file or dependency changed since the branch last passed ([below](#which-tests-the-audit-runs)), and `bun lint` and `bun fmt` on all of its code ([below](#the-shared-lint-and-format-settings)). Each runs whatever the others find, and the audit ends by listing every one that failed. One with nothing to check, such as tests in a package that has none, says so and passes |
-| `deploy-plan` | Prints `{"deploy":false}` when npm already lists the environment's version or the package is private, else `{"deploy":true,"url":"<its npm page>"}` |
-| `upload-artifacts` | Nothing; publishing happens in `deploy`, per environment |
-| `deploy` | Stamps the packages with the environment's version (bare on `latest`, a prerelease elsewhere) and publishes them under the environment's dist-tag |
+| `build-plan` | Inspects `src/entrypoints/` and `src/daemons/` plus `JIVE_PIPELINE_CONTEXT` (optional when run locally) and prints a `BuildPlan` JSON on stdout: pure libraries plan a single `base` task; CLI/daemon packages plan a fast single `linux-x64` task on `PULL_REQUEST`, and all 5 platform targets (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, `windows-x64`) in parallel on `COMMIT` / `DIRECT_WORKFLOW_RUN`, each followed by post-matrix `assemble` on `ubuntu-latest` |
+| `build` | Target-aware via `JIVE_BUILD_TARGET`. When unset (local dev or legacy callers), builds `dist/base` and all 5 platforms (reusing compiled emit and binaries via `dist/.jive-build-manifest.json` when build inputs are unchanged or only metadata/copied files changed and no source file imports `package.json`), writes `package.schema.json`, and installs locally. When set to `linux-x64`, builds `dist/base` and `dist/linux-x64`, writes `package.schema.json`, and installs locally for full audit. When set to a cross-compile-only platform (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `windows-x64`), compiles only `dist/<target>/` and skips `dist/base/` and local install. When set to `base` (post-matrix `assemble` or pure-library matrix leg), builds `dist/base/` without wiping pre-existing `dist/<platform>/` directories, restores `0755` permissions on non-Windows `multi-call-binary` files stripped by GitHub Actions artifact zipping, and never recompiles pre-built platform binaries |
+| `audit` | Target-aware via `JIVE_BUILD_TARGET`. When unset, `base`, or `linux-x64`, runs the full audit: `tsc --noEmit -p tsconfig.json` (skipped when comparing against a passed run with zero code, config, or dependency changes, such as a `package.json` version-only bump), `bun test` on the test files that depend on a file or dependency changed since the branch last passed ([below](#which-tests-the-audit-runs)), `renovate.json` validation, and `bun lint` / type-aware rules / `bun fmt` ([below](#the-shared-lint-and-format-settings)). When set to one of the 4 cross-compile-only targets (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `windows-x64`), verifies the compiled `dist/<target>/package.json` and non-empty `multi-call-binary(.exe)` artifact without redundantly re-running the host test and lint suite |
+| `deploy-plan` | In unified plan mode (`JIVE_DEPLOY_ENVIRONMENT` unset, called from `assemble`), reads `JIVE_PIPELINE_CONTEXT` and prints a `UnifiedDeployPlan` JSON: when the package is not `private`, the event is `COMMIT` or `DIRECT_WORKFLOW_RUN`, `sourceBranch` is `"main"`, and npm does not already list `dist/base/package.json`'s version, schedules `Publish Tag latest` on `ubuntu-latest` requiring `["NPM_TOKEN"]`; otherwise prints `{"tasks":[],"ordering":"sequential"}`. When `JIVE_DEPLOY_ENVIRONMENT` is set (legacy fallback), prints `{"deploy":false}` or `{"deploy":true,"url":"<its npm page>"}` |
+| `upload-artifacts` | Nothing; publishing happens in `deploy`, per planned task |
+| `deploy` | Stamps `dist/base/` and every `dist/<platform>/` folder with the environment's version (bare on `latest`, a prerelease elsewhere), ensures `0755` on non-Windows binaries before packing so executable bits survive into tarballs, and publishes them under the environment's dist-tag |
+
+`jive-library cicd get-config` and the optional `jive.cicd` block remain supported during transition for downstream
+abstracts that have not yet migrated to `jive:cicd:build:plan`. Packages defining `jive:cicd:build:plan` require
+neither `jive:cicd:get-config` nor `jive.cicd`.
 
 A push without a version bump publishes nothing: `deploy-plan` finds the version on npm. Package creation and
 trusted-publisher configuration happen at organization deploy time rather than during library CI; `deploy` only stamps,
@@ -83,7 +82,8 @@ When `JIVE_CI_STEP_TIMINGS_FILE` is set (automatically managed in CI by `withCiC
 
 - `build`: `build:compile`, `build:completions` (when probing entrypoints), `build:base`, `build:compile:<platform>`
   (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, `windows-x64`), `build:install-local`
-- `audit`: `audit:tsc`, `audit:test`, `audit:renovate`, `audit:lint`, `audit:type-aware-lint`, `audit:fmt`
+- `audit`: `audit:tsc`, `audit:test`, `audit:renovate`, `audit:lint`, `audit:type-aware-lint`, `audit:fmt` (or
+  `audit:platform-artifact` on cross-compile-only legs)
 - `deploy`: `deploy:pack`, `deploy:publish:<platform>`, `deploy:wait-npm`, `deploy:publish:base`
 
 Other abstracts can reuse the exported `withCiStepTiming` and `recordCiStepTiming` helpers from `src/index.ts` to record
@@ -192,7 +192,7 @@ Every field is required: the schema is how an author finds out what can be confi
 
 **`"private": true` keeps a package off npm.** The build writes it into every manifest under `dist`, `deploy-plan` skips each
 deploy and says why, and `deploy` refuses to run. The build and the audit are the same as for any package, and so is the
-install on this machine at the end of the build. `jive.cicd.requiredSecrets` can be `[]`. An abstract that publishes a package of
+install on this machine at the end of the build. An abstract that publishes a package of
 its own making tells `planNpmRelease` whether that one is private, and `publishPackage` refuses one whose manifest says so.
 
 ## The shared tsconfig
@@ -448,8 +448,10 @@ An `.editorconfig` and scripts named `lint` or `fmt` may stay: the audit doesn't
 ## For abstracts extending this one
 
 Every other abstract builds its CLI from this package's exports in [`src/index.ts`](src/index.ts) rather than
-restating them: `Cli` (the command tree, its help and Tab completion), `makeCicdCommandFactory` (the six hooks' input
-reading, output printing and exit codes), `makeJivePackageJsonSchema` (the fields every Jive package has, plus the
+restating them: `Cli` (the command tree, its help and Tab completion), `makeCicdCommandFactory` (the hooks' input
+reading, output printing, telemetry, and exit codes, including `makeBuildPlanCommand` and `makeUnifiedDeployPlanCommand`),
+shared plan schemas (`RunsOn`, `PlanOrdering`, `BuildPlanTask`, `AssembleConfig`, `BuildPlan`, `UnifiedDeployPlanTask`,
+`UnifiedDeployPlan`, and legacy `DeployPlan`), `makeJivePackageJsonSchema` (the fields every Jive package has, plus the
 abstract's own block), `OSPlatform` (running processes, and reading the environment and the machine),
 `Git`, `PipelineHistory`, `TestSelector`, `ChangeImpact`, `findChangedFiles`, `diffPackageJson`, and `diffBunLock` (shared change detection, structural manifest/lockfile diffing, and dependency-graph selection for custom test suites such as E2E tests), `discoverLibrarySchema` and `resolveCopyEntries` (the `library` block narrowed to a package's
 files, and the build's check of `copy`, each taking the paths the abstract's own build writes), and the release
@@ -505,10 +507,10 @@ bun run jive:cicd:audit   # type check, tests, lint and format check
 bun run jive:cicd:build   # dist/base and the platform packages, a local install, then the template step
 ```
 
-This package builds itself from source, then runs `jive-abstraction build-template` from its devDependency on
-`jive-abstract-abstraction`, which turns `src/template/` into the template `jive create library` renders. The sample there depends on this package
-at `workspace:*`; the build's last step, `scripts/pin-template-version.ts`, puts the version of this package's own
-`package.json` in the built template.
+This package builds itself from source, then runs `scripts/build-template.ts` (invoking `jive-abstract-abstraction`'s
+`buildTemplate` helper on targets that build `dist/base/`) to turn `src/template/` into the template `jive create library`
+renders. The sample there depends on this package at `workspace:*`; the build's last step, `scripts/pin-template-version.ts`,
+puts the version of this package's own `package.json` in the built template.
 
 The audit lints and formats this package with the `bun` that runs it, which must be 1.5.0 or later. `bun fmt` typed in its
 folder uses the same settings, since `bunfig.toml` is its own. To lint it, run `bun src/entrypoints/jive-library.ts lint`: `bun lint`

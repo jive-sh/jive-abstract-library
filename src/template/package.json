@@ -6,7 +6,7 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "jive:cicd:get-config": "jive-library cicd get-config",
+    "jive:cicd:build:plan": "jive-library cicd build-plan",
     "jive:cicd:build": "jive-library cicd build",
     "jive:cicd:audit": "jive-library cicd audit",
     "jive:cicd:deploy:plan": "jive-library cicd deploy-plan",
@@ -24,23 +24,6 @@
     "typescript": "^5.9.3"
   },
   "jive": {
-    "cicd": {
-      "deploy": {
-        "verb": "Publish Tag",
-        "branches": {
-          "main": [
-            "latest"
-          ]
-        },
-        "previews": false,
-        "sequentially": true
-      },
-      "runsOnPullRequests": true,
-      "runsOn": "ubuntu-latest",
-      "requiredSecrets": [
-        "NPM_TOKEN"
-      ]
-    },
     "library": {
       "daemons": [],
       "copy": [

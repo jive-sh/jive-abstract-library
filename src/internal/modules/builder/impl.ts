@@ -21,9 +21,19 @@ import { COMMAND_LAUNCHER_SOURCE, POSTINSTALL_SOURCE } from "../../common/postin
 import { typeScriptDir } from "../../common/typescript";
 import { COMPLETION_PROTOCOL, COMPLETION_PROTOCOL_FLAG } from "../../public/cli/parse";
 import { withCiStepTiming } from "../../public/ci-step-timing";
+import { BUILD_TARGET_ENV_VAR_NAME } from "../../common/pipeline-context";
 import { libraryModules } from "../index";
 import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";
-import { BASE_PACKAGE_DIR, PLATFORMS, type BuildInput, type BuildResult, type IBuilder, type Platform } from "./interface";
+import {
+  BASE_PACKAGE_DIR,
+  PLATFORMS,
+  PRIMARY_PLATFORM_TARGET,
+  findPlatformById,
+  type BuildInput,
+  type BuildResult,
+  type IBuilder,
+  type Platform,
+} from "./interface";
 import { LOCAL_ENVIRONMENT } from "../../public/manifest";
 import { compiledArtifactsPresent, computeBuildFingerprint, readBuildManifest, writeBuildManifest, type BuildFingerprint } from "./build-cache";
 import emitSourceText from "./emit-source.cjs" with { type: "text" };
@@ -92,6 +102,10 @@ export class BuilderImpl
   implements IBuilder
 {
   *build(input: BuildInput): EffectGen<BuildResult, string> {
+    if (Option.isSome(input.maybeTarget)) {
+      return yield* this.buildTarget(input.maybeTarget.value.trim());
+    }
+
     const resolved = yield* this.resolveBuildPlan(input);
     const { context, fingerprint, maybeReusable } = resolved;
     const fs = this.getDependency(FileSystem.FileSystem);
@@ -174,6 +188,153 @@ export class BuilderImpl
       fs,
     );
     return result;
+  }
+
+  private *buildTarget(target: string): EffectGen<BuildResult, string> {
+    const fs = this.getDependency(FileSystem.FileSystem);
+    const rootDir = yield* this.dependencies.OSPlatform.getCurrentDirectory();
+    const packageJson = yield* this.dependencies.Package.load();
+    const maybeRemote = yield* this.dependencies.Git.getRemoteOrigin();
+    const commandSources = yield* this.collectCommandSources(rootDir);
+    const daemons = yield* this.resolveDaemons(rootDir, packageJson);
+    const outDir = resolve(rootDir, OUTDIR);
+    const maybeRepositoryUrl = Option.map(maybeRemote, (remote) => remote.packageJsonUrl);
+    const copyEntries = yield* Effect.provideService(
+      resolveCopyEntries({ rootDir, copy: packageJson.jive.library.copy, extraReservedPaths: [] }),
+      FileSystem.FileSystem,
+      fs,
+    );
+    const hasSourceEntrypoint = yield* this.exists(resolve(rootDir, SOURCE_ENTRYPOINT));
+    const entrypointDir = resolve(rootDir, ENTRYPOINT_SOURCE_DIR);
+    const hasEntrypoints = commandSources.some(({ sourcePath }) => dirname(sourcePath) === entrypointDir);
+
+    if (target === BASE_PACKAGE_DIR) {
+      const existingPlatforms = yield* this.discoverExistingPlatforms(outDir);
+      // GitHub Actions artifact zipping strips POSIX executable bits; restore 0755 on every non-Windows binary.
+      for (const platform of existingPlatforms) {
+        if (platform.os === "win32") continue;
+        const binaryPath = resolve(outDir, platform.id, platformBinaryFile(platform));
+        if (yield* this.exists(binaryPath)) {
+          yield* this.fsOp(fs.chmod(binaryPath, 0o755));
+        }
+      }
+
+      const completionCommands = hasEntrypoints
+        ? yield* withCiStepTiming(
+            "build:completions",
+            Effect.gen(() => this.listCompletionCommands(rootDir)),
+          )
+        : yield* this.listCompletionCommands(rootDir);
+
+      const basePlatforms = commandSources.length === 0 ? [] : existingPlatforms.length > 0 ? existingPlatforms : PLATFORMS;
+      const context: BuildContext = {
+        rootDir,
+        daemons,
+        completionCommands,
+        outDir,
+        workDir: resolve(outDir, WORKDIR),
+        packageJson,
+        repositoryUrl: maybeRepositoryUrl,
+        commandSources,
+        copyEntries,
+        hasSourceEntrypoint,
+        platforms: basePlatforms,
+        localOnly: false,
+      };
+
+      yield* Effect.log(
+        `Assembling ${context.packageJson.name} ${context.packageJson.version} (${BASE_PACKAGE_DIR}) into ${OUTDIR}:` +
+          ` ${existingPlatforms.length} pre-built platform(s)` +
+          `${existingPlatforms.length > 0 ? ` (${existingPlatforms.map((platform) => platform.id).join(", ")})` : ""}`,
+      );
+
+      // Rebuild dist/base/ in place without wiping pre-existing dist/<platform-id>/ directories downloaded from matrix legs.
+      yield* this.fsOp(fs.remove(resolve(outDir, BASE_PACKAGE_DIR), { recursive: true, force: true }));
+      yield* withCiStepTiming(
+        "build:base",
+        Effect.gen(() => this.buildBasePackage(context)),
+      );
+      const preservedIds = existingPlatforms.map((platform) => platform.id);
+      yield* Effect.log(`Built ${BASE_PACKAGE_DIR}${preservedIds.length > 0 ? ` alongside ${preservedIds.join(", ")}` : ""}`);
+      return { platforms: preservedIds };
+    }
+
+    const maybePlatform = findPlatformById(target);
+    if (Option.isNone(maybePlatform)) {
+      const valid = [BASE_PACKAGE_DIR, ...PLATFORMS.map((platform) => platform.id)].join(", ");
+      return yield* Effect.fail(`Unknown ${BUILD_TARGET_ENV_VAR_NAME} "${target}". Expected one of: ${valid}`);
+    }
+    const platform = maybePlatform.value;
+    if (commandSources.length === 0) {
+      return yield* Effect.fail(`Cannot build platform target "${platform.id}": this package has no entrypoints or daemons`);
+    }
+
+    const includeBase = platform.id === PRIMARY_PLATFORM_TARGET;
+    const completionCommands = includeBase
+      ? hasEntrypoints
+        ? yield* withCiStepTiming(
+            "build:completions",
+            Effect.gen(() => this.listCompletionCommands(rootDir)),
+          )
+        : yield* this.listCompletionCommands(rootDir)
+      : [];
+
+    const context: BuildContext = {
+      rootDir,
+      daemons,
+      completionCommands,
+      outDir,
+      workDir: resolve(outDir, WORKDIR),
+      packageJson,
+      repositoryUrl: maybeRepositoryUrl,
+      commandSources,
+      copyEntries,
+      hasSourceEntrypoint,
+      platforms: [platform],
+      localOnly: false,
+    };
+
+    yield* Effect.log(
+      `Building ${context.packageJson.name} ${context.packageJson.version} target ${platform.id}` +
+        `${includeBase ? ` (with ${BASE_PACKAGE_DIR})` : " (platform binary only)"} into ${OUTDIR}`,
+    );
+
+    yield* this.fsOp(fs.remove(context.outDir, { recursive: true, force: true }));
+    yield* Effect.acquireUseRelease(
+      this.fsOp(fs.makeDirectory(context.workDir, { recursive: true })),
+      () =>
+        effunct(function* (self: BuilderImpl) {
+          yield* self.fsOp(fs.writeFileString(multiCallEntrypointPath(context), generateMultiCallEntrypoint(context)));
+          if (includeBase) {
+            yield* withCiStepTiming(
+              "build:base",
+              Effect.gen(() => self.buildBasePackage(context)),
+            );
+          }
+          yield* withCiStepTiming(
+            `build:compile:${platform.id}`,
+            Effect.gen(() => self.buildPlatformPackage(context, platform)),
+          );
+        })(this),
+      () => this.fsOp(fs.remove(context.workDir, { recursive: true, force: true })),
+    );
+
+    yield* Effect.log(`Built ${includeBase ? `${BASE_PACKAGE_DIR} and ` : ""}${platform.id}`);
+    return { platforms: [platform.id] };
+  }
+
+  private *discoverExistingPlatforms(outDir: string): EffectGen<ReadonlyArray<Platform>, string> {
+    if (!(yield* this.exists(outDir))) return [];
+    const fs = this.getDependency(FileSystem.FileSystem);
+    const entries = yield* this.fsOp(fs.readDirectory(outDir));
+    const entrySet = new Set(entries);
+    const existing: Array<Platform> = [];
+    for (const platform of PLATFORMS) {
+      if (!entrySet.has(platform.id)) continue;
+      const stat = yield* this.fsOp(fs.stat(resolve(outDir, platform.id)));
+      if (stat.type === "Directory") existing.push(platform);
+    }
+    return existing;
   }
 
   private *buildPackages(context: BuildContext): EffectGen<BuildResult, string> {

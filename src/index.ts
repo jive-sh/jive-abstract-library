@@ -37,7 +37,8 @@ export {
 
 export { loadPackageJson } from "./internal/public/package-json";
 
-export { DeployPlan } from "./internal/public/deploy-plan";
+export { AssembleConfig, BuildPlan, BuildPlanTask, PlanOrdering, RunsOn } from "./internal/public/build-plan";
+export { DeployPlan, UnifiedDeployPlan, UnifiedDeployPlanTask } from "./internal/public/deploy-plan";
 
 export { makeCicdCommandFactory, type CicdCommand, type CicdCommandFactory, type CicdCommandFactoryOptions } from "./internal/common/command";
 export type { PipelineContext } from "./internal/common/pipeline-context";

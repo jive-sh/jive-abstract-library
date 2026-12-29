@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { Clock, Effect, Layer, Logger, Option, Record, Result, Schema, pipe } from "effect";
@@ -574,3 +574,18 @@ describe("CI step timings during deploy", () => {
     ]);
   });
 });
+
+test.skipIf(process.platform === "win32")(
+  "deploy restores 0755 on non-Windows multi-call-binary before packing so executable bits survive into tarballs",
+  async () => {
+    const fixture = release(built());
+    const linuxBin = join(fixture.dir, "dist", "linux-x64", "multi-call-binary");
+    writeFileSync(linuxBin, "#!/bin/sh\necho ok\n");
+    chmodSync(linuxBin, 0o644);
+    expect(statSync(linuxBin).mode & 0o777).toBe(0o644);
+
+    const { result } = await deploy(fixture);
+    expect(Result.isSuccess(result)).toBe(true);
+    expect(statSync(linuxBin).mode & 0o777).toBe(0o755);
+  },
+);

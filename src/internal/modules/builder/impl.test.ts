@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { BunFileSystem } from "@effect/platform-bun";
@@ -105,7 +105,7 @@ const buildWith = (input: { readonly root: string; readonly manifest: PackageJso
   Effect.runPromise(
     pipe(
       effunct(function* () {
-        return yield* (yield* libraryModules.Builder).build({ localOnly: true });
+        return yield* (yield* libraryModules.Builder).build({ localOnly: true, maybeTarget: Option.none() });
       })(),
       Effect.result,
       Effect.provide(
@@ -395,7 +395,7 @@ describe("incremental build artifact reuse", () => {
     Effect.runPromise(
       pipe(
         effunct(function* () {
-          return yield* (yield* libraryModules.Builder).build({ localOnly: true });
+          return yield* (yield* libraryModules.Builder).build({ localOnly: true, maybeTarget: Option.none() });
         })(),
         Effect.result,
         Effect.provide(
@@ -513,7 +513,7 @@ describe("CI step timings during build", () => {
       const result = await Effect.runPromise(
         pipe(
           effunct(function* () {
-            return yield* (yield* libraryModules.Builder).build({ localOnly: options.localOnly });
+            return yield* (yield* libraryModules.Builder).build({ localOnly: options.localOnly, maybeTarget: Option.none() });
           })(),
           Effect.result,
           Effect.provide(
@@ -671,5 +671,184 @@ describe("CI step timings during build", () => {
       { step: "build:compile:darwin-x64", outcome: "success" },
       { step: "build:compile:linux-arm64", outcome: "failure" },
     ]);
+  });
+});
+
+describe("target-scoped builds and post-matrix base assembly (JIVE_BUILD_TARGET)", () => {
+  const runTargetBuild = async (input: {
+    readonly root: string;
+    readonly maybeTarget: Option.Option<string>;
+    readonly compiledTargets: Array<string>;
+    readonly timingsFile: string;
+  }) => {
+    const manifest = manifestWith({ fields: { version: "1.0.0" }, library: { daemons: [], copy: [] } });
+    const maybePrev = Option.fromUndefinedOr(process.env[CI_STEP_TIMINGS_ENV]);
+    process.env[CI_STEP_TIMINGS_ENV] = input.timingsFile;
+    try {
+      const result = await Effect.runPromise(
+        pipe(
+          effunct(function* () {
+            return yield* (yield* libraryModules.Builder).build({ localOnly: false, maybeTarget: input.maybeTarget });
+          })(),
+          Effect.result,
+          Effect.provide(
+            pipe(
+              BuilderImpl.Layer,
+              Layer.provideMerge(
+                Layer.mergeAll(
+                  GitImpl.mockLayer({
+                    *getRemoteOrigin() {
+                      return Option.none();
+                    },
+                  }),
+                  PackageImpl.mockLayer({
+                    *load() {
+                      return manifest;
+                    },
+                  }),
+                  DaemonImpl.mockLayer({
+                    *discoverNames() {
+                      return [];
+                    },
+                  }),
+                  OSPlatformImpl.mockLayer({
+                    *getCurrentDirectory() {
+                      return input.root;
+                    },
+                    *getCurrentPlatform() {
+                      return { os: "linux", cpu: "x64" };
+                    },
+                    *getExecutablePath() {
+                      return process.execPath;
+                    },
+                    *spawnProcess({ args }: SpawnProcessInput) {
+                      const maybeOutDir = Arr.get(args, args.indexOf("--outDir") + 1);
+                      if (args.includes("--outDir") && Option.isSome(maybeOutDir)) {
+                        mkdirSync(maybeOutDir.value, { recursive: true });
+                        writeFileSync(join(maybeOutDir.value, "index.js"), "export const answer = 42;\n");
+                      }
+                      return { exitCode: 0, stdout: "not the protocol", stderr: "" };
+                    },
+                    *compileExecutable({ outfile, target }: CompileExecutableInput) {
+                      input.compiledTargets.push(target);
+                      writeFileSync(outfile, `compiled-${target}`);
+                    },
+                  }),
+                ),
+              ),
+              Layer.provideMerge(BunFileSystem.layer),
+            ),
+          ),
+        ),
+      );
+      const timings = existsSync(input.timingsFile) ? parseCiStepTimings(readFileSync(input.timingsFile, "utf8")) : [];
+      return { result, timings };
+    } finally {
+      if (Option.isSome(maybePrev)) {
+        process.env[CI_STEP_TIMINGS_ENV] = maybePrev.value;
+      } else {
+        Reflect.deleteProperty(process.env, CI_STEP_TIMINGS_ENV);
+      }
+    }
+  };
+
+  const makeCliRoot = (label: string) => {
+    const root = mkdtempSync(join(scratch, label));
+    mkdirSync(join(root, "src", "entrypoints"), { recursive: true });
+    writeFileSync(join(root, "src", "index.ts"), "export const answer = 42;\n");
+    writeFileSync(join(root, "src", "entrypoints", "tool.ts"), "console.log('tool');\n");
+    return root;
+  };
+
+  test("JIVE_BUILD_TARGET=darwin-arm64 compiles only dist/darwin-arm64/ without dist/base/", async () => {
+    const root = makeCliRoot("target-cross-");
+    const compiledTargets: Array<string> = [];
+    const { result, timings } = await runTargetBuild({
+      root,
+      maybeTarget: Option.some("darwin-arm64"),
+      compiledTargets,
+      timingsFile: join(root, "timings.jsonl"),
+    });
+    expect(result).toEqual(Result.succeed({ platforms: ["darwin-arm64"] }));
+    expect(compiledTargets).toEqual(["bun-darwin-arm64"]);
+    expect(existsSync(join(root, "dist", "darwin-arm64", "multi-call-binary"))).toBe(true);
+    expect(existsSync(join(root, "dist", "darwin-arm64", "package.json"))).toBe(true);
+    expect(existsSync(join(root, "dist", "base"))).toBe(false);
+    expect(timings.map(({ step, outcome }) => ({ step, outcome }))).toEqual([{ step: "build:compile:darwin-arm64", outcome: "success" }]);
+  });
+
+  test("JIVE_BUILD_TARGET=linux-x64 builds dist/base/ and dist/linux-x64/ only", async () => {
+    const root = makeCliRoot("target-primary-");
+    const compiledTargets: Array<string> = [];
+    const { result, timings } = await runTargetBuild({
+      root,
+      maybeTarget: Option.some("linux-x64"),
+      compiledTargets,
+      timingsFile: join(root, "timings.jsonl"),
+    });
+    expect(result).toEqual(Result.succeed({ platforms: ["linux-x64"] }));
+    expect(compiledTargets).toEqual(["bun-linux-x64"]);
+    expect(existsSync(join(root, "dist", "base", "package.json"))).toBe(true);
+    expect(existsSync(join(root, "dist", "linux-x64", "multi-call-binary"))).toBe(true);
+    expect(existsSync(join(root, "dist", "darwin-arm64"))).toBe(false);
+    expect(timings.map(({ step, outcome }) => ({ step, outcome }))).toEqual([
+      { step: "build:completions", outcome: "success" },
+      { step: "build:base", outcome: "success" },
+      { step: "build:compile:linux-x64", outcome: "success" },
+    ]);
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "JIVE_BUILD_TARGET=base assembles dist/base/ without wiping existing platform dirs, restores 0755 on 0644 binaries, and never recompiles",
+    async () => {
+      const root = makeCliRoot("target-assemble-");
+      // Simulate downloaded matrix artifacts with GitHub Actions zip-stripped 0644 permissions.
+      for (const id of ["linux-x64", "darwin-arm64"]) {
+        const dir = join(root, "dist", id);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "@acme/docs-only", version: `1.0.0-local-${id}` }));
+        const binPath = join(dir, "multi-call-binary");
+        writeFileSync(binPath, `precompiled-${id}`);
+        chmodSync(binPath, 0o644);
+      }
+      const winDir = join(root, "dist", "windows-x64");
+      mkdirSync(winDir, { recursive: true });
+      writeFileSync(join(winDir, "package.json"), JSON.stringify({ name: "@acme/docs-only", version: "1.0.0-local-windows-x64" }));
+      writeFileSync(join(winDir, "multi-call-binary.exe"), "precompiled-windows-x64");
+
+      expect(statSync(join(root, "dist", "linux-x64", "multi-call-binary")).mode & 0o777).toBe(0o644);
+
+      const compiledTargets: Array<string> = [];
+      const { result, timings } = await runTargetBuild({
+        root,
+        maybeTarget: Option.some("base"),
+        compiledTargets,
+        timingsFile: join(root, "timings.jsonl"),
+      });
+
+      expect(result).toEqual(Result.succeed({ platforms: ["darwin-arm64", "linux-x64", "windows-x64"] }));
+      expect(compiledTargets).toEqual([]);
+      expect(existsSync(join(root, "dist", "base", "package.json"))).toBe(true);
+      expect(readFileSync(join(root, "dist", "linux-x64", "multi-call-binary"), "utf8")).toBe("precompiled-linux-x64");
+      expect(readFileSync(join(root, "dist", "darwin-arm64", "multi-call-binary"), "utf8")).toBe("precompiled-darwin-arm64");
+      expect(readFileSync(join(root, "dist", "windows-x64", "multi-call-binary.exe"), "utf8")).toBe("precompiled-windows-x64");
+      expect(statSync(join(root, "dist", "linux-x64", "multi-call-binary")).mode & 0o777).toBe(0o755);
+      expect(statSync(join(root, "dist", "darwin-arm64", "multi-call-binary")).mode & 0o777).toBe(0o755);
+      expect(timings.map(({ step, outcome }) => ({ step, outcome }))).toEqual([
+        { step: "build:completions", outcome: "success" },
+        { step: "build:base", outcome: "success" },
+      ]);
+    },
+  );
+
+  test("rejects an unrecognized JIVE_BUILD_TARGET", async () => {
+    const root = makeCliRoot("target-invalid-");
+    const { result } = await runTargetBuild({
+      root,
+      maybeTarget: Option.some("solaris-sparc"),
+      compiledTargets: [],
+      timingsFile: join(root, "timings.jsonl"),
+    });
+    expect(Option.getOrThrow(Result.getFailure(result))).toContain('Unknown JIVE_BUILD_TARGET "solaris-sparc"');
   });
 });

@@ -1,4 +1,4 @@
-import { Schema, Struct } from "effect";
+import { Option, Record, Schema, Struct } from "effect";
 import { RESERVED_COPY_PATHS } from "./copy";
 
 /**
@@ -12,15 +12,26 @@ import { RESERVED_COPY_PATHS } from "./copy";
 /** Fields the builder generates into the published manifests, so a source package.json must not set them. */
 export const GENERATED_PACKAGE_JSON_FIELDS = ["files", "exports", "repository"] as const;
 
-/** The CI/CD hooks Jive's reusable pipeline invokes; every one must be defined. */
+/** The CI/CD hooks Jive's plan-driven reusable pipeline invokes; every migrated package defines these six scripts. */
 export const REQUIRED_SCRIPTS = [
-  "jive:cicd:get-config",
+  "jive:cicd:build:plan",
   "jive:cicd:build",
   "jive:cicd:audit",
   "jive:cicd:deploy:plan",
   "jive:cicd:upload-artifacts",
   "jive:cicd:deploy",
 ] as const;
+
+const COMMON_REQUIRED_SCRIPTS = [
+  "jive:cicd:build",
+  "jive:cicd:audit",
+  "jive:cicd:deploy:plan",
+  "jive:cicd:upload-artifacts",
+  "jive:cicd:deploy",
+] as const;
+
+const BUILD_PLAN_SCRIPT = "jive:cicd:build:plan";
+const GET_CONFIG_SCRIPT = "jive:cicd:get-config";
 
 /** Deploy environment that installs the build locally instead of publishing it. */
 export const LOCAL_ENVIRONMENT = "local";
@@ -213,14 +224,19 @@ export const JivePackageConfig = Schema.Struct({
 });
 export type JivePackageConfig = Schema.Schema.Type<typeof JivePackageConfig>;
 
-const requiredScriptFields = Struct.Record(REQUIRED_SCRIPTS, Schema.NonEmptyString);
+const requiredScriptFields = {
+  ...Struct.Record(COMMON_REQUIRED_SCRIPTS, Schema.NonEmptyString),
+  [BUILD_PLAN_SCRIPT]: Schema.optionalKey(Schema.NonEmptyString),
+  [GET_CONFIG_SCRIPT]: Schema.optionalKey(Schema.NonEmptyString),
+};
 
 const generatedFields = Struct.Record(GENERATED_PACKAGE_JSON_FIELDS, Schema.optionalKey(Schema.Never));
 
 /**
  * The package.json fields every package extending a Jive abstract has, with the abstract's own blocks
- * (`library` here) placed beside `cicd` under `jive`. One definition, so the hook list and the shape of
- * `cicd` cannot drift between abstracts.
+ * (`library` here) placed beside the optional transitional `cicd` block under `jive`. Packages using the
+ * plan-driven contract define `jive:cicd:build:plan` and need neither `jive:cicd:get-config` nor `jive.cicd`;
+ * unmigrated packages keep `jive:cicd:get-config` and `jive.cicd` until they migrate.
  */
 function jivePackageJsonFields<const AbstractFields extends Schema.Struct.Fields>(abstractFields: AbstractFields) {
   return {
@@ -234,17 +250,22 @@ function jivePackageJsonFields<const AbstractFields extends Schema.Struct.Fields
     type: Schema.OptionFromOptionalKey(Schema.Literal("module")),
     private: Schema.OptionFromOptionalKey(
       Schema.Boolean.annotate({
-        description:
-          "If true, npm never gets this package: a deploy that would publish it is skipped, and jive.cicd.requiredSecrets needs no NPM_TOKEN for it.",
+        description: "If true, npm never gets this package: a deploy that would publish it is skipped.",
       }),
     ),
-    scripts: Schema.StructWithRest(Schema.Struct(requiredScriptFields), [Schema.Record(Schema.String, Schema.String)]),
+    scripts: Schema.StructWithRest(Schema.Struct(requiredScriptFields), [Schema.Record(Schema.String, Schema.String)]).check(
+      Schema.makeFilter((scripts) =>
+        Option.isSome(Option.fromUndefinedOr(scripts[BUILD_PLAN_SCRIPT])) || Option.isSome(Option.fromUndefinedOr(scripts[GET_CONFIG_SCRIPT]))
+          ? true
+          : `scripts must define "${BUILD_PLAN_SCRIPT}" (or legacy "${GET_CONFIG_SCRIPT}")`,
+      ),
+    ),
     dependencies: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.String)),
     devDependencies: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.String)),
     peerDependencies: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.String)),
     peerDependenciesMeta: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.Record(Schema.String, Schema.Unknown))),
     publishConfig: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.Unknown)),
-    jive: Schema.Struct({ cicd: CicdSchema, ...abstractFields }),
+    jive: Schema.Struct({ cicd: Schema.OptionFromOptionalKey(CicdSchema), ...abstractFields }),
   };
 }
 
@@ -252,14 +273,34 @@ function packageJsonFields(library: typeof LibrarySchema) {
   return { ...jivePackageJsonFields({ library }), ...generatedFields };
 }
 
+function hasDecodedCicd(jive: Readonly<Record<string, unknown>>): boolean {
+  return Option.isSome(Option.flatMap(Record.get(jive, "cicd"), (value) => (Option.isOption(value) ? value : Option.none())));
+}
+
+function withCicdPlanCheck<S extends Schema.Top>(
+  schema: S,
+  hasBuildPlan: (value: S["Type"]) => boolean,
+  hasCicd: (value: S["Type"]) => boolean,
+) {
+  return schema.check(
+    Schema.makeFilter((manifest) =>
+      hasBuildPlan(manifest) || hasCicd(manifest) ? true : `jive.cicd is required when scripts does not define "${BUILD_PLAN_SCRIPT}"`,
+    ),
+  );
+}
+
 /**
  * The package.json schema for a package extending another abstract: the fields every Jive package has
- * (the six required hooks, `jive.cicd`, the usual npm fields), plus that abstract's own blocks under
+ * (the required hooks, optional transitional `jive.cicd`, the usual npm fields), plus that abstract's own blocks under
  * `jive`, e.g. `makeJivePackageJsonSchema({ "backend-convex": BackendConvexSchema })`. Unknown top-level
  * keys are left to the decoder's `onExcessProperty` setting.
  */
 export function makeJivePackageJsonSchema<const AbstractFields extends Schema.Struct.Fields>(abstractFields: AbstractFields) {
-  return Schema.Struct(jivePackageJsonFields(abstractFields));
+  return withCicdPlanCheck(
+    Schema.Struct(jivePackageJsonFields(abstractFields)),
+    (manifest) => Option.isSome(Option.fromUndefinedOr(manifest.scripts[BUILD_PLAN_SCRIPT])),
+    (manifest) => hasDecodedCicd(manifest.jive),
+  );
 }
 
 /**
@@ -270,8 +311,16 @@ export function makeJivePackageJsonSchema<const AbstractFields extends Schema.St
  * only copyable paths.
  */
 export function makePackageJsonSchema(input: LibrarySchemaInput): typeof PackageJsonSchema {
-  return Schema.Struct(packageJsonFields(makeLibrarySchema(input)));
+  return withCicdPlanCheck(
+    Schema.Struct(packageJsonFields(makeLibrarySchema(input))),
+    (manifest) => Option.isSome(Option.fromUndefinedOr(manifest.scripts[BUILD_PLAN_SCRIPT])),
+    (manifest) => Option.isSome(manifest.jive.cicd),
+  );
 }
 
-export const PackageJsonSchema = Schema.Struct(packageJsonFields(LibrarySchema));
+export const PackageJsonSchema = withCicdPlanCheck(
+  Schema.Struct(packageJsonFields(LibrarySchema)),
+  (manifest) => Option.isSome(Option.fromUndefinedOr(manifest.scripts[BUILD_PLAN_SCRIPT])),
+  (manifest) => Option.isSome(manifest.jive.cicd),
+);
 export type PackageJson = Schema.Schema.Type<typeof PackageJsonSchema>;

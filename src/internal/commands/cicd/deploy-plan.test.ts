@@ -2,10 +2,10 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { Record, Schema } from "effect";
-import { DeployPlan } from "../../public/deploy-plan";
+import { Option, Record, Schema } from "effect";
+import { DeployPlan, UnifiedDeployPlan } from "../../public/deploy-plan";
 import { currentEnvironment } from "../../common/environment";
-import { PIPELINE_CONTEXT_EXAMPLE } from "../../common/pipeline-context";
+import { DEPLOY_ENVIRONMENT_ENV_VAR_NAME, PIPELINE_CONTEXT_EXAMPLE, type PipelineContext } from "../../common/pipeline-context";
 
 const ENTRYPOINT = resolve(import.meta.dir, "../../../entrypoints/jive-library.ts");
 const NAME = "jive-deploy-plan-test";
@@ -34,8 +34,14 @@ afterAll(() => {
 });
 
 /** Runs a hook in a workspace whose build stamped `version`, with no npm token, returning its exit code and output. */
-async function runHook(input: { readonly hook: string; readonly version: string; readonly manifestFields: object }) {
-  const { hook, version, manifestFields } = input;
+async function runHook(input: {
+  readonly hook: string;
+  readonly version: string;
+  readonly manifestFields: object;
+  readonly maybeEnvironment: Option.Option<string>;
+  readonly context: PipelineContext;
+}) {
+  const { hook, version, manifestFields, maybeEnvironment, context } = input;
   const dir = mkdtempSync(join(scratch, "package-"));
   mkdirSync(join(dir, "dist", "base"), { recursive: true });
   writeFileSync(
@@ -47,33 +53,42 @@ async function runHook(input: { readonly hook: string; readonly version: string;
       ...manifestFields,
     }),
   );
+  const baseEnv = Record.remove(Record.remove(currentEnvironment(), "NPM_TOKEN"), DEPLOY_ENVIRONMENT_ENV_VAR_NAME);
+  const env = {
+    ...baseEnv,
+    TMPDIR: scratch,
+    JIVE_PIPELINE_CONTEXT: JSON.stringify(context),
+    ...Option.match(maybeEnvironment, {
+      onNone: () => ({}),
+      onSome: (environment) => ({ [DEPLOY_ENVIRONMENT_ENV_VAR_NAME]: environment }),
+    }),
+  };
   // Async spawn: the fake registry is served from this process, so a synchronous spawn would block it.
   const child = Bun.spawn(["bun", ENTRYPOINT, "cicd", hook], {
     cwd: dir,
-    // npm keeps a compile cache in the temporary folder.
-    env: {
-      ...Record.remove(currentEnvironment(), "NPM_TOKEN"),
-      TMPDIR: scratch,
-      JIVE_DEPLOY_ENVIRONMENT: "latest",
-      JIVE_PIPELINE_CONTEXT: JSON.stringify(PIPELINE_CONTEXT_EXAMPLE),
-    },
+    env,
     stdout: "pipe",
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   return { stdout, stderr, exitCode };
 }
-const deployPlan = (version: string) => runHook({ hook: "deploy-plan", version, manifestFields: {} });
 
-test('prints only {"deploy":false} when the registry already lists this version', async () => {
-  const { stdout, stderr, exitCode } = await deployPlan("1.0.0");
+const legacyDeployPlan = (version: string) =>
+  runHook({ hook: "deploy-plan", version, manifestFields: {}, maybeEnvironment: Option.some("latest"), context: PIPELINE_CONTEXT_EXAMPLE });
+
+const unifiedDeployPlan = (input: { readonly version: string; readonly manifestFields: object; readonly context: PipelineContext }) =>
+  runHook({ hook: "deploy-plan", maybeEnvironment: Option.none(), ...input });
+
+test('legacy mode prints only {"deploy":false} when the registry already lists this version', async () => {
+  const { stdout, stderr, exitCode } = await legacyDeployPlan("1.0.0");
   expect({ exitCode, stdout }).toEqual({ exitCode: 0, stdout: '{"deploy":false}\n' });
   expect(stderr).toContain(`${NAME}@1.0.0 is already on ${registry.url.href}`);
 }, 60_000);
 
-test("plans no deploy of a private package's new version, saying why on stderr, and deploy refuses one, both without npm", async () => {
+test("legacy mode plans no deploy of a private package's new version, saying why on stderr, and deploy refuses one, both without npm", async () => {
   const before = asked;
-  const isPrivate = { version: "1.0.1", manifestFields: { private: true } };
+  const isPrivate = { version: "1.0.1", manifestFields: { private: true }, maybeEnvironment: Option.some("latest"), context: PIPELINE_CONTEXT_EXAMPLE };
   const why = `${NAME} is marked private in its package.json, so it is never published\n`;
   const plan = await runHook({ hook: "deploy-plan", ...isPrivate });
   expect({ exitCode: plan.exitCode, stdout: plan.stdout }).toEqual({ exitCode: 0, stdout: '{"deploy":false}\n' });
@@ -83,11 +98,82 @@ test("plans no deploy of a private package's new version, saying why on stderr, 
   expect(asked).toBe(before);
 }, 60_000);
 
-test("prints only the plan to publish, with the version's npm page, when it does not", async () => {
-  const { stdout, exitCode } = await deployPlan("1.0.1");
+test("legacy mode prints only the plan to publish, with the version's npm page, when it does not", async () => {
+  const { stdout, exitCode } = await legacyDeployPlan("1.0.1");
   expect({ exitCode, stdout }).toEqual({
     exitCode: 0,
     stdout: `{"deploy":true,"url":"https://www.npmjs.com/package/${NAME}/v/1.0.1"}\n`,
   });
   expect(Schema.decodeUnknownSync(Schema.fromJsonString(DeployPlan))(stdout)).toEqual({ deploy: true, url: `https://www.npmjs.com/package/${NAME}/v/1.0.1` });
+}, 60_000);
+
+test("unified mode schedules Publish Tag latest on main COMMIT and DIRECT_WORKFLOW_RUN for unpublished public versions", async () => {
+  for (const event of [{ type: "COMMIT" as const }, { type: "DIRECT_WORKFLOW_RUN" as const }]) {
+    const { stdout, exitCode } = await unifiedDeployPlan({
+      version: "1.0.1",
+      manifestFields: {},
+      context: { ...PIPELINE_CONTEXT_EXAMPLE, sourceBranch: "main", event },
+    });
+    expect(exitCode).toBe(0);
+    expect(Schema.decodeUnknownSync(Schema.fromJsonString(UnifiedDeployPlan), { onExcessProperty: "error" })(stdout)).toEqual({
+      tasks: [
+        {
+          name: "Publish Tag latest",
+          environment: "latest",
+          url: `https://www.npmjs.com/package/${NAME}/v/1.0.1`,
+          runsOn: "ubuntu-latest",
+          requiredSecrets: ["NPM_TOKEN"],
+        },
+      ],
+      ordering: "sequential",
+    });
+  }
+}, 60_000);
+
+test("unified mode emits empty tasks when version is already published, package is private, or branch/event is non-deployable", async () => {
+  const alreadyPublished = await unifiedDeployPlan({
+    version: "1.0.0",
+    manifestFields: {},
+    context: PIPELINE_CONTEXT_EXAMPLE,
+  });
+  expect(alreadyPublished.exitCode).toBe(0);
+  expect(Schema.decodeUnknownSync(Schema.fromJsonString(UnifiedDeployPlan), { onExcessProperty: "error" })(alreadyPublished.stdout)).toEqual({
+    tasks: [],
+    ordering: "sequential",
+  });
+
+  const before = asked;
+  const privatePkg = await unifiedDeployPlan({
+    version: "1.0.1",
+    manifestFields: { private: true },
+    context: PIPELINE_CONTEXT_EXAMPLE,
+  });
+  expect(privatePkg.exitCode).toBe(0);
+  expect(Schema.decodeUnknownSync(Schema.fromJsonString(UnifiedDeployPlan), { onExcessProperty: "error" })(privatePkg.stdout)).toEqual({
+    tasks: [],
+    ordering: "sequential",
+  });
+
+  const featureBranch = await unifiedDeployPlan({
+    version: "1.0.1",
+    manifestFields: {},
+    context: { ...PIPELINE_CONTEXT_EXAMPLE, sourceBranch: "verify/build-plan-aot", event: { type: "COMMIT" } },
+  });
+  expect(featureBranch.exitCode).toBe(0);
+  expect(Schema.decodeUnknownSync(Schema.fromJsonString(UnifiedDeployPlan), { onExcessProperty: "error" })(featureBranch.stdout)).toEqual({
+    tasks: [],
+    ordering: "sequential",
+  });
+
+  const pullRequest = await unifiedDeployPlan({
+    version: "1.0.1",
+    manifestFields: {},
+    context: { ...PIPELINE_CONTEXT_EXAMPLE, sourceBranch: "main", event: { type: "PULL_REQUEST", id: "12", destinationBranch: "main" } },
+  });
+  expect(pullRequest.exitCode).toBe(0);
+  expect(Schema.decodeUnknownSync(Schema.fromJsonString(UnifiedDeployPlan), { onExcessProperty: "error" })(pullRequest.stdout)).toEqual({
+    tasks: [],
+    ordering: "sequential",
+  });
+  expect(asked).toBe(before);
 }, 60_000);

@@ -1,11 +1,17 @@
 import { BunFileSystem } from "@effect/platform-bun";
-import { Effect, Option, type FileSystem, pipe } from "effect";
+import { Effect, FileSystem, Option, Schema, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
-import { checkEnvironment } from "../../common/environment";
+import { resolve } from "node:path";
+import { OUTDIR, PACKAGE_JSON_FILE } from "../../common/constants";
+import { checkEnvironment, environmentVariable } from "../../common/environment";
+import { parseJson } from "../../common/json";
+import { BUILD_TARGET_ENV_VAR_NAME } from "../../common/pipeline-context";
 import { runEvery } from "../../common/run-every";
 import { TSCONFIG_FILE, TYPESCRIPT_FILE, cannotFollowLinks, readTsconfig, typeScriptCompiler } from "../../common/typescript";
 import { makeCicdCommand } from "../../common/command";
 import { libraryModules, type LibraryModules } from "../../modules";
+import { platformBinaryFile } from "../../modules/builder/impl";
+import { BASE_PACKAGE_DIR, PLATFORMS, PRIMARY_PLATFORM_TARGET, findPlatformById, type Platform } from "../../modules/builder/interface";
 import { SPAWN_PROCESS_DEFAULTS } from "../../modules/os-platform/interface";
 import { TestSelection } from "../../modules/test-selection/interface";
 import { hasTestFile } from "../../modules/test-selection/test-files";
@@ -18,6 +24,59 @@ type AuditModules = LibraryModules.OSPlatform | LibraryModules.Git | LibraryModu
 
 /** Files whose modification alone cannot affect TypeScript type-checking (e.g. documentation or Renovate config). */
 const NON_TYPECHECK_FILE = /^(?:renovate\.json|.*\.md)$/i;
+
+const PlatformManifest = Schema.Struct({
+  name: Schema.NonEmptyString,
+  version: Schema.NonEmptyString,
+  os: Schema.Array(Schema.NonEmptyString),
+  cpu: Schema.Array(Schema.NonEmptyString),
+  files: Schema.Array(Schema.NonEmptyString),
+});
+
+/** Verifies a cross-compile-only platform leg's compiled package under `dist/<platform.id>/`. */
+export function* verifyPlatformArtifact(platform: Platform): EffectGen<void, string, LibraryModules.OSPlatform | FileSystem.FileSystem> {
+  const fs = yield* FileSystem.FileSystem;
+  const rootDir = yield* (yield* libraryModules.OSPlatform).getCurrentDirectory();
+  const packageDir = resolve(rootDir, OUTDIR, platform.id);
+  const manifestPath = resolve(packageDir, PACKAGE_JSON_FILE);
+  const binaryFile = platformBinaryFile(platform);
+  const binaryPath = resolve(packageDir, binaryFile);
+
+  const manifestText = yield* pipe(
+    fs.readFileString(manifestPath),
+    Effect.mapError((e) => `${OUTDIR}/${platform.id}/${PACKAGE_JSON_FILE} is missing or unreadable: ${e.message}`),
+  );
+  const parsed = yield* parseJson({ subject: `${OUTDIR}/${platform.id}/${PACKAGE_JSON_FILE}`, text: manifestText });
+  const manifest = yield* pipe(
+    Schema.decodeUnknownEffect(PlatformManifest)(parsed),
+    Effect.mapError((e) => `${OUTDIR}/${platform.id}/${PACKAGE_JSON_FILE} is invalid: ${e.message}`),
+  );
+
+  if (!manifest.os.includes(platform.os) || !manifest.cpu.includes(platform.cpu)) {
+    return yield* Effect.fail(
+      `${OUTDIR}/${platform.id}/${PACKAGE_JSON_FILE} has os=${JSON.stringify(manifest.os)}, cpu=${JSON.stringify(manifest.cpu)} (expected os=["${platform.os}"], cpu=["${platform.cpu}"])`,
+    );
+  }
+  if (!manifest.files.includes(binaryFile)) {
+    return yield* Effect.fail(`${OUTDIR}/${platform.id}/${PACKAGE_JSON_FILE} files list does not include "${binaryFile}"`);
+  }
+
+  const stat = yield* pipe(
+    fs.stat(binaryPath),
+    Effect.mapError((e) => `${OUTDIR}/${platform.id}/${binaryFile} is missing or unreadable: ${e.message}`),
+  );
+  if (stat.type !== "File") {
+    return yield* Effect.fail(`${OUTDIR}/${platform.id}/${binaryFile} is not a regular file (found ${stat.type})`);
+  }
+  if (Number(stat.size) <= 0) {
+    return yield* Effect.fail(`${OUTDIR}/${platform.id}/${binaryFile} is empty (0 bytes)`);
+  }
+  if (process.platform !== "win32" && platform.os !== "win32" && (stat.mode & 0o111) === 0) {
+    return yield* Effect.fail(`${OUTDIR}/${platform.id}/${binaryFile} is not executable (mode ${(stat.mode & 0o777).toString(8)})`);
+  }
+
+  yield* Effect.log(`Verified compiled platform package ${OUTDIR}/${platform.id} (${binaryFile}, ${Number(stat.size)} bytes)`);
+}
 
 /** Runs one check's program in the package's folder, and says how it exited. */
 function* runCheck(input: { readonly command: string; readonly args: ReadonlyArray<string> }): EffectGen<number, string, LibraryModules.OSPlatform> {
@@ -107,8 +166,28 @@ function* selectTests(changed: ChangedFiles): EffectGen<TestSelection, string, A
 
 export const audit = makeCicdCommand(
   "audit",
-  "type-check every TypeScript file git tracks, run the test files that depend on a file changed since the branch's last passed pipeline run, lint it, check its formatting and validate renovate.json: every check runs, and the failures are listed at the end",
+  "type-check every TypeScript file git tracks, run the test files that depend on a file changed since the branch's last passed pipeline run, lint it, check its formatting and validate renovate.json (or verify the compiled platform artifact on cross-compile-only JIVE_BUILD_TARGET legs)",
   function* () {
+    const maybeTarget = yield* Effect.sync(() => environmentVariable(BUILD_TARGET_ENV_VAR_NAME));
+    if (Option.isSome(maybeTarget)) {
+      const target = maybeTarget.value.trim();
+      if (target !== BASE_PACKAGE_DIR && target !== PRIMARY_PLATFORM_TARGET) {
+        const maybePlatform = findPlatformById(target);
+        if (Option.isNone(maybePlatform)) {
+          const valid = [BASE_PACKAGE_DIR, ...PLATFORMS.map((platform) => platform.id)].join(", ");
+          return yield* Effect.fail(`Unknown ${BUILD_TARGET_ENV_VAR_NAME} "${target}". Expected one of: ${valid}`);
+        }
+        yield* pipe(
+          withCiStepTiming(
+            "audit:platform-artifact",
+            Effect.gen(() => verifyPlatformArtifact(maybePlatform.value)),
+          ),
+          Effect.provide(BunFileSystem.layer),
+        );
+        return;
+      }
+    }
+
     const sourceChecks = yield* libraryModules.SourceChecks;
     const changed = yield* findChangedFiles();
     yield* pipe(

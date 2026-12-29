@@ -189,6 +189,8 @@ export function resolveCiJob(input: { readonly command: string; readonly maybeGi
   const command = input.command.trim().toLowerCase();
   switch (command) {
     case "get-config":
+    case "build-plan":
+    case "build:plan":
       return "context";
     case "build":
     case "audit":

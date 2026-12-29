@@ -5,10 +5,12 @@ import { environmentVariable } from "./environment";
 import { parseJson } from "./json";
 
 /**
- * JIVE_DEPLOY_ENVIRONMENT is a string passed to jive:cicd:deploy and jive:cicd:deploy:plan
- * JIVE_PIPELINE_CONTEXT is a JSON passed to jive:cicd:deploy and jive:cicd:deploy:plan and jive:cicd:upload-artifacts
+ * JIVE_BUILD_TARGET is a bare string passed to jive:cicd:build and jive:cicd:audit in plan mode
+ * JIVE_DEPLOY_ENVIRONMENT is a string passed to jive:cicd:deploy (and legacy jive:cicd:deploy:plan)
+ * JIVE_PIPELINE_CONTEXT is a JSON passed to jive:cicd:build:plan, build, audit, deploy:plan, upload-artifacts, and deploy
  */
 
+export const BUILD_TARGET_ENV_VAR_NAME = "JIVE_BUILD_TARGET";
 export const DEPLOY_ENVIRONMENT_ENV_VAR_NAME = "JIVE_DEPLOY_ENVIRONMENT";
 export const PIPELINE_CONTEXT_ENV_VAR_NAME = "JIVE_PIPELINE_CONTEXT";
 
@@ -81,20 +83,27 @@ function usage(command: string): string {
 
 const formatSchemaError = SchemaIssue.makeFormatterDefault();
 
-export function* readPipelineContext(command: string): EffectGen<PipelineContext, string> {
+export function* readOptionalPipelineContext(command: string): EffectGen<Option.Option<PipelineContext>, string> {
   const maybeText = yield* Effect.sync(() => environmentVariable(PIPELINE_CONTEXT_ENV_VAR_NAME));
-  if (Option.isNone(maybeText)) {
-    return yield* Effect.fail(`${PIPELINE_CONTEXT_ENV_VAR_NAME} is not set — this command is invoked by Jive's pipeline.\n${usage(command)}`);
-  }
+  if (Option.isNone(maybeText)) return Option.none();
 
   const parsed = yield* pipe(
     parseJson({ subject: PIPELINE_CONTEXT_ENV_VAR_NAME, text: maybeText.value }),
     Effect.mapError((message) => `${message}\n${usage(command)}`),
   );
-  return yield* pipe(
+  const decoded = yield* pipe(
     Schema.decodeUnknownEffect(PipelineContextSchema, { onExcessProperty: "ignore" })(parsed),
     Effect.mapError((e) => `${PIPELINE_CONTEXT_ENV_VAR_NAME} is malformed:\n${formatSchemaError(e.issue)}\n${usage(command)}`),
   );
+  return Option.some(decoded);
+}
+
+export function* readPipelineContext(command: string): EffectGen<PipelineContext, string> {
+  const maybeContext = yield* readOptionalPipelineContext(command);
+  if (Option.isNone(maybeContext)) {
+    return yield* Effect.fail(`${PIPELINE_CONTEXT_ENV_VAR_NAME} is not set — this command is invoked by Jive's pipeline.\n${usage(command)}`);
+  }
+  return maybeContext.value;
 }
 
 export function* readDeployEnvironment(command: string): EffectGen<string, string> {

@@ -57,9 +57,12 @@ test("a private package needs no npm token among its secrets, and says that it i
   const cicd = { ...manifest.jive.cicd, requiredSecrets: [] };
   const library = { daemons: [], copy: [] };
   const result = await loadWith(PackageJsonSchema, JSON.stringify({ ...manifest, jive: { cicd, library } }));
-  expect(Result.map(result, (loaded) => ({ maybePrivate: loaded.private, maybeSecrets: Option.fromUndefinedOr(loaded.jive.cicd.requiredSecrets) }))).toEqual(
-    Result.succeed({ maybePrivate: Option.some(true), maybeSecrets: Option.some([]) }),
-  );
+  expect(
+    Result.map(result, (loaded) => ({
+      maybePrivate: loaded.private,
+      maybeSecrets: Option.flatMap(loaded.jive.cicd, (config) => Option.fromUndefinedOr(config.requiredSecrets)),
+    })),
+  ).toEqual(Result.succeed({ maybePrivate: Option.some(true), maybeSecrets: Option.some([]) }));
 });
 
 test("a missing hook is reported by name", async () => {
@@ -95,4 +98,49 @@ test("a legacy library package.json with an excess provisionWithJive key still d
   }).replace('"copy":["README.md"]', '"copy":["README.md"],"provisionWithJive":null');
   const result = await loadWith(PackageJsonSchema, legacyLibraryManifest);
   expect(Result.isSuccess(result) && result.success.jive.library).toEqual({ daemons: [], copy: ["README.md"] });
+});
+
+test("a plan-driven package defining jive:cicd:build:plan needs neither jive:cicd:get-config nor jive.cicd", async () => {
+  const planManifest = {
+    $schema: "./package.schema.json",
+    name: "@example/modern-lib",
+    version: "0.1.0",
+    license: "MIT",
+    scripts: {
+      "jive:cicd:build:plan": "jive-library cicd build-plan",
+      "jive:cicd:build": "jive-library cicd build",
+      "jive:cicd:audit": "jive-library cicd audit",
+      "jive:cicd:deploy:plan": "jive-library cicd deploy-plan",
+      "jive:cicd:upload-artifacts": "jive-library cicd upload-artifacts",
+      "jive:cicd:deploy": "jive-library cicd deploy",
+    },
+    jive: {
+      library: { daemons: [], copy: ["README.md"] },
+    },
+  };
+  const result = await loadWith(PackageJsonSchema, JSON.stringify(planManifest));
+  expect(Result.isSuccess(result)).toBe(true);
+  expect(Result.isSuccess(result) && Option.isNone(result.success.jive.cicd)).toBe(true);
+});
+
+test("a legacy package without jive:cicd:build:plan still requires jive.cicd and jive:cicd:get-config", async () => {
+  const missingBothHooks = {
+    ...manifest,
+    scripts: {
+      "jive:cicd:build": "x",
+      "jive:cicd:audit": "x",
+      "jive:cicd:deploy:plan": "x",
+      "jive:cicd:upload-artifacts": "x",
+      "jive:cicd:deploy": "x",
+    },
+  };
+  const missingBothResult = await loadFrom(JSON.stringify(missingBothHooks));
+  expect(Result.isFailure(missingBothResult) && missingBothResult.failure).toContain("jive:cicd:build:plan");
+
+  const legacyWithoutCicd = {
+    ...manifest,
+    jive: { "other-abstract": { project: "example" } },
+  };
+  const missingCicdResult = await loadFrom(JSON.stringify(legacyWithoutCicd));
+  expect(Result.isFailure(missingCicdResult) && missingCicdResult.failure).toContain("jive.cicd is required");
 });

@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Array as Arr, Option, pipe } from "effect";
@@ -526,6 +526,55 @@ test("fails when renovate.json is missing", async () => {
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
   expect(output).toContain(`✗ ${RENOVATE_CONFIG_FILE} is missing`);
+}, 60_000);
+
+test("on cross-compile JIVE_BUILD_TARGET legs, audit verifies the compiled platform artifact without running host tests or lint", async () => {
+  const dir = makePackageOf({
+    // Deliberately missing tsconfig.json and renovate.json: a cross-compile leg verifies only dist/<target>/.
+    "dist/darwin-arm64/package.json": JSON.stringify({
+      name: "acme-cli",
+      version: "1.0.0-local-darwin-arm64",
+      os: ["darwin"],
+      cpu: ["arm64"],
+      files: ["multi-call-binary"],
+    }),
+    "dist/darwin-arm64/multi-call-binary": "binary-bytes",
+    "dist/windows-x64/package.json": JSON.stringify({
+      name: "acme-cli",
+      version: "1.0.0-local-windows-x64",
+      os: ["win32"],
+      cpu: ["x64"],
+      files: ["multi-call-binary.exe"],
+    }),
+    "dist/windows-x64/multi-call-binary.exe": "win-binary-bytes",
+  });
+  chmodSync(join(dir, "dist", "darwin-arm64", "multi-call-binary"), 0o755);
+
+  const darwin = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "darwin-arm64" });
+  expect({ exitCode: darwin.exitCode, output: darwin.output }).toMatchObject({ exitCode: 0 });
+  expect(darwin.output).toContain("Verified compiled platform package dist/darwin-arm64 (multi-call-binary, 12 bytes)");
+  expect(darwin.output).not.toContain("Running bun lint");
+
+  const windows = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "windows-x64" });
+  expect({ exitCode: windows.exitCode, output: windows.output }).toMatchObject({ exitCode: 0 });
+  expect(windows.output).toContain("Verified compiled platform package dist/windows-x64 (multi-call-binary.exe, 16 bytes)");
+
+  // Empty binary fails.
+  writeFileSync(join(dir, "dist", "darwin-arm64", "multi-call-binary"), "");
+  chmodSync(join(dir, "dist", "darwin-arm64", "multi-call-binary"), 0o755);
+  const emptyBin = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "darwin-arm64" });
+  expect(emptyBin.exitCode).toBe(1);
+  expect(emptyBin.output).toContain("dist/darwin-arm64/multi-call-binary is empty (0 bytes)");
+
+  // Missing platform dir fails.
+  const missing = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "linux-arm64" });
+  expect(missing.exitCode).toBe(1);
+  expect(missing.output).toContain("dist/linux-arm64/package.json is missing or unreadable");
+
+  // Unknown JIVE_BUILD_TARGET fails.
+  const unknown = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "plan9-mips" });
+  expect(unknown.exitCode).toBe(1);
+  expect(unknown.output).toContain('Unknown JIVE_BUILD_TARGET "plan9-mips"');
 }, 60_000);
 
 test.skipIf(Option.isNone(maybeCompiled))(

@@ -2,7 +2,7 @@ import { Array as Arr, Clock, Effect, FileSystem, Option, Schema, pipe } from "e
 import { effunct, implementing, type EffectGen } from "effective-modules";
 import { resolve } from "node:path";
 import { isEnvironment, LOCAL_ENVIRONMENT } from "../../public/manifest";
-import { LOCAL_ALIAS_SUFFIX, OUTDIR, POSTINSTALL_SCRIPT, REPAIR_ONLY_FLAG } from "../../common/constants";
+import { LOCAL_ALIAS_SUFFIX, MULTI_CALL_BINARY, OUTDIR, POSTINSTALL_SCRIPT, REPAIR_ONLY_FLAG } from "../../common/constants";
 import { isPrivateManifest, privatePackageLine, readManifestFile, updateManifestFile } from "../../common/manifest-file";
 import type { DeployPlan } from "../../public/deploy-plan";
 import { withCiStepTiming } from "../../public/ci-step-timing";
@@ -97,13 +97,29 @@ export class DeployerImpl
     const platformPackages: PlatformPackage[] = [];
     for (const platform of yield* this.builtPlatforms(outDir)) {
       const stamped = platformVersion(version, maybePrerelease, platform);
+      const packageDir = resolve(outDir, platform);
       // `name` is reset because the build's local install renames this folder to `<name>-<platform>`,
       // and the same dist/ is then published by CI: without the reset, the runner's own platform
       // published as a separate package (`<name>-linux-x64`) instead of a version of `<name>`.
-      yield* this.updateManifest(resolve(outDir, platform), { name, version: stamped });
+      yield* this.updateManifest(packageDir, { name, version: stamped });
+      // Restore 0755 on non-Windows binaries before packing: GitHub Actions artifact zipping strips POSIX mode bits.
+      if (platform !== "windows-x64") {
+        const binaryPath = resolve(packageDir, MULTI_CALL_BINARY);
+        const fs = this.getDependency(FileSystem.FileSystem);
+        const exists = yield* pipe(
+          fs.exists(binaryPath),
+          Effect.mapError((e) => e.message),
+        );
+        if (exists) {
+          yield* pipe(
+            fs.chmod(binaryPath, 0o755),
+            Effect.mapError((e) => e.message),
+          );
+        }
+      }
       platformPackages.push({
         platform,
-        packageDir: resolve(outDir, platform),
+        packageDir,
         version: stamped,
         distTag: platformDistTag(maybePrerelease, platform),
       });

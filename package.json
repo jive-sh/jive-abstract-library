@@ -2,7 +2,7 @@
   "$schema": "./package.schema.json",
   "license": "MIT",
   "name": "jive-abstract-library",
-  "version": "0.31.0",
+  "version": "0.32.0",
   "type": "module",
   "publishConfig": {
     "access": "public",
@@ -25,8 +25,8 @@
     "typescript": "^5.9.3"
   },
   "scripts": {
-    "jive:cicd:get-config": "bun src/entrypoints/jive-library.ts cicd get-config",
-    "jive:cicd:build": "bun src/entrypoints/jive-library.ts cicd build && jive-abstraction build-template && bun scripts/pin-template-version.ts",
+    "jive:cicd:build:plan": "bun src/entrypoints/jive-library.ts cicd build-plan",
+    "jive:cicd:build": "bun src/entrypoints/jive-library.ts cicd build && bun scripts/build-template.ts && bun scripts/pin-template-version.ts",
     "jive:cicd:audit": "bun src/entrypoints/jive-library.ts cicd audit",
     "jive:cicd:deploy:plan": "bun src/entrypoints/jive-library.ts cicd deploy-plan",
     "jive:cicd:upload-artifacts": "bun src/entrypoints/jive-library.ts cicd upload-artifacts",
@@ -35,31 +35,13 @@
     "platform-download-times": "bun scripts/platform-download-times.ts"
   },
   "jive": {
-    "cicd": {
-      "deploy": {
-        "verb": "Publish Tag",
-        "branches": {
-          "main": [
-            "latest"
-          ]
-        },
-        "previews": false,
-        "sequentially": true
-      },
-      "runsOnPullRequests": true,
-      "runsOn": "ubuntu-latest",
-      "requiredSecrets": [
-        "NPM_TOKEN"
-      ]
-    },
     "library": {
       "daemons": [],
       "copy": [
         "README.md",
         "bunfig.toml",
         "tsconfig.json"
-      ],
-      "provisionWithJive": null
+      ]
     },
     "abstract": {
       "replacements": {

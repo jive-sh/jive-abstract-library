@@ -1,21 +1,30 @@
-import { Effect, Layer, Logger, Schema, pipe } from "effect";
+import { Effect, Layer, Logger, type Option, Schema, pipe } from "effect";
 import { effunct, type EffectGen } from "effective-modules";
 import { name as PACKAGE_NAME } from "../../../package.json";
 import { CliError } from "../public/cli/run";
 import { command, type Command, type NoFlags } from "../public/cli/tree";
 import { UNKNOWN_ABSTRACTION, withCiCommandTelemetry } from "../public/ci-telemetry";
-import { DeployPlan } from "../public/deploy-plan";
+import { BuildPlan } from "../public/build-plan";
+import { DeployPlan, UnifiedDeployPlan } from "../public/deploy-plan";
 import type { LibraryModules } from "../modules";
 import { environmentVariable } from "./environment";
 import { layerLive } from "./layer";
 import { stderrLogger } from "./logger";
-import { DEPLOY_ENVIRONMENT_ENV_VAR_NAME, readDeployEnvironment, readPipelineContext, type PipelineContext } from "./pipeline-context";
+import {
+  DEPLOY_ENVIRONMENT_ENV_VAR_NAME,
+  readDeployEnvironment,
+  readOptionalPipelineContext,
+  readPipelineContext,
+  type PipelineContext,
+} from "./pipeline-context";
 
 type CicdAction<R> = () => EffectGen<void, string, R>;
 type PipelineAction<R> = (context: PipelineContext) => EffectGen<void, string, R>;
+type BuildPlanAction<R> = (maybeContext: Option.Option<PipelineContext>) => EffectGen<BuildPlan, string, R>;
 type DeployInput = { environment: string; context: PipelineContext };
 type DeployAction<R> = (input: DeployInput) => EffectGen<void, string, R>;
 type DeployPlanAction<R> = (input: DeployInput) => EffectGen<DeployPlan, string, R>;
+type UnifiedDeployPlanAction<R> = (context: PipelineContext) => EffectGen<UnifiedDeployPlan, string, R>;
 
 /** A hook as a `Cli` command: it takes no flags, and fails with `CliError` once it has printed why. */
 export type CicdCommand = Command<NoFlags, CliError, never>;
@@ -38,15 +47,22 @@ const DEFAULT_CICD_COMMAND_FACTORY_OPTIONS: CicdCommandFactoryOptions = {
 export interface CicdCommandFactory<R> {
   /** A `cicd` subcommand that takes no input from the pipeline (`get-config`, `build`, `audit`). */
   readonly makeCicdCommand: (name: string, description: string, action: CicdAction<R>) => CicdCommand;
+  /** The `build-plan` hook: reads optional `JIVE_PIPELINE_CONTEXT`, validates the returned `BuildPlan`, and prints it as JSON on stdout. */
+  readonly makeBuildPlanCommand: (name: string, description: string, action: BuildPlanAction<R>) => CicdCommand;
   /** A `cicd` subcommand given the run's pipeline context but no deploy target (`upload-artifacts`). */
   readonly makePipelineCommand: (name: string, description: string, action: PipelineAction<R>) => CicdCommand;
   /** A deploy hook, which additionally receives the environment it is acting on (`deploy`). */
   readonly makeDeployCommand: (name: string, description: string, action: DeployAction<R>) => CicdCommand;
   /**
-   * The `deploy-plan` hook: given the same input as `deploy`, its action decides whether there is anything to
-   * deploy to that environment, and the command prints that decision as the JSON the pipeline validates.
+   * The legacy per-environment `deploy-plan` hook: given the same input as `deploy`, its action decides whether
+   * there is anything to deploy to that environment, and the command prints that decision as the JSON the pipeline validates.
    */
   readonly makeDeployPlanCommand: (name: string, description: string, action: DeployPlanAction<R>) => CicdCommand;
+  /**
+   * The unified `deploy-plan` hook: receives `JIVE_PIPELINE_CONTEXT`, validates the returned `UnifiedDeployPlan`,
+   * and prints it as JSON on stdout.
+   */
+  readonly makeUnifiedDeployPlanCommand: (name: string, description: string, action: UnifiedDeployPlanAction<R>) => CicdCommand;
 }
 
 /**
@@ -97,6 +113,17 @@ export function makeCicdCommandFactory<R, E>(
 
   return {
     makeCicdCommand: (name, description, action) => hookCommand(name, description, action),
+    makeBuildPlanCommand: (name, description, action) => {
+      function* program(): EffectGen<void, string, R> {
+        const plan = yield* action(yield* readOptionalPipelineContext(name));
+        const encoded = yield* pipe(
+          Schema.encodeUnknownEffect(BuildPlan, { onExcessProperty: "error" })(plan),
+          Effect.mapError((e) => `${name} produced an invalid build plan: ${e.message}`),
+        );
+        process.stdout.write(`${JSON.stringify(encoded)}\n`);
+      }
+      return hookCommand(name, description, program);
+    },
     makePipelineCommand: (name, description, action) => {
       function* program(): EffectGen<void, string, R> {
         yield* action(yield* readPipelineContext(name));
@@ -126,10 +153,25 @@ export function makeCicdCommandFactory<R, E>(
       }
       return hookCommand(name, description, program);
     },
+    makeUnifiedDeployPlanCommand: (name, description, action) => {
+      function* program(): EffectGen<void, string, R> {
+        const plan = yield* action(yield* readPipelineContext(name));
+        const encoded = yield* pipe(
+          Schema.encodeUnknownEffect(UnifiedDeployPlan, { onExcessProperty: "error" })(plan),
+          Effect.mapError((e) => `${name} produced an invalid unified deploy plan: ${e.message}`),
+        );
+        process.stdout.write(`${JSON.stringify(encoded)}\n`);
+      }
+      return hookCommand(name, description, program);
+    },
   };
 }
 
-export const { makeCicdCommand, makePipelineCommand, makeDeployCommand, makeDeployPlanCommand }: CicdCommandFactory<LibraryModules> = makeCicdCommandFactory(
-  layerLive,
-  { abstraction: PACKAGE_NAME },
-);
+export const {
+  makeCicdCommand,
+  makeBuildPlanCommand,
+  makePipelineCommand,
+  makeDeployCommand,
+  makeDeployPlanCommand,
+  makeUnifiedDeployPlanCommand,
+}: CicdCommandFactory<LibraryModules> = makeCicdCommandFactory(layerLive, { abstraction: PACKAGE_NAME });

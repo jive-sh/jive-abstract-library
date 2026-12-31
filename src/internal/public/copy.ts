@@ -34,8 +34,8 @@ export const RESERVED_COPY_PATHS: ReadonlyArray<string> = [
   GIT_DIR,
 ];
 
-/** Folders a package manager or git manages wherever they sit, a test fixture's own node_modules included. */
-const RESERVED_FOLDER_NAMES: ReadonlyArray<string> = [NODE_MODULES_DIR, GIT_DIR];
+/** Folders a package manager, git, or local scratch workflow manages wherever they sit, a test fixture's own node_modules included. */
+const RESERVED_FOLDER_NAMES: ReadonlyArray<string> = [NODE_MODULES_DIR, GIT_DIR, ".scratch"];
 
 export interface CopyablePathsInput {
   readonly rootDir: string;

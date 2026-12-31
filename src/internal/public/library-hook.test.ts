@@ -58,7 +58,10 @@ const COMMAND_IN = { [HOISTED]: "bin/jive-library", [ISOLATED]: "commands/jive-l
 for (const [abstract, command] of Object.entries(COMMAND_IN)) {
   const library = join(dirname(dirname(abstract)), LIBRARY);
   write(join(library, "package.json"), "{}");
-  write(join(library, command), `#!/bin/sh\necho "answer to $*"\necho "log in $(pwd) with $LIBRARY_HOOK_TEST" >&2\nexit "$HOOK_EXIT_CODE"\n`);
+  write(
+    join(library, command),
+    `#!/bin/sh\necho "answer to $*"\necho "log in $(pwd) with $LIBRARY_HOOK_TEST delegated=$JIVE_DELEGATED_AUDIT" >&2\nexit "$HOOK_EXIT_CODE"\n`,
+  );
   chmodSync(join(scratch, library, command), 0o755);
 }
 // Each package under audit names the abstract alone. The isolated one is in a workspace.
@@ -91,7 +94,7 @@ test.each([
     expect({ exitCode, stderr }).toMatchObject({ exitCode: 0 });
     expect(stdout).toBe("answer to cicd audit\n");
     expect(stderr).toContain(`Running jive-abstract-library's audit hook: ${join(scratch, library, command)} cicd audit`);
-    expect(stderr).toContain(`log in ${cwd} with this environment`);
+    expect(stderr).toContain(`log in ${cwd} with this environment delegated=1`);
   },
 );
 

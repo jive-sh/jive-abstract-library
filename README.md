@@ -63,7 +63,7 @@ Jive's reusable pipeline runs each `jive:cicd:*` script with no arguments
 | --- | --- |
 | `build-plan` | Inspects `src/entrypoints/` and `src/daemons/` plus `JIVE_PIPELINE_CONTEXT` (optional when run locally) and prints a `BuildPlan` JSON (`{ tasks, ordering }`) on stdout: pure libraries plan a single `base` task on `ubuntu-latest`; CLI/daemon packages plan 2 parallel tasks (`base`, `linux-x64`) on `ubuntu-latest` for `PULL_REQUEST`, and 6 parallel tasks (`base` on `ubuntu-latest`, `darwin-arm64` on `macos-latest`, `darwin-x64` on `macos-15-intel`, `linux-arm64` on `ubuntu-24.04-arm`, `linux-x64` on `ubuntu-latest`, `windows-x64` on `windows-latest`) on `COMMIT` / `DIRECT_WORKFLOW_RUN` / local |
 | `build` | Target-aware via `JIVE_BUILD_TARGET`. When unset (local dev), builds `dist/base/` and the current host platform only (`localOnly: true`, since Bun 1.5 `--aot --trim` compiles natively and does not cross-compile; reusing emit and binaries via `dist/.jive-build-manifest.json` when inputs are unchanged), writes `package.schema.json`, and installs locally. When set to `base`, builds only `dist/base/` (without wiping pre-existing `dist/<platform>/` directories if present locally), writes `package.schema.json`, and skips local install for CLI/daemon packages when no host platform binary is present. When set to any platform target (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, `windows-x64`), compiles only `dist/<target>/` with Bun 1.5 native AOT (`--compile --aot --trim --aot-allow-code-from-disk --compile-autoload-package-json`) without writing `dist/base/` (preventing artifact merge collisions) and skips `package.schema.json` and local install |
-| `audit` | Target-aware via `JIVE_BUILD_TARGET`. When unset or `base`, runs the full source audit: `tsc --noEmit -p tsconfig.json` (skipped when comparing against a passed run with zero code, config, or dependency changes, such as a `package.json` version-only bump), `bun test` on the test files that depend on a file or dependency changed since the branch last passed ([below](#which-tests-the-audit-runs)), `renovate.json` validation, and `bun lint` / type-aware rules / `bun fmt` ([below](#the-shared-lint-and-format-settings)). When set to any platform target (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, `windows-x64`), verifies `dist/<target>/package.json` and `multi-call-binary(.exe)` and natively smoke-tests the compiled AOT binary on its native runner (multi-call dispatcher plus `--version` and `--help` on every `Cli` command) without redundantly re-running host tests or lint |
+| `audit` | Target-aware via `JIVE_BUILD_TARGET`. When unset or `base`, runs the full source audit: `package.json` manifest validation (against `PackageJsonSchema`, `jive.library.copy`, and exact `"$schema": "./package.schema.json"`) plus `package.schema.json` freshness check (skipped when `JIVE_DELEGATED_AUDIT=1` is set by `runLibraryHook("audit")` so an extending abstract validates its own schema), `tsc --noEmit -p tsconfig.json` (skipped when comparing against a passed run with zero code, config, or dependency changes, such as a `package.json` version-only bump), `bun test` on the test files that depend on a file or dependency changed since the branch last passed ([below](#which-tests-the-audit-runs)), `renovate.json` validation, and `bun lint` / type-aware rules / `bun fmt` ([below](#the-shared-lint-and-format-settings)). When set to any platform target (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, `windows-x64`), verifies `dist/<target>/package.json` and `multi-call-binary(.exe)` and natively smoke-tests the compiled AOT binary on its native runner (multi-call dispatcher plus `--version` and `--help` on every `Cli` command) without redundantly re-running host tests or lint |
 | `deploy-plan` | In unified plan mode (`JIVE_DEPLOY_ENVIRONMENT` unset, called post-matrix after `dist/` artifacts merge), reads `JIVE_PIPELINE_CONTEXT` and prints a `UnifiedDeployPlan` JSON: when the package is not `private`, the event is `COMMIT` or `DIRECT_WORKFLOW_RUN`, `sourceBranch` is `"main"`, and npm does not already list `dist/base/package.json`'s version, schedules `Publish Tag latest` on `ubuntu-latest` requiring `["NPM_TOKEN"]`; otherwise prints `{"tasks":[],"ordering":"sequential"}`. When `JIVE_DEPLOY_ENVIRONMENT` is set (legacy fallback), prints `{"deploy":false}` or `{"deploy":true,"url":"<its npm page>"}` |
 | `upload-artifacts` | Nothing; publishing happens in `deploy`, per planned task |
 | `deploy` | Stamps `dist/base/` and every `dist/<platform>/` folder with the environment's version (bare on `latest`, a prerelease elsewhere), ensures `0755` on non-Windows binaries before packing so executable bits survive into tarballs, and publishes them under the environment's dist-tag |
@@ -82,7 +82,7 @@ When `JIVE_CI_STEP_TIMINGS_FILE` is set (automatically managed in CI by `withCiC
 
 - `build`: `build:compile`, `build:completions` (when probing entrypoints), `build:base`, `build:compile:<platform>`
   (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, `windows-x64`), `build:install-local`
-- `audit`: `audit:tsc`, `audit:test`, `audit:renovate`, `audit:lint`, `audit:type-aware-lint`, `audit:fmt` (or
+- `audit`: `audit:manifest`, `audit:tsc`, `audit:test`, `audit:renovate`, `audit:lint`, `audit:type-aware-lint`, `audit:fmt` (or
   `audit:platform-artifact` on platform binary legs)
 - `deploy`: `deploy:pack`, `deploy:publish:<platform>`, `deploy:wait-npm`, `deploy:publish:base`
 
@@ -91,14 +91,20 @@ their own sub-steps in the same format.
 
 ## Which tests the audit runs
 
-The audit runs only the test files whose result the changes since the branch last passed can alter, and skips
-`tsc --noEmit` when zero code, config, or dependency inputs changed (for example, a `package.json` version-only bump):
+The audit runs only the test files whose result the changes since the baseline can alter, and skips
+`tsc --noEmit` when zero code, config, or dependency inputs changed (for example, a `package.json` version-only bump).
+Pass `--all` to `jive-library cicd audit` (or set `JIVE_AUDIT_FULL=1`) to bypass affected-file scoping and run every
+check unconditionally.
 
-1. It asks GitHub's API for the newest push run of the same workflow that passed on the branch (`GITHUB_REF_NAME` for
-   push and manual runs, or `GITHUB_BASE_REF` for pull requests), and the commit that run tested. Jive's pipeline gives
+1. **In GitHub Actions (`GITHUB_ACTIONS=true`)**: it asks GitHub's API for the newest push run of the same workflow that
+   passed on the branch (`GITHUB_REF_NAME` for push and manual runs, or `GITHUB_BASE_REF` for pull requests), fetches
+   that commit into the shallow checkout, and lists files differing between that commit and `HEAD`. Jive's pipeline gives
    the audit step the run's `GITHUB_TOKEN` for this; none of the checks the audit runs gets it.
-2. `git diff` lists the files that differ between that commit and this one, after fetching that commit into the
-   shallow checkout.
+2. **Locally (outside GitHub Actions)**: it resolves the merge-base with `JIVE_AUDIT_BASE` (if set) or the repository's
+   remote default branch (`origin/HEAD`, `origin/main`, or `origin/master`) and lists all files differing between that
+   base commit and the current working tree, including staged edits, unstaged edits, and untracked non-gitignored files.
+   When no remote base branch exists (for example, a freshly initialized repository), it falls back conservatively to the
+   full suite.
 3. `package.json` and `bun.lock` are **not** treated as blanket invalidation triggers by filename alone — they are
    structurally diffed against the base commit:
    - **Pure `package.json` metadata changes** (`version`, `description`, `keywords`, `homepage`, `bugs`, `repository`,
@@ -109,12 +115,13 @@ The audit runs only the test files whose result the changes since the branch las
    - **`bun.lock` (JSONC) changes** diff workspace metadata (ignoring `name` and `version`), workspace dependency maps,
      and resolved `packages` entries, tracing transitive upgrades through the lockfile's reverse dependency graph back
      to the direct workspace dependencies that depend on them.
-   - Every changed package name is matched against tracked files that import it (static `import`, `export ... from`,
-     `import()`, `require()`, `import type ... from`, exact or subpath, scoped `@scope/name` or unscoped). DefinitelyTyped
-     `@types/<pkg>` packages map to `<pkg>` (and `@types/scope__pkg` to `@scope/pkg`).
+   - Every changed package name is matched against tracked and working-tree files that import it (static `import`,
+     `export ... from`, `import()`, `require()`, `import type ... from`, exact or subpath, scoped `@scope/name` or
+     unscoped). DefinitelyTyped `@types/<pkg>` packages map to `<pkg>` (and `@types/scope__pkg` to `@scope/pkg`).
 4. From the changed repo files and the files importing any changed package, it walks the reverse dependency graph to the
-   test files (the names `bun test` finds) that depend on any of them, directly or through other files, and passes them
-   to `bun test`.
+   non-ignored test files (the names `bun test` finds, never scanning `.gitignore`d build outputs under `dist/`) that
+   depend on any of them, directly or through other files, logs which test files are selected vs skipped and why, and
+   passes only the selected paths to `bun test`.
 
 A file depends on:
 
@@ -129,9 +136,11 @@ A file depends on:
 
 Every test file runs when:
 
-- there is nothing to compare with: a run outside GitHub Actions, an event other than `push`, `pull_request` or
+- `--all` is passed to `cicd audit` or `JIVE_AUDIT_FULL=1` is set;
+- there is nothing to compare with: in GitHub Actions, an event other than `push`, `pull_request` or
   `workflow_dispatch`, a branch or pull request base branch no push run has passed on yet, an API that doesn't answer,
-  or a passed commit that can no longer be fetched;
+  or a passed commit that can no longer be fetched; locally, a repository with no `HEAD` commit or no remote base branch
+  (`origin/HEAD`, `origin/main`, `origin/master`) and no `JIVE_AUDIT_BASE`;
 - a global or build-affecting `package.json` field changed (`scripts`, `type`, `main`, `module`, `types`, `exports`,
   `imports`, `bin`, `files`, `workspaces`, `overrides`, `resolutions`, `patchedDependencies`, `trustedDependencies`,
   `engines`, `config`, `tsconfig`, `jive`, or any unknown structural field), or `package.json` / `bun.lock` was added,
@@ -452,15 +461,32 @@ An `.editorconfig` and scripts named `lint` or `fmt` may stay: the audit doesn't
 
 ## For abstracts extending this one
 
-Every other abstract builds its CLI from this package's exports in [`src/index.ts`](src/index.ts) rather than
-restating them: `Cli` (the command tree, its help and Tab completion), `makeCicdCommandFactory` (the hooks' input
-reading, output printing, telemetry, and exit codes, including `makeBuildPlanCommand` and `makeUnifiedDeployPlanCommand`),
-shared plan schemas (`RunsOn`, `PlanOrdering`, `BuildPlanTask`, `BuildPlan`, `UnifiedDeployPlanTask`,
-`UnifiedDeployPlan`, and legacy `DeployPlan`), `makeJivePackageJsonSchema` (the fields every Jive package has, plus the
-abstract's own block), `OSPlatform` (running processes, and reading the environment and the machine),
-`Git`, `PipelineHistory`, `TestSelector`, `ChangeImpact`, `findChangedFiles`, `diffPackageJson`, and `diffBunLock` (shared change detection, structural manifest/lockfile diffing, and dependency-graph selection for custom test suites such as E2E tests), `discoverLibrarySchema` and `resolveCopyEntries` (the `library` block narrowed to a package's
-files, and the build's check of `copy`, each taking the paths the abstract's own build writes), and the release
-helpers (`releaseVersion`, `planNpmRelease`, `publishPackage`).
+Every other abstract builds its CLI from this package's exports in [`src/index.ts`](src/index.ts) (also re-exported by
+`jive-abstract-abstraction` so concrete abstracts inherit down `jive-abstract-library` -> `jive-abstract-abstraction` ->
+`jive-abstract-*` -> implementations) rather than restating them: `Cli` (the command tree, its help and Tab completion),
+`makeCicdCommandFactory` (the hooks' input reading, output printing, telemetry, and exit codes, including
+`makeBuildPlanCommand` and `makeUnifiedDeployPlanCommand`), the extensible audit phase runner (`defineAuditCommand`,
+`runAuditSuite`, `resolveAuditContext`, `AuditContext`, `AuditPhase`, `AuditPhaseTrigger`, `AuditLintExtension`,
+`AuditBuildTargetMode`, `BaseAuditMode`, `verifyPlatformArtifact`), shared plan schemas (`RunsOn`, `PlanOrdering`,
+`BuildPlanTask`, `BuildPlan`, `UnifiedDeployPlanTask`, `UnifiedDeployPlan`, and legacy `DeployPlan`),
+`makeJivePackageJsonSchema` (the fields every Jive package has, plus the abstract's own block, including exact
+`"$schema": "./package.schema.json"` validation), manifest & editor schema helpers (`renderPackageSchema`,
+`writePackageSchema`, `verifyPackageSchema`, `buildPackageManifest`, `auditPackageManifest`, `loadPackageJson`,
+`loadPackageJsonIn`, `PACKAGE_SCHEMA_FILE`, `PACKAGE_SCHEMA_REF`, `DELEGATED_AUDIT_ENV`, `isPlatformTarget`),
+`OSPlatform` (running processes, and reading the environment and the machine), `Git`, `PipelineHistory`, `TestSelector`,
+`ChangeImpact`, `AffectedFiles`, `LocalBaseCommit`, `AUDIT_FULL_ENV`, `AUDIT_BASE_ENV`, `isFullAuditRequested`,
+`findChangedFiles`, `diffPackageJson`, and `diffBunLock` (shared change detection, structural manifest/lockfile diffing,
+and dependency-graph selection for custom test suites and lint extensions), `discoverLibrarySchema` and
+`resolveCopyEntries` (the `library` block narrowed to a package's files, and the build's check of `copy`, each taking
+the paths the abstract's own build writes), and the release helpers (`releaseVersion`, `planNpmRelease`,
+`publishPackage`).
+
+Every abstract calls `buildPackageManifest` in its `build` hook (writing `package.schema.json`, setting
+`"$schema": "./package.schema.json"`, and validating `package.json` plus any cross-field rules) and builds its `audit`
+hook with `defineAuditCommand` (inheriting manifest validation, `--all` / `JIVE_AUDIT_FULL=1`, target dispatch, CI
+telemetry, shared `AuditContext` with `changedFiles`, `affectedFiles`, `isFullAudit`, `selectAffected`, `withScratchDir`,
+and `withCiStepTiming`, plus declarative `lintExtensions` and `phases` gated by `AuditPhaseTrigger`). `runLibraryHook("audit")`
+and `runLibraryHookWithEnv` remain exported for abstracts delegating core checks to their installed `jive-library` CLI.
 
 **These exports follow the rules above.** What may be absent is an `Option`, and every field of an input is
 required, so a call says what it leaves out. `spawnProcess` has the one input with defaults, which a call

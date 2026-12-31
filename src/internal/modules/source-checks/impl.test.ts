@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { Array as Arr, Effect, Option, Result, Schema, pipe } from "effect";
 import { effunct } from "effective-modules";
 import { name as LIBRARY, version as LIBRARY_VERSION } from "../../../../package.json";
-import { BIN_DIR, BUNFIG_FILE, CLI_CMD_NAME, COMMANDS_DIR, PACKAGE_JSON_FILE, POSTINSTALL_SCRIPT } from "../../common/constants";
+import { BIN_DIR, BUNFIG_FILE, CLI_CMD_NAME, COMMANDS_DIR, DELEGATED_AUDIT_ENV, PACKAGE_JSON_FILE, POSTINSTALL_SCRIPT } from "../../common/constants";
 import { currentEnvironment, environmentVariable } from "../../common/environment";
 import { BUILD_TARGET_ENV_VAR_NAME } from "../../common/pipeline-context";
 import { COMMAND_LAUNCHER_SOURCE, POSTINSTALL_SOURCE } from "../../common/postinstall-script";
@@ -43,8 +43,16 @@ const installed = join(scratch, "install", "node_modules");
 const isolated = join(scratch, "store", "node_modules", ".bun", `${LIBRARY}@1.0.0`, "node_modules");
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
-/** Without this process's CI variables, which would send the audit to GitHub for its run history. */
-const env = { PATH: Option.getOrThrow(environmentVariable("PATH")), HOME: join(scratch, "home"), TMPDIR: scratch };
+/**
+ * Without this process's CI variables, which would send the audit to GitHub for its run history. Sets
+ * `DELEGATED_AUDIT_ENV` because these fixtures exercise `SourceChecks` (lint/format) on minimal manifests.
+ */
+const env = {
+  PATH: Option.getOrThrow(environmentVariable("PATH")),
+  HOME: join(scratch, "home"),
+  TMPDIR: scratch,
+  [DELEGATED_AUDIT_ENV]: "1",
+};
 
 function run(input: { readonly cmd: ReadonlyArray<string>; readonly cwd: string }) {
   const result = Bun.spawnSync([...input.cmd], { cwd: input.cwd, env });

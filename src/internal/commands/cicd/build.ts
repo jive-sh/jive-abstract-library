@@ -24,21 +24,26 @@ import { makeCicdCommand } from "../../common/command";
 export function* buildAndInstall(): EffectGen<void, string, LibraryModules.Builder | LibraryModules.JsonSchema | LibraryModules.Deployer> {
   const builder = yield* libraryModules.Builder;
   const deployer = yield* libraryModules.Deployer;
+  const jsonSchema = yield* libraryModules.JsonSchema;
   const maybeTarget = yield* Effect.sync(() => environmentVariable(BUILD_TARGET_ENV_VAR_NAME));
+  const isPlatformLeg = Option.exists(maybeTarget, (target) => isPlatformTarget(target.trim()));
+
+  // On non-platform builds, write package.schema.json before compiling so the editor immediately shows schema
+  // errors even when manifest validation fails during build.
+  if (!isPlatformLeg) {
+    if (yield* jsonSchema.writePackageSchema(yield* packageRootDir, yield* Effect.provide(genPackageJsonSchema, BunFileSystem.layer))) {
+      yield* Effect.log(`Updated ${PACKAGE_SCHEMA_FILE}`);
+    }
+  }
+
   const result = yield* withCiStepTiming(
     "build:compile",
     Effect.gen(() => builder.build({ localOnly: Option.isNone(maybeTarget), maybeTarget })),
   );
 
-  if (Option.isSome(maybeTarget) && isPlatformTarget(maybeTarget.value.trim())) {
-    yield* Effect.log(`Build complete (${maybeTarget.value.trim()})`);
+  if (isPlatformLeg) {
+    yield* Effect.log(`Build complete (${Option.getOrElse(maybeTarget, () => "").trim()})`);
     return;
-  }
-
-  // The editor checks package.json against this file; writing it here means it exists after any build, not only
-  // while `jive-library dev` runs.
-  if (yield* (yield* libraryModules.JsonSchema).writePackageSchema(yield* packageRootDir, yield* Effect.provide(genPackageJsonSchema, BunFileSystem.layer))) {
-    yield* Effect.log(`Updated ${PACKAGE_SCHEMA_FILE}`);
   }
 
   const isBaseTarget = Option.exists(maybeTarget, (target) => target.trim() === BASE_PACKAGE_DIR);
@@ -56,6 +61,10 @@ export function* buildAndInstall(): EffectGen<void, string, LibraryModules.Build
     "build:install-local",
     Effect.gen(() => deployer.installLocally()),
   );
+  // Refresh package.schema.json if local installation added workspace files (such as under a local HOME scratch folder).
+  if (yield* jsonSchema.writePackageSchema(yield* packageRootDir, yield* Effect.provide(genPackageJsonSchema, BunFileSystem.layer))) {
+    yield* Effect.log(`Updated ${PACKAGE_SCHEMA_FILE}`);
+  }
   yield* Effect.log("Build complete");
 }
 

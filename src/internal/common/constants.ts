@@ -5,6 +5,12 @@ export const BUNFIG_FILE = "bunfig.toml";
 export const CI_TELEMETRY_ACTIVE_ENV = "JIVE_CI_TELEMETRY_ACTIVE";
 /** Set to `"1"` or `"true"` to opt out of CI command telemetry emission. */
 export const CI_TELEMETRY_DISABLED_ENV = "JIVE_CI_TELEMETRY_DISABLED";
+/**
+ * Set by `runLibraryHook("audit")` when another abstract delegates source checks (typecheck, tests, renovate,
+ * lint, format) to `jive-library cicd audit`, so `jive-library` skips its own library-specific manifest and
+ * `package.schema.json` checks (which the calling abstract owns for its own schema).
+ */
+export const DELEGATED_AUDIT_ENV = "JIVE_DELEGATED_AUDIT";
 export const CLI_CMD_NAME = "jive-library";
 /** What a built package's "bin" names: a launcher per command, which starts its program in `BIN_DIR` (`postinstall.cjs`). */
 export const COMMANDS_DIR = "commands";
@@ -40,6 +46,7 @@ export const REPAIR_ONLY_FLAG = "--repair-only";
 export const POSTINSTALL_SCRIPT = "postinstall.cjs";
 export const PACKAGE_JSON_FILE = "package.json";
 export const PACKAGE_SCHEMA_FILE = "package.schema.json";
+export const PACKAGE_SCHEMA_REF = `./${PACKAGE_SCHEMA_FILE}`;
 export const RENOVATE_CONFIG_FILE = "renovate.json";
 export const RENOVATE_PRESET = "github>jive-sh/.github";
 export const LOCAL_ALIAS_SUFFIX = "-local";

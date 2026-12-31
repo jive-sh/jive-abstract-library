@@ -4,7 +4,8 @@ import { effunct } from "effective-modules";
 import { dirname, join } from "node:path";
 import { name as PACKAGE_NAME } from "../../../package.json";
 import type { cicd } from "../commands/cicd";
-import { BIN_DIR, CLI_CMD_NAME, COMMANDS_DIR } from "../common/constants";
+import { BIN_DIR, CLI_CMD_NAME, COMMANDS_DIR, DELEGATED_AUDIT_ENV } from "../common/constants";
+import { currentEnvironment } from "../common/environment";
 import { findPackage } from "../common/find-package";
 import { libraryModules } from "../modules";
 import { OSPlatformImpl } from "../modules/os-platform/impl";
@@ -22,6 +23,15 @@ export type LibraryHook = keyof typeof cicd;
  * there itself. Fails when the hook exits nonzero.
  */
 export function runLibraryHook(hook: LibraryHook): Effect.Effect<void, string> {
+  return runLibraryHookWithEnv({ hook, extraEnv: {} });
+}
+
+/**
+ * Like `runLibraryHook`, forwarding additional environment variables (such as `JIVE_AUDIT_FULL=1` when `--all` is
+ * passed to a downstream abstract's audit command) to the delegated `jive-library` process.
+ */
+export function runLibraryHookWithEnv(input: { readonly hook: LibraryHook; readonly extraEnv: Readonly<Record<string, string>> }): Effect.Effect<void, string> {
+  const { hook, extraEnv } = input;
   return pipe(
     effunct(function* () {
       const osPlatform = yield* libraryModules.OSPlatform;
@@ -44,10 +54,20 @@ export function runLibraryHook(hook: LibraryHook): Effect.Effect<void, string> {
       const cli = hasLauncher ? launcher : join(maybePackageDir.value, BIN_DIR, CLI_CMD_NAME);
       yield* Effect.log(`Running ${PACKAGE_NAME}'s ${hook} hook: ${cli} cicd ${hook}`);
       const { os } = yield* osPlatform.getCurrentPlatform();
+      const hasExtraEnv = Object.keys(extraEnv).length > 0;
+      const maybeEnv =
+        hook === "audit" || hasExtraEnv
+          ? Option.some({
+              ...currentEnvironment(),
+              ...(hook === "audit" ? { [DELEGATED_AUDIT_ENV]: "1" } : {}),
+              ...extraEnv,
+            })
+          : Option.none<Readonly<Record<string, string>>>();
       const { exitCode } = yield* osPlatform.spawnProcess({
         ...SPAWN_PROCESS_DEFAULTS,
         // On Windows the file is always the launcher, a script that Node.js runs.
         ...(os === "win32" ? { command: "node", args: [cli, "cicd", hook] } : { command: cli, args: ["cicd", hook] }),
+        maybeEnv,
         stdin: "inherit",
         stdout: "inherit",
         stderr: "inherit",

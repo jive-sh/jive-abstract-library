@@ -2,12 +2,28 @@ import { afterAll, expect, test } from "bun:test";
 import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { Array as Arr, Option, Record, pipe } from "effect";
-import { BIN_DIR, BUNFIG_FILE, CLI_CMD_NAME, NODE_MODULES_DIR, OUTDIR, RENOVATE_CONFIG_FILE, RENOVATE_PRESET } from "../../common/constants";
+import { BunFileSystem } from "@effect/platform-bun";
+import { Array as Arr, Effect, Option, Record, Schema, pipe } from "effect";
+import {
+  BIN_DIR,
+  BUNFIG_FILE,
+  CLI_CMD_NAME,
+  DELEGATED_AUDIT_ENV,
+  NODE_MODULES_DIR,
+  OUTDIR,
+  PACKAGE_SCHEMA_FILE,
+  PACKAGE_SCHEMA_REF,
+  RENOVATE_CONFIG_FILE,
+  RENOVATE_PRESET,
+} from "../../common/constants";
 import { currentEnvironment, environmentVariable } from "../../common/environment";
+import { jsonFileText } from "../../common/json";
 import { BUILD_TARGET_ENV_VAR_NAME } from "../../common/pipeline-context";
 import { platformBinaryFile } from "../../modules/builder/impl";
 import { BASE_PACKAGE_DIR, PLATFORMS } from "../../modules/builder/interface";
+import { listCopyablePaths } from "../../public/copy";
+import { makePackageJsonSchema } from "../../public/manifest";
+import { renderPackageSchema } from "../../public/package-schema";
 
 const PACKAGE_ROOT = resolve(import.meta.dir, "../../../..");
 const ENTRYPOINT = resolve(PACKAGE_ROOT, "src/entrypoints/jive-library.ts");
@@ -53,16 +69,43 @@ function git(input: { readonly cwd: string; readonly args: ReadonlyArray<string>
   return result.stdout.toString().trim();
 }
 
+const BASE_LIBRARY_MANIFEST = {
+  $schema: PACKAGE_SCHEMA_REF,
+  name: "sample",
+  version: "1.0.0",
+  license: "MIT",
+  type: "module",
+  scripts: {
+    "jive:cicd:build:plan": "jive-library cicd build-plan",
+    "jive:cicd:build": "jive-library cicd build",
+    "jive:cicd:audit": "jive-library cicd audit",
+    "jive:cicd:deploy:plan": "jive-library cicd deploy-plan",
+    "jive:cicd:upload-artifacts": "jive-library cicd upload-artifacts",
+    "jive:cicd:deploy": "jive-library cicd deploy",
+  },
+  jive: {
+    library: {
+      copy: [] as const,
+    },
+  },
+};
+
+async function writeFreshPackageSchema(dir: string): Promise<void> {
+  const copyablePaths = await Effect.runPromise(pipe(listCopyablePaths({ rootDir: dir, extraReservedPaths: [] }), Effect.provide(BunFileSystem.layer)));
+  writeFileSync(join(dir, PACKAGE_SCHEMA_FILE), renderPackageSchema(makePackageJsonSchema({ copyablePaths })));
+}
+
 /**
  * A package whose `a.test.ts` imports `a.ts` and `b.test.ts` imports `b.ts`, committed, then a second commit changing
  * `a.ts`. Returns its folder and the first commit.
  */
-function makePackage(): { readonly dir: string; readonly firstCommit: string } {
+async function makePackage(): Promise<{ readonly dir: string; readonly firstCommit: string }> {
   const dir = mkdtempSync(join(tmpdir(), "audit-test-"));
   packageDirs.push(dir);
   mkdirSync(join(dir, "src"));
   symlinkSync(NODE_MODULES, join(dir, "node_modules"));
-  writeFileSync(join(dir, ".gitignore"), "node_modules\n");
+  writeFileSync(join(dir, ".gitignore"), `node_modules\n${PACKAGE_SCHEMA_FILE}\n`);
+  writeFileSync(join(dir, "package.json"), jsonFileText(BASE_LIBRARY_MANIFEST));
   writeFileSync(join(dir, RENOVATE_CONFIG_FILE), `${JSON.stringify({ extends: [RENOVATE_PRESET] })}\n`);
   writeFileSync(
     join(dir, "tsconfig.json"),
@@ -81,6 +124,7 @@ function makePackage(): { readonly dir: string; readonly firstCommit: string } {
     join(dir, "src", "b.test.ts"),
     `import { expect, test } from "bun:test";\nimport { b } from "./b";\n\ntest("b is positive", () => {\n  expect(b).toBeGreaterThan(0);\n});\n`,
   );
+  await writeFreshPackageSchema(dir);
   git({ cwd: dir, args: ["init", "--quiet"] });
   git({ cwd: dir, args: ["add", "."] });
   git({ cwd: dir, args: ["commit", "--quiet", "-m", "first"] });
@@ -97,7 +141,7 @@ async function audit(input: { readonly dir: string; readonly launch: Launch }, e
     argv0: input.launch.argv0,
     cwd: input.dir,
     env: {
-      ...Record.remove(currentEnvironment(), BUILD_TARGET_ENV_VAR_NAME),
+      ...pipe(currentEnvironment(), Record.remove(BUILD_TARGET_ENV_VAR_NAME), Record.remove(DELEGATED_AUDIT_ENV)),
       GITHUB_TOKEN: "run-token",
       // tsc otherwise leaves a compile cache in the temporary folder.
       NODE_DISABLE_COMPILE_CACHE: "1",
@@ -118,7 +162,7 @@ async function audit(input: { readonly dir: string; readonly launch: Launch }, e
 }
 
 test("runs only the tests that import a file changed since the last passed run", async () => {
-  const { dir, firstCommit } = makePackage();
+  const { dir, firstCommit } = await makePackage();
   maybeLastPassedCommit = Option.some(firstCommit);
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
@@ -128,7 +172,7 @@ test("runs only the tests that import a file changed since the last passed run",
 }, 60_000);
 
 test("on a pull request, compares against the base branch's last passed push run and runs only affected tests", async () => {
-  const { dir, firstCommit } = makePackage();
+  const { dir, firstCommit } = await makePackage();
   maybeLastPassedCommit = Option.some(firstCommit);
   const { output, exitCode } = await audit(
     { dir, launch: FROM_SOURCE },
@@ -146,7 +190,7 @@ test("on a pull request, compares against the base branch's last passed push run
 }, 60_000);
 
 test("runs every test, with git's reason, when the last passed run's commit is gone from origin", async () => {
-  const { dir } = makePackage();
+  const { dir } = await makePackage();
   const gone = "0123456789abcdef0123456789abcdef01234567";
   maybeLastPassedCommit = Option.some(gone);
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
@@ -156,7 +200,7 @@ test("runs every test, with git's reason, when the last passed run's commit is g
 }, 60_000);
 
 test("runs every test when no run has passed on the branch", async () => {
-  const { dir } = makePackage();
+  const { dir } = await makePackage();
   maybeLastPassedCommit = Option.none();
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
@@ -165,7 +209,7 @@ test("runs every test when no run has passed on the branch", async () => {
 }, 60_000);
 
 test("passes a package that has no test files, saying so and printing no error", async () => {
-  const { dir } = makePackage();
+  const { dir } = await makePackage();
   maybeLastPassedCommit = Option.none();
   rmSync(join(dir, "src", "a.test.ts"));
   rmSync(join(dir, "src", "b.test.ts"));
@@ -175,13 +219,15 @@ test("passes a package that has no test files, saying so and printing no error",
   expect(output).not.toContain("error:");
 }, 60_000);
 
-/** A package that git tracks, holding only `files`, by path. */
-function makePackageOf(files: Readonly<Record<string, string>>): string {
+const JsonObject = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
+
+/** A package that git tracks, holding only `files`, by path (without default package.json / package.schema.json). */
+function makeRawPackageOf(files: Readonly<Record<string, string>>): string {
   const dir = mkdtempSync(join(tmpdir(), "audit-test-"));
   packageDirs.push(dir);
   symlinkSync(NODE_MODULES, join(dir, "node_modules"));
   for (const [path, text] of Object.entries({
-    ".gitignore": "node_modules\n",
+    ".gitignore": `node_modules\n${PACKAGE_SCHEMA_FILE}\n`,
     [RENOVATE_CONFIG_FILE]: `${JSON.stringify({ extends: [RENOVATE_PRESET] })}\n`,
     ...files,
   })) {
@@ -190,6 +236,17 @@ function makePackageOf(files: Readonly<Record<string, string>>): string {
   }
   git({ cwd: dir, args: ["init", "--quiet"] });
   git({ cwd: dir, args: ["add", "."] });
+  return dir;
+}
+
+/** A valid library package that git tracks, holding `files` plus a valid `package.json` and fresh `package.schema.json`. */
+async function makePackageOf(files: Readonly<Record<string, string>>): Promise<string> {
+  const maybeCustomManifest = Option.fromUndefinedOr(files["package.json"]);
+  const manifestText = Option.isSome(maybeCustomManifest)
+    ? jsonFileText({ ...BASE_LIBRARY_MANIFEST, ...Schema.decodeUnknownSync(JsonObject)(maybeCustomManifest.value) })
+    : jsonFileText(BASE_LIBRARY_MANIFEST);
+  const dir = makeRawPackageOf({ ...files, "package.json": manifestText });
+  await writeFreshPackageSchema(dir);
   return dir;
 }
 const COVERS_SRC = JSON.stringify({ compilerOptions: { noEmit: true, types: [] }, include: ["src"] });
@@ -205,7 +262,7 @@ test.each([
 ])(
   "passes a package with $holding, saying what there was nothing to check",
   async ({ files, said }) => {
-    const { output, exitCode } = await audit({ dir: makePackageOf(files), launch: FROM_SOURCE });
+    const { output, exitCode } = await audit({ dir: await makePackageOf(files), launch: FROM_SOURCE });
     expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
     for (const text of ["Nothing to type-check: the package has no TypeScript file", "Nothing to test: the package has no test file", ...said]) {
       expect(output).toContain(text);
@@ -221,7 +278,7 @@ test.each([
 ])(
   "fails a package with TypeScript when its tsconfig.json $way",
   async ({ files, said }) => {
-    const { output, exitCode } = await audit({ dir: makePackageOf({ ...files, "lib/index.ts": "export const answer = 42;\n" }), launch: FROM_SOURCE });
+    const { output, exitCode } = await audit({ dir: await makePackageOf({ ...files, "lib/index.ts": "export const answer = 42;\n" }), launch: FROM_SOURCE });
     expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
     expect(output).toContain(said);
     expect(output).toMatch(/✗ tsc exited \d/);
@@ -252,9 +309,10 @@ const failuresIn = (output: string): ReadonlyArray<string> => output.split("\n")
 const LEFT_OUT = "✗ the type check of files that tsconfig.json leaves out exited 2, with the options of";
 
 test("type-checks what tsconfig.json leaves out too, and says how much, and what can't be checked", async () => {
-  const dir = makePackageOf(PARTLY_READ);
+  const dir = await makePackageOf(PARTLY_READ);
   writeFileSync(join(dir, "test", "untracked.ts"), 'export const untracked: number = "one";\n');
   rmSync(join(dir, "test", "fakes", "api.ts"));
+  await writeFreshPackageSchema(dir);
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
   expect(output.split("\n").filter((line) => line.includes("TypeScript file(s)"))).toEqual([
@@ -272,7 +330,7 @@ test.each([
 ])(
   "fails on a type error in $where",
   async ({ file, tsconfig }) => {
-    const dir = makePackageOf({ ...PARTLY_READ, [file]: 'export const wrong: number = "one";\n' });
+    const dir = await makePackageOf({ ...PARTLY_READ, [file]: 'export const wrong: number = "one";\n' });
     const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
     expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
     expect(Bun.stripANSI(output)).toContain(`${file}:1:14 - error TS2322`);
@@ -284,7 +342,7 @@ test.each([
 test("lists the failures of every part of the type check, and an error in a file two of them read once", async () => {
   const wrong = 'export const wrong: number = "one";\n';
   const files = { "src/index.ts": wrong, "test/hooks.ts": `export { wrong as other } from "../src/index";\n${wrong}`, "design/page.ts": wrong };
-  const { output, exitCode } = await audit({ dir: makePackageOf({ ...PARTLY_READ, ...files }), launch: FROM_SOURCE });
+  const { output, exitCode } = await audit({ dir: await makePackageOf({ ...PARTLY_READ, ...files }), launch: FROM_SOURCE });
   expect(exitCode).toBe(1);
   expect(failuresIn(output)).toEqual(["✗ tsc exited 2", `${LEFT_OUT} design/tsconfig.json`, `${LEFT_OUT} tsconfig.json`]);
   expect([...Bun.stripANSI(output).matchAll(/^src\/index\.ts.*TS2322/gm)]).toHaveLength(1);
@@ -301,9 +359,9 @@ test("checks each file with the options nearest to it, whatever those say of the
     "design/tsconfig.json": JSON.stringify(strict),
     "design/page.ts": "export const page = [document.title];\nexport const first = (names: ReadonlyArray<string>) => names;\n",
   };
-  expect(await audit({ dir: makePackageOf(files), launch: FROM_SOURCE })).toMatchObject({ exitCode: 0 });
+  expect(await audit({ dir: await makePackageOf(files), launch: FROM_SOURCE })).toMatchObject({ exitCode: 0 });
   const loose = "export const loose = (name) => [typeof name];\n";
-  const { output, exitCode } = await audit({ dir: makePackageOf({ ...files, "design/page.ts": loose, "test/hooks.ts": loose }), launch: FROM_SOURCE });
+  const { output, exitCode } = await audit({ dir: await makePackageOf({ ...files, "design/page.ts": loose, "test/hooks.ts": loose }), launch: FROM_SOURCE });
   expect(exitCode).toBe(1);
   // Only design's options ask for a type here.
   expect(failuresIn(output)).toEqual([`${LEFT_OUT} design/tsconfig.json`]);
@@ -327,10 +385,10 @@ test("finds the package's own name where the build left the package, by what tha
     ...built,
     "example/app.ts": `import type { Size } from "acme-widgets/${path}";\nexport const own: Size = ${value};\n`,
   });
-  expect(await audit({ dir: makePackageOf(using("config.js", "1")), launch: FROM_SOURCE })).toMatchObject({ exitCode: 0 });
-  const mistyped = await audit({ dir: makePackageOf(using("config.js", '"one"')), launch: FROM_SOURCE });
+  expect(await audit({ dir: await makePackageOf(using("config.js", "1")), launch: FROM_SOURCE })).toMatchObject({ exitCode: 0 });
+  const mistyped = await audit({ dir: await makePackageOf(using("config.js", '"one"')), launch: FROM_SOURCE });
   expect(Bun.stripANSI(mistyped.output)).toContain("example/app.ts:2:14 - error TS2322");
-  const unexported = await audit({ dir: makePackageOf(using("other.js", "1")), launch: FROM_SOURCE });
+  const unexported = await audit({ dir: await makePackageOf(using("other.js", "1")), launch: FROM_SOURCE });
   expect(Bun.stripANSI(unexported.output)).toContain("example/app.ts:1:27 - error TS2307");
   expect(failuresIn(unexported.output)).toEqual([`${LEFT_OUT} example/tsconfig.json`]);
 }, 120_000);
@@ -350,7 +408,7 @@ test.each([
       "example/app.ts": 'import type { Size } from "acme-widgets/config.js";\nexport const own: Size = 1;\n',
       "design/page.ts": 'export const wrong: number = "one";\n',
     };
-    const { output, exitCode } = await audit({ dir: makePackageOf(files), launch: FROM_SOURCE });
+    const { output, exitCode } = await audit({ dir: await makePackageOf(files), launch: FROM_SOURCE });
     expect(exitCode).toBe(1);
     // An error that no build would mend is only an error.
     expect(failuresIn(output)).toEqual([
@@ -362,7 +420,7 @@ test.each([
 );
 
 test("fails on a tsconfig.json of a folder that can't be read", async () => {
-  const dir = makePackageOf({ ...PARTLY_READ, "design/tsconfig.json": '{ "extends": "./gone.json" }' });
+  const dir = await makePackageOf({ ...PARTLY_READ, "design/tsconfig.json": '{ "extends": "./gone.json" }' });
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
   expect(output).toContain("gone.json");
@@ -372,7 +430,7 @@ test("fails on a tsconfig.json of a folder that can't be read", async () => {
 test("type-checks JavaScript that the tsconfig.json asks for", async () => {
   const tsconfig = JSON.stringify({ compilerOptions: { noEmit: true, types: [], checkJs: true }, include: ["src"] });
   const { output, exitCode } = await audit({
-    dir: makePackageOf({ "tsconfig.json": tsconfig, "src/index.js": "export const answer = 42 * {};\n" }),
+    dir: await makePackageOf({ "tsconfig.json": tsconfig, "src/index.js": "export const answer = 42 * {};\n" }),
     launch: FROM_SOURCE,
   });
   expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
@@ -380,7 +438,7 @@ test("type-checks JavaScript that the tsconfig.json asks for", async () => {
 }, 60_000);
 
 test("runs the tests without the token it reads the run history with", async () => {
-  const { dir } = makePackage();
+  const { dir } = await makePackage();
   maybeLastPassedCommit = Option.none();
   const test = `test("has no token", () => {\n  expect(Object.keys(process.env)).not.toContain("GITHUB_TOKEN");\n});\n`;
   writeFileSync(join(dir, "src", "token.test.ts"), `import { expect, test } from "bun:test";\n\n${test}`);
@@ -390,7 +448,7 @@ test("runs the tests without the token it reads the run history with", async () 
 }, 60_000);
 
 test("isolates bun test subprocesses from OIDC credentials and disables CI telemetry", async () => {
-  const { dir } = makePackage();
+  const { dir } = await makePackage();
   maybeLastPassedCommit = Option.none();
   writeFileSync(
     join(dir, "src", "telemetry-env.test.ts"),
@@ -424,7 +482,7 @@ test("isolates bun test subprocesses from OIDC credentials and disables CI telem
 }, 60_000);
 
 test("fails when every test runs and one fails", async () => {
-  const { dir } = makePackage();
+  const { dir } = await makePackage();
   maybeLastPassedCommit = Option.none();
   writeFileSync(join(dir, "src", "a.ts"), "export const a: number = -1;\n");
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
@@ -433,7 +491,7 @@ test("fails when every test runs and one fails", async () => {
 }, 60_000);
 
 test("runs every check when each finds something, and lists the failures together at the end", async () => {
-  const { dir, firstCommit } = makePackage();
+  const { dir, firstCommit } = await makePackage();
   maybeLastPassedCommit = Option.some(firstCommit);
   writeFileSync(join(dir, "src", "a.ts"), "export const a: number = -1;\n");
   writeFileSync(join(dir, "src", "b.ts"), "export const b: number = \"two\";\nexport const c = null\nexport const d = [['a'][0]];\n");
@@ -451,7 +509,7 @@ test("runs every check when each finds something, and lists the failures togethe
 }, 60_000);
 
 test("fails when a selected test fails", async () => {
-  const { dir, firstCommit } = makePackage();
+  const { dir, firstCommit } = await makePackage();
   maybeLastPassedCommit = Option.some(firstCommit);
   writeFileSync(join(dir, "src", "a.ts"), "export const a: number = -1;\n");
   git({ cwd: dir, args: ["commit", "--quiet", "-am", "third"] });
@@ -461,7 +519,7 @@ test("fails when a selected test fails", async () => {
 }, 60_000);
 
 test("lints and checks the formatting when no test depends on a change", async () => {
-  const { dir } = makePackage();
+  const { dir } = await makePackage();
   maybeLastPassedCommit = Option.some(git({ cwd: dir, args: ["rev-parse", "HEAD"] }));
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
@@ -471,13 +529,10 @@ test("lints and checks the formatting when no test depends on a change", async (
 }, 60_000);
 
 test("runs 0 tests and skips tsc when only package.json version changed since the last passed run", async () => {
-  const { dir } = makePackage();
-  writeFileSync(join(dir, "package.json"), `${JSON.stringify({ name: "sample", version: "1.0.0", type: "module" })}\n`);
-  git({ cwd: dir, args: ["add", "package.json"] });
-  git({ cwd: dir, args: ["commit", "--quiet", "-m", "add manifest"] });
+  const { dir } = await makePackage();
   const baseCommit = git({ cwd: dir, args: ["rev-parse", "HEAD"] });
 
-  writeFileSync(join(dir, "package.json"), `${JSON.stringify({ name: "sample", version: "1.1.0", type: "module" })}\n`);
+  writeFileSync(join(dir, "package.json"), jsonFileText({ ...BASE_LIBRARY_MANIFEST, version: "1.1.0" }));
   git({ cwd: dir, args: ["commit", "--quiet", "-am", "bump version"] });
 
   maybeLastPassedCommit = Option.some(baseCommit);
@@ -490,9 +545,9 @@ test("runs 0 tests and skips tsc when only package.json version changed since th
 }, 60_000);
 
 test("runs only the test importing an upgraded dependency in package.json and bun.lock", async () => {
-  const { dir } = makePackage();
+  const { dir } = await makePackage();
   writeFileSync(join(dir, "src", "a.ts"), 'import { Option } from "effect";\nexport const a: number = Option.getOrElse(Option.some(1), () => 0);\n');
-  writeFileSync(join(dir, "package.json"), `${JSON.stringify({ name: "sample", version: "1.0.0", type: "module", dependencies: { effect: "^4.0.0" } })}\n`);
+  writeFileSync(join(dir, "package.json"), jsonFileText({ ...BASE_LIBRARY_MANIFEST, dependencies: { effect: "^4.0.0" } }));
   const lockV1 = `{
   "lockfileVersion": 1,
   "workspaces": { "": { "name": "sample", "dependencies": { "effect": "^4.0.0" } } },
@@ -506,11 +561,12 @@ test("runs only the test importing an upgraded dependency in package.json and bu
 }
 `;
   writeFileSync(join(dir, "bun.lock"), lockV1);
+  await writeFreshPackageSchema(dir);
   git({ cwd: dir, args: ["add", "."] });
   git({ cwd: dir, args: ["commit", "--quiet", "-m", "add effect import"] });
   const baseCommit = git({ cwd: dir, args: ["rev-parse", "HEAD"] });
 
-  writeFileSync(join(dir, "package.json"), `${JSON.stringify({ name: "sample", version: "1.0.0", type: "module", dependencies: { effect: "^4.2.2" } })}\n`);
+  writeFileSync(join(dir, "package.json"), jsonFileText({ ...BASE_LIBRARY_MANIFEST, dependencies: { effect: "^4.2.2" } }));
   writeFileSync(join(dir, "bun.lock"), lockV2);
   git({ cwd: dir, args: ["commit", "--quiet", "-am", "upgrade effect"] });
 
@@ -522,12 +578,51 @@ test("runs only the test importing an upgraded dependency in package.json and bu
 }, 60_000);
 
 test("fails when renovate.json is missing", async () => {
-  const { dir } = makePackage();
+  const { dir } = await makePackage();
   maybeLastPassedCommit = Option.none();
   rmSync(join(dir, RENOVATE_CONFIG_FILE));
+  await writeFreshPackageSchema(dir);
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
   expect(output).toContain(`✗ ${RENOVATE_CONFIG_FILE} is missing`);
+}, 60_000);
+
+test("fails with actionable guidance when package.schema.json is missing or stale, or package.json is invalid", async () => {
+  const { dir } = await makePackage();
+  maybeLastPassedCommit = Option.none();
+
+  // Missing package.schema.json
+  rmSync(join(dir, PACKAGE_SCHEMA_FILE));
+  const missing = await audit({ dir, launch: FROM_SOURCE });
+  expect(missing.exitCode).toBe(1);
+  expect(missing.output).toContain(`${PACKAGE_SCHEMA_FILE} is missing`);
+  expect(missing.output).toContain("bun run jive:cicd:build");
+
+  // Stale package.schema.json
+  writeFileSync(join(dir, PACKAGE_SCHEMA_FILE), '{"$schema":"http://json-schema.org/draft-07/schema#"}\n');
+  const stale = await audit({ dir, launch: FROM_SOURCE });
+  expect(stale.exitCode).toBe(1);
+  expect(stale.output).toContain(`${PACKAGE_SCHEMA_FILE} is out of date`);
+  expect(stale.output).toContain("bun run jive:cicd:build");
+
+  // Invalid jive.library.copy
+  await writeFreshPackageSchema(dir);
+  writeFileSync(join(dir, "package.json"), jsonFileText({ ...BASE_LIBRARY_MANIFEST, jive: { library: { copy: ["MISSING.md"] } } }));
+  const badCopy = await audit({ dir, launch: FROM_SOURCE });
+  expect(badCopy.exitCode).toBe(1);
+  expect(badCopy.output).toContain('"MISSING.md" does not exist');
+
+  // Wrong $schema value
+  writeFileSync(join(dir, "package.json"), jsonFileText({ ...BASE_LIBRARY_MANIFEST, $schema: "./wrong.schema.json" }));
+  const wrongSchema = await audit({ dir, launch: FROM_SOURCE });
+  expect(wrongSchema.exitCode).toBe(1);
+  expect(wrongSchema.output).toContain(`"$schema": "${PACKAGE_SCHEMA_REF}"`);
+
+  // Delegated audit (JIVE_DELEGATED_AUDIT=1) skips library manifest/schema check for other abstracts
+  writeFileSync(join(dir, "package.json"), jsonFileText({ name: "non-library-pkg", version: "1.0.0", jive: {} }));
+  rmSync(join(dir, PACKAGE_SCHEMA_FILE));
+  const delegated = await audit({ dir, launch: FROM_SOURCE }, { [DELEGATED_AUDIT_ENV]: "1" });
+  expect({ exitCode: delegated.exitCode, output: delegated.output }).toMatchObject({ exitCode: 0 });
 }, 60_000);
 
 test("on platform JIVE_BUILD_TARGET legs, audit verifies the compiled platform artifact and smoke-tests native binaries", async () => {
@@ -538,8 +633,8 @@ test("on platform JIVE_BUILD_TARGET legs, audit verifies the compiled platform a
   const validNativeScript = "#!/bin/sh\necho 'Unknown acme-cli command \"multi-call-binary\". Expected one of: demo' >&2\nexit 1\n";
   const brokenNativeScript = "#!/bin/sh\necho broken >&2\nexit 70\n";
 
-  const dir = makePackageOf({
-    // Deliberately missing tsconfig.json and renovate.json: a platform leg verifies only dist/<target>/.
+  const dir = makeRawPackageOf({
+    // Deliberately missing package.json, package.schema.json, tsconfig.json, and renovate.json: a platform leg verifies only dist/<target>/.
     [`dist/${foreignPlatform.id}/package.json`]: JSON.stringify({
       name: "acme-cli",
       version: `1.0.0-local-${foreignPlatform.id}`,
@@ -618,7 +713,7 @@ test("on platform JIVE_BUILD_TARGET legs, audit verifies the compiled platform a
 test.skipIf(Option.isNone(maybeCompiled))(
   "the binary the build compiled, which a consumer runs, runs only the tests a change affects",
   async () => {
-    const { dir, firstCommit } = makePackage();
+    const { dir, firstCommit } = await makePackage();
     maybeLastPassedCommit = Option.some(firstCommit);
     // Where an install links the command: in the package's bin, beside the settings the audit lints with. In this repo's
     // .scratch, so it can be linked rather than copied.

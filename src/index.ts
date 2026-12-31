@@ -35,7 +35,22 @@ export {
   type PackageJson,
 } from "./internal/public/manifest";
 
-export { loadPackageJson } from "./internal/public/package-json";
+export { loadPackageJson, loadPackageJsonIn, type LoadPackageJsonInput } from "./internal/public/package-json";
+export {
+  DELEGATED_AUDIT_ENV,
+  PACKAGE_SCHEMA_FILE,
+  PACKAGE_SCHEMA_REF,
+  auditPackageManifest,
+  buildPackageManifest,
+  renderPackageSchema,
+  verifyPackageSchema,
+  writePackageSchema,
+  type PackageJsonSchemaInput,
+  type PackageJsonSchemaSource,
+  type PackageManifestCheckInput,
+  type PackageManifestValidator,
+} from "./internal/public/package-schema";
+export { isPlatformTarget } from "./internal/modules/builder/interface";
 
 export { BuildPlan, BuildPlanTask, PlanOrdering, RunsOn } from "./internal/public/build-plan";
 export { DeployPlan, UnifiedDeployPlan, UnifiedDeployPlanTask } from "./internal/public/deploy-plan";
@@ -43,7 +58,24 @@ export { DeployPlan, UnifiedDeployPlan, UnifiedDeployPlanTask } from "./internal
 export { makeCicdCommandFactory, type CicdCommand, type CicdCommandFactory, type CicdCommandFactoryOptions } from "./internal/common/command";
 export type { PipelineContext } from "./internal/common/pipeline-context";
 
-export { runLibraryHook, type LibraryHook } from "./internal/public/library-hook";
+export { runLibraryHook, runLibraryHookWithEnv, type LibraryHook } from "./internal/public/library-hook";
+export {
+  AuditBuildTargetMode,
+  AuditPhaseTrigger,
+  BaseAuditMode,
+  defineAuditCommand,
+  resolveAuditContext,
+  runAuditSuite,
+  verifyPlatformArtifact,
+  type AuditCommand,
+  type AuditCommandFlags,
+  type AuditContext,
+  type AuditLintExtension,
+  type AuditManifestConfig,
+  type AuditPhase,
+  type DefineAuditCommandInput,
+  type RunAuditInput,
+} from "./internal/public/audit";
 export { CI_STEP_TIMINGS_ENV, recordCiStepTiming, withCiStepTiming, type CiStepOutcome, type CiStepTiming } from "./internal/public/ci-step-timing";
 export {
   CI_TELEMETRY_ACTIVE_ENV,
@@ -132,6 +164,9 @@ export {
 } from "./internal/public/os-platform";
 
 export {
+  AUDIT_BASE_ENV,
+  AUDIT_FULL_ENV,
+  AffectedFiles,
   ChangeImpact,
   ChangedFiles,
   ChangesSince,
@@ -142,6 +177,7 @@ export {
   GitHubActionsPipelineHistoryImpl,
   GitImpl,
   LastPassedRun,
+  LocalBaseCommit,
   PACKAGE_JSON_DEPENDENCY_FIELDS,
   PACKAGE_JSON_METADATA_FIELDS,
   PipelineHistory,
@@ -154,6 +190,7 @@ export {
   diffPackageJson,
   expandTypePackageNames,
   findChangedFiles,
+  isFullAuditRequested,
   isGlobalToolchainPackage,
   type IGit,
   type IPipelineHistory,

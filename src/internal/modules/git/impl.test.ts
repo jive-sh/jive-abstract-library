@@ -8,7 +8,7 @@ import { libraryModules } from "../index";
 import { OSPlatformImpl } from "../os-platform/impl";
 import type { SpawnProcessInput } from "../os-platform/interface";
 import { GitImpl } from "./impl";
-import { ChangesSince, type IGit } from "./interface";
+import { ChangesSince, LocalBaseCommit, type IGit } from "./interface";
 
 // Tests here start several processes, which on a busy machine wait for a core longer than Bun's default 5 seconds.
 setDefaultTimeout(60_000);
@@ -159,4 +159,28 @@ test("reads a file's contents at an earlier commit relative to the current direc
   );
   expect(await withGit({ cwd: packageDir, use: (git) => git.readFileAtCommit({ commit: firstCommit, path: "src/renamed b.ts" }) })).toEqual(Option.none());
   expect(await withGit({ cwd: packageDir, use: (git) => git.readFileAtCommit({ commit: firstCommit, path: "src" }) })).toEqual(Option.none());
+});
+
+test("findLocalBaseCommit resolves origin/main, explicit base ref, or NotFound when no remote base exists", async () => {
+  const { root, packageDir, firstCommit } = makeRepository();
+  expect(await withGit({ cwd: packageDir, use: (g) => g.findLocalBaseCommit({ maybeExplicitBase: Option.none() }) })).toEqual(
+    LocalBaseCommit.NotFound({ reason: "no remote base branch (origin/main or origin/master) was found" }),
+  );
+  expect(await withGit({ cwd: packageDir, use: (g) => g.findLocalBaseCommit({ maybeExplicitBase: Option.some(firstCommit) }) })).toEqual(
+    LocalBaseCommit.Found({ commitSha: firstCommit, refName: firstCommit }),
+  );
+  git({ cwd: root, args: ["update-ref", "refs/remotes/origin/main", firstCommit] });
+  expect(await withGit({ cwd: packageDir, use: (g) => g.findLocalBaseCommit({ maybeExplicitBase: Option.none() }) })).toEqual(
+    LocalBaseCommit.Found({ commitSha: firstCommit, refName: "origin/main" }),
+  );
+});
+
+test("listWorkingTreeChangesSince includes committed changes, working-tree edits, and untracked non-ignored files", async () => {
+  const { packageDir, firstCommit } = makeRepository();
+  writeFileSync(join(packageDir, ".gitignore"), "ignored.ts\n");
+  writeFileSync(join(packageDir, "ignored.ts"), "export const ignored = 1;\n");
+  writeFileSync(join(packageDir, "src", "untracked.ts"), "export const untracked = 1;\n");
+  expect(await withGit({ cwd: packageDir, use: (g) => g.listWorkingTreeChangesSince(firstCommit) })).toEqual(
+    ChangesSince.Listed({ files: [".gitignore", "src/a.ts", "src/b.ts", "src/c.ts", "src/renamed b.ts", "src/untracked.ts"] }),
+  );
 });

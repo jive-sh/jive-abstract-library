@@ -1,4 +1,5 @@
 import { Option, Record, Schema, Struct } from "effect";
+import { PACKAGE_SCHEMA_REF } from "../common/constants";
 import { RESERVED_COPY_PATHS } from "./copy";
 
 /**
@@ -197,8 +198,8 @@ const generatedFields = Struct.Record(GENERATED_PACKAGE_JSON_FIELDS, Schema.opti
  */
 function jivePackageJsonFields<const AbstractFields extends Schema.Struct.Fields>(abstractFields: AbstractFields) {
   return {
-    $schema: Schema.NonEmptyString.annotate({
-      description: "Path to this package's generated schema, ./package.schema.json. The dev server writes that file and sets this field.",
+    $schema: Schema.Literal(PACKAGE_SCHEMA_REF).annotate({
+      description: `Path to this package's generated schema, ${PACKAGE_SCHEMA_REF}. Build and dev write that file and set this field.`,
     }),
     name: Schema.NonEmptyString.check(Schema.isPattern(/^(?:@[^/]+\/[^/]+|(?!@)[^/]+)$/)),
     version: Schema.NonEmptyString,

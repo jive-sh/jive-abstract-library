@@ -17,6 +17,13 @@ export type ChangesSince = Data.TaggedEnum<{
 }>;
 export const ChangesSince = Data.taggedEnum<ChangesSince>();
 
+/** Result of resolving a local git base commit for working-tree change detection outside GitHub Actions. */
+export type LocalBaseCommit = Data.TaggedEnum<{
+  Found: { readonly commitSha: string; readonly refName: string };
+  NotFound: { readonly reason: string };
+}>;
+export const LocalBaseCommit = Data.taggedEnum<LocalBaseCommit>();
+
 export interface IGit {
   /**
    * Reads and parses remote.origin.url. Returns None when the directory is not a git repository
@@ -32,6 +39,17 @@ export interface IGit {
    * checkout) fetches it from origin first.
    */
   listFilesChangedSince(commit: string): EffectGen<ChangesSince, string>;
+  /**
+   * Finds the merge-base commit between `HEAD` and `maybeExplicitBase` (when provided) or the repository's default
+   * remote branch (`origin/HEAD`, `origin/main`, `origin/master`). Returns `NotFound` when outside a git repo, when
+   * `HEAD` has no commits yet, or when no base ref exists.
+   */
+  findLocalBaseCommit(input: { readonly maybeExplicitBase: Option.Option<string> }): EffectGen<LocalBaseCommit, string>;
+  /**
+   * The files under the current directory that differ between `commit` and the current working tree, including
+   * staged changes, unstaged edits/deletions, and untracked non-gitignored files.
+   */
+  listWorkingTreeChangesSince(commit: string): EffectGen<ChangesSince, string>;
   /**
    * The UTF-8 contents of `path` (`/`-separated path from the current directory) at `commit`, or `None` when `path`
    * did not exist (or was not a regular file blob) at `commit`. Fails if git cannot read `commit`.

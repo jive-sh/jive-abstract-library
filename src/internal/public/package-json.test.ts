@@ -76,6 +76,15 @@ test("malformed JSON names the file rather than throwing", async () => {
   expect(Result.isFailure(result) && result.failure).toContain("package.json is not valid JSON");
 });
 
+test("$schema must be the exact ./package.schema.json literal", async () => {
+  const wrongSchema = await loadFrom(JSON.stringify({ ...manifest, $schema: "./other.schema.json" }));
+  expect(Result.isFailure(wrongSchema) && wrongSchema.failure).toContain("./package.schema.json");
+
+  const { $schema: _omit, ...missing } = manifest;
+  const missingSchema = await loadFrom(JSON.stringify(missing));
+  expect(Result.isFailure(missingSchema) && missingSchema.failure).toContain("$schema");
+});
+
 test("a reserved environment name is rejected for every abstract, not only the library", () => {
   const withLocal = {
     ...manifest,

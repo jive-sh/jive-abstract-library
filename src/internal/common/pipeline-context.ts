@@ -83,6 +83,7 @@ function usage(command: string): string {
 
 const formatSchemaError = SchemaIssue.makeFormatterDefault();
 
+/** The run this hook is part of; none when it runs by hand, outside the pipeline. */
 export function* readOptionalPipelineContext(command: string): EffectGen<Option.Option<PipelineContext>, string> {
   const maybeText = yield* Effect.sync(() => environmentVariable(PIPELINE_CONTEXT_ENV_VAR_NAME));
   if (Option.isNone(maybeText)) return Option.none();

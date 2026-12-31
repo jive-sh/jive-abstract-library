@@ -12,6 +12,7 @@
  */
 
 export { ensureNpm, planNpmRelease, publishPackage, releaseDistTag, releaseVersion, type ReleaseTarget } from "./internal/public/release";
+export { PREVIEW_BRANCH_TAG_PREFIX, branchPreviewIdentifier, previewBranchTag } from "./internal/public/preview-branch";
 export type { PlanReleaseInput } from "./internal/modules/npm/interface";
 
 export {
@@ -56,7 +57,7 @@ export { BuildPlan, BuildPlanTask, PlanOrdering, RunsOn } from "./internal/publi
 export { DeployPlan, UnifiedDeployPlan, UnifiedDeployPlanTask } from "./internal/public/deploy-plan";
 
 export { makeCicdCommandFactory, type CicdCommand, type CicdCommandFactory, type CicdCommandFactoryOptions } from "./internal/common/command";
-export type { PipelineContext } from "./internal/common/pipeline-context";
+export { readOptionalPipelineContext, type PipelineContext } from "./internal/common/pipeline-context";
 
 export { runLibraryHook, runLibraryHookWithEnv, type LibraryHook } from "./internal/public/library-hook";
 export {

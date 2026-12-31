@@ -478,8 +478,18 @@ Every other abstract builds its CLI from this package's exports in [`src/index.t
 `findChangedFiles`, `diffPackageJson`, and `diffBunLock` (shared change detection, structural manifest/lockfile diffing,
 and dependency-graph selection for custom test suites and lint extensions), `discoverLibrarySchema` and
 `resolveCopyEntries` (the `library` block narrowed to a package's files, and the build's check of `copy`, each taking
-the paths the abstract's own build writes), and the release helpers (`releaseVersion`, `planNpmRelease`,
-`publishPackage`).
+the paths the abstract's own build writes), `readOptionalPipelineContext` (the pipeline run a hook is part of, or none by
+hand), and the release helpers (`releaseVersion`, `releaseDistTag`, `planNpmRelease`, `publishPackage`).
+
+`previewBranchTag(branch)` is the npm tag of a git branch's preview, by which two abstracts agree without knowing each other:
+the one that publishes a branch's preview package sets it, and the one that builds a preview on a branch of the same name
+finds that package by it. For `feature/New Login` it is `preview-branch-feature-new-login-` and 8 hex digits: the name in
+lowercase, with each run of characters other than letters, digits and hyphens as one hyphen, cut to 60 characters, then the start
+of the exact name's SHA-256. npm takes it for any branch name. Two branches share a tag only when they read alike and their
+hashes start with the same 8 digits, 1 in 4 billion for such a pair; the last one published then holds it.
+`branchPreviewIdentifier(branch)` is the same without `preview-`, for naming a branch's own deployment.
+`PREVIEW_BRANCH_TAG_PREFIX` is what an abstract that sets the tag refuses at the start of an environment's name, since an
+environment's name is its tag. `publishPackage` doesn't set the branch's tag.
 
 Every abstract calls `buildPackageManifest` in its `build` hook (writing `package.schema.json`, setting
 `"$schema": "./package.schema.json"`, and validating `package.json` plus any cross-field rules) and builds its `audit`

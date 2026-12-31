@@ -82,8 +82,8 @@ export function* findChangedFiles(): EffectGen<ChangedFiles, string, LibraryModu
     return ChangedFiles.Compared({ commitSha, runUrl: url, files: changedFiles });
   }
 
-  const isGitHubActions = Option.contains(environmentVariable("GITHUB_ACTIONS"), "true");
-  if (isGitHubActions) {
+  const isNotGitHubActions = lastPassedRun.reason === "this is not a GitHub Actions run" || !Option.contains(environmentVariable("GITHUB_ACTIONS"), "true");
+  if (!isNotGitHubActions) {
     return ChangedFiles.Unavailable({ reason: `there is no passed run to compare with: ${lastPassedRun.reason}` });
   }
 

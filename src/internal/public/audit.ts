@@ -2,14 +2,7 @@ import { BunFileSystem } from "@effect/platform-bun";
 import { Array as Arr, Data, Effect, FileSystem, Layer, Option, Record, Schema, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
 import { resolve } from "node:path";
-import {
-  DELEGATED_AUDIT_ENV,
-  MULTI_CALL_BINARY,
-  OUTDIR,
-  PACKAGE_JSON_FILE,
-  PACKAGE_SCHEMA_FILE,
-  WINDOWS_EXECUTABLE_SUFFIX,
-} from "../common/constants";
+import { DELEGATED_AUDIT_ENV, MULTI_CALL_BINARY, OUTDIR, PACKAGE_JSON_FILE, PACKAGE_SCHEMA_FILE, WINDOWS_EXECUTABLE_SUFFIX } from "../common/constants";
 import { runWithLayer } from "../common/command";
 import { checkEnvironment, environmentVariable } from "../common/environment";
 import { parseJson } from "../common/json";
@@ -128,10 +121,7 @@ export interface AuditLintExtension<R = never> {
   /** Selects which repo files this linter inspects. */
   readonly match: (path: string) => boolean;
   /** Runs the linter on `maybeFiles` (`Some(affectedMatchingFiles)` on a scoped audit, `None` on a full audit). */
-  readonly run: (input: {
-    readonly context: AuditContext;
-    readonly maybeFiles: Option.Option<ReadonlyArray<string>>;
-  }) => Effect.Effect<void, string, R>;
+  readonly run: (input: { readonly context: AuditContext; readonly maybeFiles: Option.Option<ReadonlyArray<string>> }) => Effect.Effect<void, string, R>;
 }
 
 /** How `JIVE_BUILD_TARGET` is dispatched before running source audit checks. */
@@ -292,12 +282,11 @@ function resolveAuditState(input: {
       isFullAudit,
       maybeFullAuditReason,
       selectAffected: (candidateFiles) => selectCandidatesFromGraph({ affected, maybeGraph, candidateFiles }),
-      withScratchDir: <A, R>(name: string, use: (dir: string) => Effect.Effect<A, string, R>) =>
-        Effect.acquireUseRelease(
-          fsOp(fs.makeTempDirectory({ prefix: `jive-audit-${name}-` })),
-          use,
-          (dir) => fsOp(fs.remove(dir, { recursive: true, force: true })),
-        ),
+      withScratchDir: <A, R>(name: string, use: (dir: string) => Effect.Effect<A, string, R>) => {
+        const acquire = fsOp(fs.makeTempDirectory({ prefix: `jive-audit-${name}-` }));
+        const release = (dir: string) => fsOp(fs.remove(dir, { recursive: true, force: true }));
+        return Effect.acquireUseRelease(acquire, use, release);
+      },
       withCiStepTiming,
     };
 
@@ -529,16 +518,10 @@ function* testChanges(state: ResolvedAuditState): EffectGen<void, string, AuditC
   if (exitCode !== 0) return yield* Effect.fail(`bun test exited ${exitCode}`);
 }
 
-function runLintExtension<R>(
-  extension: AuditLintExtension<R>,
-  context: AuditContext,
-): Effect.Effect<void, string, R> {
+function runLintExtension<R>(extension: AuditLintExtension<R>, context: AuditContext): Effect.Effect<void, string, R> {
   return Effect.gen(function* () {
     if (context.isFullAudit) {
-      yield* withCiStepTiming(
-        extension.timingStep,
-        extension.run({ context, maybeFiles: Option.none() }),
-      );
+      yield* withCiStepTiming(extension.timingStep, extension.run({ context, maybeFiles: Option.none() }));
       return;
     }
     const matching = context.affectedFiles.filter(extension.match);
@@ -547,24 +530,15 @@ function runLintExtension<R>(
       return;
     }
     yield* Effect.log(`Running lint extension "${extension.id}" on ${matching.length} affected file(s)`);
-    yield* withCiStepTiming(
-      extension.timingStep,
-      extension.run({ context, maybeFiles: Option.some(matching) }),
-    );
+    yield* withCiStepTiming(extension.timingStep, extension.run({ context, maybeFiles: Option.some(matching) }));
   });
 }
 
-function runAuditPhase<R>(
-  phase: AuditPhase<R>,
-  context: AuditContext,
-): Effect.Effect<void, string, R> {
+function runAuditPhase<R>(phase: AuditPhase<R>, context: AuditContext): Effect.Effect<void, string, R> {
   return Effect.gen(function* () {
     const trigger = phase.trigger;
     if (trigger._tag === "Always") {
-      yield* withCiStepTiming(
-        phase.timingStep,
-        phase.run({ context, matchedFiles: context.trackedFiles }),
-      );
+      yield* withCiStepTiming(phase.timingStep, phase.run({ context, matchedFiles: context.trackedFiles }));
       return;
     }
     if (trigger._tag === "OnAffectedFiles") {
@@ -573,10 +547,7 @@ function runAuditPhase<R>(
         yield* Effect.log(`Skipping audit phase "${phase.id}": no matching affected files`);
         return;
       }
-      yield* withCiStepTiming(
-        phase.timingStep,
-        phase.run({ context, matchedFiles: matched }),
-      );
+      yield* withCiStepTiming(phase.timingStep, phase.run({ context, matchedFiles: matched }));
       return;
     }
     if (trigger._tag === "OnChangedFiles") {
@@ -585,10 +556,7 @@ function runAuditPhase<R>(
         yield* Effect.log(`Skipping audit phase "${phase.id}": no matching changed files`);
         return;
       }
-      yield* withCiStepTiming(
-        phase.timingStep,
-        phase.run({ context, matchedFiles: matched }),
-      );
+      yield* withCiStepTiming(phase.timingStep, phase.run({ context, matchedFiles: matched }));
       return;
     }
     const candidates = trigger.candidates(context.trackedFiles);
@@ -602,10 +570,7 @@ function runAuditPhase<R>(
       return;
     }
     const matchedFiles = selected._tag === "Everything" ? candidates : selected.testFiles;
-    yield* withCiStepTiming(
-      phase.timingStep,
-      phase.run({ context, matchedFiles }),
-    );
+    yield* withCiStepTiming(phase.timingStep, phase.run({ context, matchedFiles }));
   });
 }
 
@@ -614,9 +579,7 @@ function runAuditPhase<R>(
  * validation, core library checks (in-process or delegated to the installed `jive-library` CLI), registered
  * `lintExtensions`, and registered `phases`, reporting all failures together via `runEvery`.
  */
-export function runAuditSuite<A, I, R = never>(
-  input: RunAuditInput<A, I, R>,
-): Effect.Effect<void, string, AuditCoreModules | R> {
+export function runAuditSuite<A, I, R = never>(input: RunAuditInput<A, I, R>): Effect.Effect<void, string, AuditCoreModules | R> {
   return Effect.gen(function* () {
     const maybeTarget = yield* Effect.sync(() => environmentVariable(BUILD_TARGET_ENV_VAR_NAME));
     if (Option.isSome(maybeTarget)) {
@@ -652,19 +615,8 @@ export function runAuditSuite<A, I, R = never>(
       if (Option.isSome(input.maybeManifest)) {
         const manifestConfig = input.maybeManifest.value;
         const rootDir = yield* (yield* libraryModules.OSPlatform).getCurrentDirectory();
-        yield* withCiStepTiming(
-          "audit:manifest",
-          Effect.asVoid(
-            auditPackageManifest(
-              {
-                rootDir,
-                schema: manifestConfig.schema,
-                maybeJsonSchema: manifestConfig.maybeJsonSchema,
-              },
-              manifestConfig.validate,
-            ),
-          ),
-        );
+        const manifestInput = { rootDir, schema: manifestConfig.schema, maybeJsonSchema: manifestConfig.maybeJsonSchema };
+        yield* withCiStepTiming("audit:manifest", Effect.asVoid(auditPackageManifest(manifestInput, manifestConfig.validate)));
       }
 
       const needsContext = input.lintExtensions.length > 0 || input.phases.length > 0;

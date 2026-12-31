@@ -5,14 +5,7 @@ import { join, resolve } from "node:path";
 import { BunFileSystem } from "@effect/platform-bun";
 import { Effect, Layer, Option, Record, Result, pipe } from "effect";
 import { FetchHttpClient } from "effect/http";
-import {
-  DELEGATED_AUDIT_ENV,
-  NODE_MODULES_DIR,
-  PACKAGE_SCHEMA_FILE,
-  PACKAGE_SCHEMA_REF,
-  RENOVATE_CONFIG_FILE,
-  RENOVATE_PRESET,
-} from "../common/constants";
+import { DELEGATED_AUDIT_ENV, NODE_MODULES_DIR, PACKAGE_SCHEMA_FILE, PACKAGE_SCHEMA_REF, RENOVATE_CONFIG_FILE, RENOVATE_PRESET } from "../common/constants";
 import { currentEnvironment } from "../common/environment";
 import { jsonFileText } from "../common/json";
 import { BUILD_TARGET_ENV_VAR_NAME } from "../common/pipeline-context";
@@ -25,13 +18,7 @@ import { PackageImpl } from "../modules/package/impl";
 import { GitHubActionsPipelineHistoryImpl } from "../modules/pipeline-history/impl";
 import { SourceChecksImpl } from "../modules/source-checks/impl";
 import { TestSelectionImpl } from "../modules/test-selection/impl";
-import {
-  AuditBuildTargetMode,
-  AuditPhaseTrigger,
-  BaseAuditMode,
-  resolveAuditContext,
-  runAuditSuite,
-} from "./audit";
+import { AuditBuildTargetMode, AuditPhaseTrigger, BaseAuditMode, resolveAuditContext, runAuditSuite } from "./audit";
 import { CI_STEP_TIMINGS_ENV } from "./ci-step-timing";
 import { listCopyablePaths } from "./copy";
 import { makePackageJsonSchema } from "./manifest";
@@ -263,17 +250,11 @@ describe("local git affected-test selection and full fallback", () => {
 describe("extensible audit context, lint extensions, phases, and scratch lifecycle", () => {
   test("resolveAuditContext includes import-type dependents in affectedFiles while keeping runtime selectAffected precise", async () => {
     const { dir } = await makeLocalGitPackage({ withOriginMain: true });
-    writeFileSync(join(dir, "src", "types.ts"), "export interface Alpha {\n  readonly count: number;\n  readonly label?: never;\n}\n");
-    // Use clean syntax (no optional property) so the fixture remains valid TypeScript.
     writeFileSync(join(dir, "src", "types.ts"), "export interface Alpha {\n  readonly count: number;\n  readonly kind: string;\n}\n");
     writeFileSync(join(dir, "src", "a.ts"), 'import type { Alpha } from "./types";\nexport const a: Alpha = { count: 1, kind: "ok" };\n');
 
-    const context = await Effect.runPromise(
-      pipe(
-        resolveAuditContext({ forceFullAudit: false, globalInputMatchers: [] }),
-        Effect.provide(makeLayerForDir(dir)),
-      ),
-    );
+    const layer = makeLayerForDir(dir);
+    const context = await Effect.runPromise(pipe(resolveAuditContext({ forceFullAudit: false, globalInputMatchers: [] }), Effect.provide(layer)));
 
     expect(context.isFullAudit).toBe(false);
     expect(context.changedFiles).toEqual(["src/a.ts", "src/types.ts"]);
@@ -291,12 +272,8 @@ describe("extensible audit context, lint extensions, phases, and scratch lifecyc
     const { dir } = await makeLocalGitPackage({ withOriginMain: true });
     writeFileSync(join(dir, "src", "types.ts"), "export interface Alpha {\n  readonly count: number;\n}\n// comment\n");
 
-    const context = await Effect.runPromise(
-      pipe(
-        resolveAuditContext({ forceFullAudit: false, globalInputMatchers: [] }),
-        Effect.provide(makeLayerForDir(dir)),
-      ),
-    );
+    const layer = makeLayerForDir(dir);
+    const context = await Effect.runPromise(pipe(resolveAuditContext({ forceFullAudit: false, globalInputMatchers: [] }), Effect.provide(layer)));
 
     expect(context.isFullAudit).toBe(false);
     expect(context.affectedFiles).toContain("src/types.ts");
@@ -408,10 +385,7 @@ describe("extensible audit context, lint extensions, phases, and scratch lifecyc
     ]);
 
     // Timings file recorded both core steps and custom phase/lint steps.
-    const timingLines = readFileSync(timingsFile, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => line);
+    const timingLines = readFileSync(timingsFile, "utf8").trim().split("\n");
     expect(timingLines.some((line) => line.includes('"step":"audit:custom-lint"'))).toBe(true);
     expect(timingLines.some((line) => line.includes('"step":"audit:always-check"'))).toBe(true);
     expect(timingLines.some((line) => line.includes('"step":"audit:affected-candidates"'))).toBe(true);
@@ -422,15 +396,9 @@ describe("extensible audit context, lint extensions, phases, and scratch lifecyc
     const { dir } = await makeLocalGitPackage({ withOriginMain: true });
     writeFileSync(join(dir, "custom.config.json"), "{}\n");
 
-    const context = await Effect.runPromise(
-      pipe(
-        resolveAuditContext({
-          forceFullAudit: false,
-          globalInputMatchers: [(path) => path === "custom.config.json"],
-        }),
-        Effect.provide(makeLayerForDir(dir)),
-      ),
-    );
+    const layer = makeLayerForDir(dir);
+    const matchers = [(path: string) => path === "custom.config.json"];
+    const context = await Effect.runPromise(pipe(resolveAuditContext({ forceFullAudit: false, globalInputMatchers: matchers }), Effect.provide(layer)));
 
     expect(context.isFullAudit).toBe(true);
     expect(context.maybeAffectedFiles).toEqual(Option.none());

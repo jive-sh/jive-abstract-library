@@ -3,20 +3,16 @@ import { effunct, type EffectGen } from "effective-modules";
 import { name as PACKAGE_NAME } from "../../../package.json";
 import { CliError } from "../public/cli/run";
 import { command, type Command, type NoFlags } from "../public/cli/tree";
-import { UNKNOWN_ABSTRACTION, withCiCommandTelemetry } from "../public/ci-telemetry";
+import { UNKNOWN_ABSTRACTION } from "../public/ci-telemetry";
+// import { withCiCommandTelemetry } from "../public/ci-telemetry";
 import { BuildPlan } from "../public/build-plan";
 import { DeployPlan, UnifiedDeployPlan } from "../public/deploy-plan";
 import type { LibraryModules } from "../modules";
-import { environmentVariable } from "./environment";
+// import { environmentVariable } from "./environment";
 import { layerLive } from "./layer";
 import { stderrLogger } from "./logger";
-import {
-  DEPLOY_ENVIRONMENT_ENV_VAR_NAME,
-  readDeployEnvironment,
-  readOptionalPipelineContext,
-  readPipelineContext,
-  type PipelineContext,
-} from "./pipeline-context";
+// import { DEPLOY_ENVIRONMENT_ENV_VAR_NAME } from "./pipeline-context";
+import { readDeployEnvironment, readOptionalPipelineContext, readPipelineContext, type PipelineContext } from "./pipeline-context";
 
 type CicdAction<R> = () => EffectGen<void, string, R>;
 type PipelineAction<R> = (context: PipelineContext) => EffectGen<void, string, R>;
@@ -86,27 +82,30 @@ export function runWithLayer<R, E>(layer: Layer.Layer<R, E, never>, program: () 
 
 /**
  * Builds an abstract's hook commands against its own module graph. Each command runs its action with `runWithLayer`
- * and fail-open CI command telemetry tagged with `options.abstraction`: two hooks' stdout is parsed by the pipeline,
- * so all of them log to stderr, and a failing hook fails its pipeline step.
+ * (automatic CI command telemetry tagged with `_options.abstraction` is temporarily commented out pending
+ * `jive-sh/jive-abstract-organization#59`): two hooks' stdout is parsed by the pipeline, so all of them log to stderr,
+ * and a failing hook fails its pipeline step.
  */
 export function makeCicdCommandFactory<R, E>(
   layer: Layer.Layer<R, E, never>,
-  options: CicdCommandFactoryOptions = DEFAULT_CICD_COMMAND_FACTORY_OPTIONS,
+  _options: CicdCommandFactoryOptions = DEFAULT_CICD_COMMAND_FACTORY_OPTIONS,
 ): CicdCommandFactory<R> {
-  function hookCommand(name: string, description: string, program: () => EffectGen<void, string, R>): CicdCommand {
+  function hookCommand(_name: string, description: string, program: () => EffectGen<void, string, R>): CicdCommand {
     const hook = runWithLayer(layer, program);
     return command({
       description,
       flags: {},
       *run(): Effect.fn.Return<void, CliError> {
-        yield* withCiCommandTelemetry(
-          {
-            abstraction: options.abstraction,
-            command: name,
-            maybeEnvironment: environmentVariable(DEPLOY_ENVIRONMENT_ENV_VAR_NAME),
-          },
-          hook,
-        );
+        // Temporarily disabled pending Convex DB read-budget / catalog caching work (jive-sh/jive-abstract-organization#59).
+        // yield* withCiCommandTelemetry(
+        //   {
+        //     abstraction: _options.abstraction,
+        //     command: _name,
+        //     maybeEnvironment: environmentVariable(DEPLOY_ENVIRONMENT_ENV_VAR_NAME),
+        //   },
+        //   hook,
+        // );
+        yield* hook;
       },
     });
   }

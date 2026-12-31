@@ -448,14 +448,21 @@ describe("CI command telemetry subprocess integration", () => {
     writeFileSync(
       script,
       [
-        'import { Effect, Layer } from "effect";',
+        'import { Effect, Layer, Option } from "effect";',
         'import { BunRuntime } from "@effect/platform-bun";',
-        `import { makeCicdCommandFactory } from ${JSON.stringify(INDEX_PATH)};`,
+        `import { makeCicdCommandFactory, withCiCommandTelemetry } from ${JSON.stringify(INDEX_PATH)};`,
         'const { makeCicdCommand, makeDeployPlanCommand } = makeCicdCommandFactory(Layer.empty, { abstraction: "jive-abstract-library" });',
         'const getConfig = makeCicdCommand("get-config", "print config", function* () { process.stdout.write(\'{"ok":true}\\n\'); });',
         'const deployPlan = makeDeployPlanCommand("deploy-plan", "plan deploy", function* () { return { deploy: false }; });',
-        'const target = process.argv[2] === "deploy-plan" ? deployPlan : getConfig;',
-        "BunRuntime.runMain(Effect.gen(() => target.run({ flags: {}, args: [] })));",
+        'const commandName = process.argv[2] === "deploy-plan" ? "deploy-plan" : "get-config";',
+        'const target = commandName === "deploy-plan" ? deployPlan : getConfig;',
+        'const maybeEnvironment = Option.filter(Option.fromUndefinedOr(process.env["JIVE_DEPLOY_ENVIRONMENT"]), (v) => v !== "");',
+        "BunRuntime.runMain(",
+        "  withCiCommandTelemetry(",
+        '    { abstraction: "jive-abstract-library", command: commandName, maybeEnvironment },',
+        "    Effect.gen(() => target.run({ flags: {}, args: [] })),",
+        "  ),",
+        ");",
       ].join("\n"),
     );
 
@@ -561,15 +568,20 @@ describe("CI command telemetry subprocess integration", () => {
     writeFileSync(
       innerScript,
       [
-        'import { Effect, Layer } from "effect";',
+        'import { Effect, Layer, Option } from "effect";',
         'import { BunRuntime } from "@effect/platform-bun";',
-        `import { makeCicdCommandFactory, withCiStepTiming } from ${JSON.stringify(INDEX_PATH)};`,
+        `import { makeCicdCommandFactory, withCiCommandTelemetry, withCiStepTiming } from ${JSON.stringify(INDEX_PATH)};`,
         'const { makeCicdCommand } = makeCicdCommandFactory(Layer.empty, { abstraction: "jive-abstract-library" });',
         'const audit = makeCicdCommand("audit", "inner library audit", function* () {',
         '  yield* withCiStepTiming("audit:tsc", Effect.void);',
         '  yield* withCiStepTiming("audit:lint", Effect.void);',
         "});",
-        "BunRuntime.runMain(Effect.gen(() => audit.run({ flags: {}, args: [] })));",
+        "BunRuntime.runMain(",
+        "  withCiCommandTelemetry(",
+        '    { abstraction: "jive-abstract-library", command: "audit", maybeEnvironment: Option.none() },',
+        "    Effect.gen(() => audit.run({ flags: {}, args: [] })),",
+        "  ),",
+        ");",
       ].join("\n"),
     );
 
@@ -577,16 +589,21 @@ describe("CI command telemetry subprocess integration", () => {
     writeFileSync(
       outerScript,
       [
-        'import { Effect, Layer } from "effect";',
+        'import { Effect, Layer, Option } from "effect";',
         'import { BunRuntime } from "@effect/platform-bun";',
-        `import { currentEnvironment, makeCicdCommandFactory, withCiStepTiming } from ${JSON.stringify(INDEX_PATH)};`,
+        `import { currentEnvironment, makeCicdCommandFactory, withCiCommandTelemetry, withCiStepTiming } from ${JSON.stringify(INDEX_PATH)};`,
         'const { makeCicdCommand } = makeCicdCommandFactory(Layer.empty, { abstraction: "jive-abstract-resource-provider" });',
         'const audit = makeCicdCommand("audit", "outer provider audit", function* () {',
         `  const res = Bun.spawnSync([process.execPath, ${JSON.stringify(innerScript)}], { env: currentEnvironment(), stdout: "inherit", stderr: "inherit" });`,
         '  if (res.exitCode !== 0) return yield* Effect.fail("inner failed");',
         '  yield* withCiStepTiming("audit:validate-provider", Effect.void);',
         "});",
-        "BunRuntime.runMain(Effect.gen(() => audit.run({ flags: {}, args: [] })));",
+        "BunRuntime.runMain(",
+        "  withCiCommandTelemetry(",
+        '    { abstraction: "jive-abstract-resource-provider", command: "audit", maybeEnvironment: Option.none() },',
+        "    Effect.gen(() => audit.run({ flags: {}, args: [] })),",
+        "  ),",
+        ");",
       ].join("\n"),
     );
 
@@ -639,14 +656,20 @@ describe("CI command telemetry subprocess integration", () => {
     writeFileSync(
       script,
       [
-        'import { Effect, Layer } from "effect";',
+        'import { Effect, Layer, Option } from "effect";',
         'import { BunRuntime } from "@effect/platform-bun";',
-        `import { makeCicdCommandFactory } from ${JSON.stringify(INDEX_PATH)};`,
+        `import { makeCicdCommandFactory, withCiCommandTelemetry } from ${JSON.stringify(INDEX_PATH)};`,
         'const { makeCicdCommand } = makeCicdCommandFactory(Layer.empty, { abstraction: "jive-abstract-library" });',
         'const failHook = makeCicdCommand("audit", "failing audit", function* () { return yield* Effect.fail("lint broke"); });',
         'const okHook = makeCicdCommand("build", "ok build", function* () { process.stdout.write("clean-out\\n"); });',
-        'const target = process.argv[2] === "fail" ? failHook : okHook;',
-        "BunRuntime.runMain(Effect.gen(() => target.run({ flags: {}, args: [] })));",
+        'const commandName = process.argv[2] === "fail" ? "audit" : "build";',
+        'const target = commandName === "audit" ? failHook : okHook;',
+        "BunRuntime.runMain(",
+        "  withCiCommandTelemetry(",
+        '    { abstraction: "jive-abstract-library", command: commandName, maybeEnvironment: Option.none() },',
+        "    Effect.gen(() => target.run({ flags: {}, args: [] })),",
+        "  ),",
+        ");",
       ].join("\n"),
     );
 
@@ -739,12 +762,17 @@ describe("CI command telemetry subprocess integration", () => {
     writeFileSync(
       script,
       [
-        'import { Effect, Layer } from "effect";',
+        'import { Effect, Layer, Option } from "effect";',
         'import { BunRuntime } from "@effect/platform-bun";',
-        `import { makeCicdCommandFactory } from ${JSON.stringify(INDEX_PATH)};`,
+        `import { makeCicdCommandFactory, withCiCommandTelemetry } from ${JSON.stringify(INDEX_PATH)};`,
         'const { makeCicdCommand } = makeCicdCommandFactory(Layer.empty, { abstraction: "jive-abstract-library" });',
         'const deploy = makeCicdCommand("deploy", "deploy hook", function* () {});',
-        "BunRuntime.runMain(Effect.gen(() => deploy.run({ flags: {}, args: [] })));",
+        "BunRuntime.runMain(",
+        "  withCiCommandTelemetry(",
+        '    { abstraction: "jive-abstract-library", command: "deploy", maybeEnvironment: Option.none() },',
+        "    Effect.gen(() => deploy.run({ flags: {}, args: [] })),",
+        "  ),",
+        ");",
       ].join("\n"),
     );
 
@@ -778,5 +806,80 @@ describe("CI command telemetry subprocess integration", () => {
     expect(record.jiveHomeHasSession).toBe(false);
     // The isolated empty JIVE_HOME directory is cleaned up after the CLI exits.
     expect(existsSync(record.jiveHome)).toBe(false);
+  });
+
+  test("makeCicdCommandFactory and defineAuditCommand skip automatic CI telemetry emission while disabled", async () => {
+    const dir = join(SCRATCH, "automatic-disabled");
+    mkdirSync(dir, { recursive: true });
+    const { binDir, logFile } = setupFakeJive(dir, 0, "");
+
+    const script = join(dir, "hook.ts");
+    writeFileSync(
+      script,
+      [
+        'import { Effect, Layer, Option } from "effect";',
+        'import { BunRuntime } from "@effect/platform-bun";',
+        `import { AuditBuildTargetMode, BaseAuditMode, defineAuditCommand, makeCicdCommandFactory } from ${JSON.stringify(INDEX_PATH)};`,
+        'const { makeCicdCommand } = makeCicdCommandFactory(Layer.empty, { abstraction: "jive-abstract-library" });',
+        'const getConfig = makeCicdCommand("get-config", "print config", function* () { process.stdout.write(\'{"ok":true}\\n\'); });',
+        "const audit = defineAuditCommand({",
+        '  abstraction: "jive-abstract-library",',
+        '  description: "noop audit",',
+        "  layer: Layer.empty,",
+        "  maybeManifest: Option.none(),",
+        "  globalInputMatchers: [],",
+        "  lintExtensions: [],",
+        "  phases: [],",
+        '  buildTargetMode: AuditBuildTargetMode.Custom({ handle: () => Effect.succeed("handled") }),',
+        "  baseAuditMode: BaseAuditMode.InProcess(),",
+        "});",
+        'const run = process.argv[2] === "audit"',
+        "  ? Effect.gen(() => audit.run({ flags: { all: false }, args: [] }))",
+        "  : Effect.gen(() => getConfig.run({ flags: {}, args: [] }));",
+        "BunRuntime.runMain(run);",
+      ].join("\n"),
+    );
+
+    const ciEnv = {
+      CI: "true",
+      GITHUB_ACTIONS: "true",
+      GITHUB_REPOSITORY: "jive-sh/jive-abstract-library",
+      GITHUB_REPOSITORY_OWNER: "jive-sh",
+      GITHUB_EVENT_NAME: "push",
+      GITHUB_REF: "refs/heads/main",
+      GITHUB_JOB: "build",
+      JIVE_BUILD_TARGET: "custom-noop",
+      ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.actions.githubusercontent.com/id",
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-req-token-disabled",
+    };
+
+    const getConfigRun = Bun.spawn([process.execPath, script, "get-config"], {
+      env: cleanCiBaseEnv(binDir, ciEnv),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [gcStdout, gcStderr, gcExit] = await Promise.all([
+      new Response(getConfigRun.stdout).text(),
+      new Response(getConfigRun.stderr).text(),
+      getConfigRun.exited,
+    ]);
+    expect(gcExit).toBe(0);
+    expect(gcStdout).toBe('{"ok":true}\n');
+    expect(gcStderr).toBe("");
+
+    const auditRun = Bun.spawn([process.execPath, script, "audit"], {
+      env: cleanCiBaseEnv(binDir, ciEnv),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [auditStdout, auditStderr, auditExit] = await Promise.all([
+      new Response(auditRun.stdout).text(),
+      new Response(auditRun.stderr).text(),
+      auditRun.exited,
+    ]);
+    expect(auditExit).toBe(0);
+    expect(auditStdout).toBe("");
+    expect(auditStderr).toBe("");
+    expect(existsSync(logFile)).toBe(false);
   });
 });

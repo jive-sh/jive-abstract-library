@@ -77,7 +77,12 @@ trusted-publisher configuration happen at organization deploy time rather than d
 packs, and publishes the package. `jive-library dev` keeps `package.schema.json` current while `package.json` and `src`
 change.
 
-When `JIVE_CI_STEP_TIMINGS_FILE` is set (automatically managed in CI by `withCiCommandTelemetry`), `build`, `audit`, and
+> **Note:** Automatic CI metric emission (`withCiCommandTelemetry`) from `makeCicdCommandFactory` and
+> `defineAuditCommand` is temporarily commented out pending Convex DB read-budget / catalog caching work
+> (`jive-sh/jive-abstract-organization#59`). The telemetry and timing helpers (`withCiCommandTelemetry`,
+> `emitCiCommandTelemetry`, `withCiStepTiming`, `recordCiStepTiming`) remain exported from `src/index.ts`.
+
+When `JIVE_CI_STEP_TIMINGS_FILE` is set (managed in CI by `withCiCommandTelemetry` when enabled), `build`, `audit`, and
 `deploy` append per-step wall-clock timings to that file without writing to stdout, failing open on any filesystem error:
 
 - `build`: `build:compile`, `build:completions` (when probing entrypoints), `build:base`, `build:compile:<platform>`
@@ -464,7 +469,8 @@ An `.editorconfig` and scripts named `lint` or `fmt` may stay: the audit doesn't
 Every other abstract builds its CLI from this package's exports in [`src/index.ts`](src/index.ts) (also re-exported by
 `jive-abstract-abstraction` so concrete abstracts inherit down `jive-abstract-library` -> `jive-abstract-abstraction` ->
 `jive-abstract-*` -> implementations) rather than restating them: `Cli` (the command tree, its help and Tab completion),
-`makeCicdCommandFactory` (the hooks' input reading, output printing, telemetry, and exit codes, including
+`makeCicdCommandFactory` (the hooks' input reading, output printing, and exit codes, with automatic CI telemetry
+temporarily commented out pending `jive-sh/jive-abstract-organization#59`, including
 `makeBuildPlanCommand` and `makeUnifiedDeployPlanCommand`), the extensible audit phase runner (`defineAuditCommand`,
 `runAuditSuite`, `resolveAuditContext`, `AuditContext`, `AuditPhase`, `AuditPhaseTrigger`, `AuditLintExtension`,
 `AuditBuildTargetMode`, `BaseAuditMode`, `verifyPlatformArtifact`), shared plan schemas (`RunsOn`, `PlanOrdering`,
@@ -493,9 +499,10 @@ environment's name is its tag. `publishPackage` doesn't set the branch's tag.
 
 Every abstract calls `buildPackageManifest` in its `build` hook (writing `package.schema.json`, setting
 `"$schema": "./package.schema.json"`, and validating `package.json` plus any cross-field rules) and builds its `audit`
-hook with `defineAuditCommand` (inheriting manifest validation, `--all` / `JIVE_AUDIT_FULL=1`, target dispatch, CI
-telemetry, shared `AuditContext` with `changedFiles`, `affectedFiles`, `isFullAudit`, `selectAffected`, `withScratchDir`,
-and `withCiStepTiming`, plus declarative `lintExtensions` and `phases` gated by `AuditPhaseTrigger`). `runLibraryHook("audit")`
+hook with `defineAuditCommand` (inheriting manifest validation, `--all` / `JIVE_AUDIT_FULL=1`, target dispatch, shared
+`AuditContext` with `changedFiles`, `affectedFiles`, `isFullAudit`, `selectAffected`, `withScratchDir`, and
+`withCiStepTiming`, plus declarative `lintExtensions` and `phases` gated by `AuditPhaseTrigger`; automatic CI telemetry
+is temporarily commented out pending `jive-sh/jive-abstract-organization#59`). `runLibraryHook("audit")`
 and `runLibraryHookWithEnv` remain exported for abstracts delegating core checks to their installed `jive-library` CLI.
 
 **These exports follow the rules above.** What may be absent is an `Option`, and every field of an input is

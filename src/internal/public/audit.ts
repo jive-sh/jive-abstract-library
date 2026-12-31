@@ -7,7 +7,8 @@ import { runWithLayer } from "../common/command";
 import { checkEnvironment, environmentVariable } from "../common/environment";
 import { parseJson } from "../common/json";
 import { layerLive } from "../common/layer";
-import { BUILD_TARGET_ENV_VAR_NAME, DEPLOY_ENVIRONMENT_ENV_VAR_NAME } from "../common/pipeline-context";
+import { BUILD_TARGET_ENV_VAR_NAME } from "../common/pipeline-context";
+// import { DEPLOY_ENVIRONMENT_ENV_VAR_NAME } from "../common/pipeline-context";
 import { runEvery } from "../common/run-every";
 import { TSCONFIG_FILE, TYPESCRIPT_FILE, cannotFollowLinks, readTsconfig, typeScriptCompiler } from "../common/typescript";
 import { checkLeftOutFiles } from "../commands/cicd/left-out-files";
@@ -27,7 +28,7 @@ import {
 import { ChangeImpact, TestSelection } from "../modules/test-selection/interface";
 import { TEST_FILE, hasTestFile } from "../modules/test-selection/test-files";
 import { withCiStepTiming } from "./ci-step-timing";
-import { withCiCommandTelemetry } from "./ci-telemetry";
+// import { withCiCommandTelemetry } from "./ci-telemetry";
 import type { CliError } from "./cli/run";
 import { command, flag, type BooleanFlag, type Command } from "./cli/tree";
 import { runLibraryHookWithEnv } from "./library-hook";
@@ -690,8 +691,9 @@ export function runAuditSuite<A, I, R = never>(input: RunAuditInput<A, I, R>): E
 
 /**
  * Builds an abstract's `cicd audit` CLI command on top of `jive-abstract-library`'s shared audit engine,
- * automatically wiring `--all`, `JIVE_AUDIT_FULL=1`, CI command telemetry, change detection, manifest validation,
- * core checks, and the abstract's own lint extensions and audit phases.
+ * automatically wiring `--all`, `JIVE_AUDIT_FULL=1`, change detection, manifest validation, core checks,
+ * and the abstract's own lint extensions and audit phases (automatic CI command telemetry is temporarily
+ * commented out pending `jive-sh/jive-abstract-organization#59`).
  */
 export function defineAuditCommand<A, I, R = never, E = never>(input: DefineAuditCommandInput<A, I, R, E>): AuditCommand {
   const combinedLayer = Layer.mergeAll(layerLive, BunFileSystem.layer, input.layer);
@@ -714,14 +716,16 @@ export function defineAuditCommand<A, I, R = never, E = never>(input: DefineAudi
           forceFullAudit: flags.all,
         });
       });
-      yield* withCiCommandTelemetry(
-        {
-          abstraction: input.abstraction,
-          command: "audit",
-          maybeEnvironment: environmentVariable(DEPLOY_ENVIRONMENT_ENV_VAR_NAME),
-        },
-        hook,
-      );
+      // Temporarily disabled pending Convex DB read-budget / catalog caching work (jive-sh/jive-abstract-organization#59).
+      // yield* withCiCommandTelemetry(
+      //   {
+      //     abstraction: input.abstraction,
+      //     command: "audit",
+      //     maybeEnvironment: environmentVariable(DEPLOY_ENVIRONMENT_ENV_VAR_NAME),
+      //   },
+      //   hook,
+      // );
+      yield* hook;
     },
   });
 }

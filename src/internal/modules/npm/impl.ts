@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
-import { Array as Arr, Effect, FileSystem, Option, Result, Schema, String as Str, pipe } from "effect";
+import { Array as Arr, Effect, FileSystem, Option, Result, Schema, Stream, String as Str, pipe } from "effect";
 import { HttpClient } from "effect/http";
 import { effunct, implementing, type EffectGen } from "effective-modules";
 import { resolve } from "node:path";
@@ -17,6 +18,7 @@ import {
   type PlanReleaseInput,
   type PublishInput,
   type SetupPackageRegistryInput,
+  type TarballProbe,
 } from "./interface";
 import {
   DEFAULT_PACKAGE_REGISTRY_SETUP_TIMEOUT_MS,
@@ -27,6 +29,7 @@ import {
 } from "./package-registry-setup";
 
 const TARBALL_REQUEST_TIMEOUT = "30 seconds";
+const BaseDistribution = Schema.fromJsonString(Schema.Struct({ tarball: Schema.NonEmptyString, integrity: Schema.NonEmptyString }));
 
 /** `npm pack --json` for one package directory: one entry, naming the tarball it wrote. */
 const PackOutput = Schema.fromJsonString(Schema.Tuple([Schema.Struct({ filename: Schema.NonEmptyString, integrity: Schema.NonEmptyString })]));
@@ -204,14 +207,17 @@ export class NpmImpl extends implementing(libraryModules.Npm).uses(libraryModule
     }
   }
 
-  *availability(input: { readonly spec: string; readonly registry: Option.Option<string> }): EffectGen<Availability> {
+  *availability(
+    input: { readonly spec: string; readonly registry: Option.Option<string> },
+    probe: TarballProbe = { kind: "platform" },
+  ): EffectGen<Availability, string> {
     const { spec, registry } = input;
     const osPlatform = this.dependencies.OSPlatform;
     const view = yield* Effect.result(
       effunct(osPlatform.spawnProcess.bind(osPlatform))({
         ...SPAWN_PROCESS_DEFAULTS,
         command: "bunx",
-        args: [NPM_PACKAGE_SPEC, "view", spec, "dist.tarball", "--json", ...registryArgs(registry)],
+        args: [NPM_PACKAGE_SPEC, "view", spec, probe.kind === "base" ? "dist" : "dist.tarball", "--json", ...registryArgs(registry)],
       }),
     );
     if (Result.isFailure(view)) return Availability.NotYet({ reason: view.failure });
@@ -220,6 +226,15 @@ export class NpmImpl extends implementing(libraryModules.Npm).uses(libraryModule
       return Availability.NotYet({
         reason: /\bE404\b/.test(output) ? "the registry does not list it yet" : `npm view exited with code ${view.success.exitCode}: ${output}`,
       });
+    }
+    if (probe.kind === "base") {
+      const maybeDistribution = Schema.decodeUnknownOption(BaseDistribution)(view.success.stdout.trim());
+      if (Option.isNone(maybeDistribution)) return Availability.NotYet({ reason: "npm has not listed the base tarball URL and integrity yet" });
+      const { tarball, integrity } = maybeDistribution.value;
+      if (Option.exists(probe.maybeExpectedIntegrity, (expected) => expected !== integrity)) {
+        return yield* Effect.fail(`The registry lists different bytes for ${spec} than this release packed.`);
+      }
+      return yield* this.downloadBase(spec, tarball, integrity);
     }
     const maybeTarballUrl = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.NonEmptyString))(view.success.stdout.trim());
     if (Option.isNone(maybeTarballUrl)) return Availability.NotYet({ reason: `npm view printed no tarball URL: ${output}` });
@@ -230,6 +245,29 @@ export class NpmImpl extends implementing(libraryModules.Npm).uses(libraryModule
       return Availability.NotYet({ reason: `the registry lists it, but ${maybeTarballUrl.value} answers ${response.success.status}` });
     }
     return Availability.Downloadable({ tarballUrl: maybeTarballUrl.value });
+  }
+
+  private *downloadBase(spec: string, tarball: string, integrity: string): EffectGen<Availability, string> {
+    const client = this.getDependency(HttpClient.HttpClient);
+    const download = Effect.gen(function* () {
+      const response = yield* client.get(tarball);
+      if (response.status !== 200) return Option.none<string>();
+      const hash = createHash("sha512");
+      let received = false;
+      yield* Stream.runForEach(response.stream, (chunk) =>
+        Effect.sync(() => {
+          hash.update(chunk);
+          if (chunk.byteLength > 0) received = true;
+        }),
+      );
+      return received ? Option.some(`sha512-${hash.digest("base64")}`) : Option.none<string>();
+    });
+    const result = yield* Effect.result(pipe(download, Effect.timeout(TARBALL_REQUEST_TIMEOUT)));
+    if (Result.isFailure(result) || Option.isNone(result.success)) {
+      return Availability.NotYet({ reason: "the registry has not served the complete base tarball yet" });
+    }
+    if (result.success.value !== integrity) return yield* Effect.fail(`The downloaded tarball for ${spec} does not match its registry integrity.`);
+    return Availability.Downloadable({ tarballUrl: tarball });
   }
 
   *versionExists(input: { readonly spec: string; readonly registry: Option.Option<string> }): EffectGen<boolean, string> {

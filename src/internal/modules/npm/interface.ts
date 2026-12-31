@@ -30,6 +30,9 @@ export interface InstallTarballInput {
   readonly tarballPath: string;
 }
 
+/** A plan can check an already published tarball without having packed a local copy. */
+export type TarballProbe = { readonly kind: "platform" } | { readonly kind: "base"; readonly maybeExpectedIntegrity: Option.Option<string> };
+
 /** Whether a published version can be installed yet. */
 export type Availability = Data.TaggedEnum<{
   Downloadable: { readonly tarballUrl: string };
@@ -64,12 +67,11 @@ export interface INpm {
   setupPackageRegistry(input: SetupPackageRegistryInput): EffectGen<void>;
   publish(input: PublishInput): EffectGen<void, string>;
   /**
-   * Whether `spec` (`<name>@<version>`) can be installed from `registry` yet: the registry lists the version
-   * and its tarball downloads. npm accepts a publish minutes before it does both. `registry` is the one the
-   * package publishes to; none means npm's configured registry. Every failure is reported as not yet, with
-   * its reason, since the caller retries.
+   * Check the configured registry unless the package names another one. Platform checks probe headers.
+   * Base checks read the entire tarball and verify its integrity. Transport failures are retryable.
+   * A conflicting registry integrity or a completed download with different bytes fails the release.
    */
-  availability(input: { readonly spec: string; readonly registry: Option.Option<string> }): EffectGen<Availability>;
+  availability(input: { readonly spec: string; readonly registry: Option.Option<string> }, probe?: TarballProbe): EffectGen<Availability, string>;
   /**
    * Whether `registry` lists `spec` (`<name>@<version>`): the registry the package publishes to, or npm's
    * configured one when none is given. A missing package and a missing version are both false; anything but

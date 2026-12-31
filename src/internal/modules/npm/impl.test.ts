@@ -105,6 +105,67 @@ describe("availability", () => {
   });
 });
 
+describe("base tarball availability", () => {
+  const spec = "@test/demo@1.0.0";
+  const bytes = "complete tarball";
+  const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+  const registry = Option.some(REGISTRY);
+  const check = async (status: number, body: string, maybeExpectedIntegrity: Option.Option<string> = Option.none()) => {
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: (request) => (request.method === "GET" ? new Response(body, { status }) : new Response("")),
+    });
+    try {
+      const tarball = `${server.url.origin}/base.tgz`;
+      const answer = found(JSON.stringify({ tarball, integrity }));
+      const { result, argv } = await withNpm(answer, (npm) => npm.availability({ spec, registry }, { kind: "base", maybeExpectedIntegrity }));
+      return { result, argv, tarball };
+    } finally {
+      server.stop(true);
+    }
+  };
+
+  test("reads the base tarball and checks both npm's integrity and the packed bytes", async () => {
+    const { result, argv, tarball } = await check(200, bytes, Option.some(integrity));
+    expect(argv.slice(-6)).toEqual(["view", spec, "dist", "--json", "--registry", REGISTRY]);
+    expect(result).toEqual(Result.succeed(Availability.Downloadable({ tarballUrl: tarball })));
+  });
+
+  test("checks the download against the published integrity on a retry without a local pack", async () => {
+    const { result, tarball } = await check(200, bytes);
+    expect(result).toEqual(Result.succeed(Availability.Downloadable({ tarballUrl: tarball })));
+  });
+
+  test("keeps waiting if HEAD succeeds but GET is missing, empty or partial", async () => {
+    for (const [status, body] of [
+      [404, ""],
+      [200, ""],
+      [206, bytes],
+    ] as const) {
+      const { result } = await check(status, body);
+      expect(Result.isSuccess(result) && result.success._tag).toBe("NotYet");
+    }
+  });
+
+  test("keeps waiting while the registry has no integrity or the lookup times out", async () => {
+    for (const answer of [found(JSON.stringify({ tarball: served.url.origin })), NOT_FOUND, TIMED_OUT]) {
+      const { result } = await withNpm(answer, (npm) => npm.availability({ spec, registry }, { kind: "base", maybeExpectedIntegrity: Option.none() }));
+      expect(Result.isSuccess(result) && result.success._tag).toBe("NotYet");
+    }
+  });
+
+  test("fails when a complete response has different bytes", async () => {
+    const { result } = await check(200, "another tarball");
+    expect(Result.isFailure(result) && result.failure).toContain("does not match its registry integrity");
+  });
+
+  test("fails when the registry lists a different build", async () => {
+    const { result } = await check(200, bytes, Option.some("sha512-other"));
+    expect(Result.isFailure(result) && result.failure).toContain("different bytes");
+  });
+});
+
 describe("versionExists", () => {
   const versionExists = (answer: ProcessResult) => withNpm(answer, (npm) => npm.versionExists({ spec: SPEC, registry: Option.none() }));
 

@@ -16,8 +16,7 @@ import { baseDistTag, baseVersion, baseVersionOf, platformDistTag, platformVersi
 import { downloadTimesSummary, platformDownloadedLine, publishedBaseLine, publishingLine, type PlatformDownloadTime } from "./download-times";
 
 /**
- * How long a release waits for the registry to serve its platform packages before publishing the base
- * package, and how often it checks.
+ * How long a release waits for the registry to serve each stage of the release, and how often it checks.
  */
 const PLATFORM_PACKAGES_TIMEOUT_SECONDS = 900;
 const PLATFORM_PACKAGES_CHECK_SECONDS = 10;
@@ -59,7 +58,9 @@ export class DeployerImpl
     const stampedBase = baseVersion(version, prereleaseOf(environment, sourceCommitSha));
     const maybeRegistry = yield* this.readPublishRegistry(resolve(outDir, BASE_PACKAGE_DIR));
     yield* Effect.log(`Planning ${environment}: the base package's version there is ${stampedBase}`);
-    return yield* this.dependencies.Npm.planRelease({ name, version: stampedBase, registry: maybeRegistry, isPrivate });
+    const plan = yield* this.dependencies.Npm.planRelease({ name, version: stampedBase, registry: maybeRegistry, isPrivate });
+    if (!plan.deploy && !isPrivate) yield* this.waitForBase(`${name}@${stampedBase}`, maybeRegistry);
+    return plan;
   }
 
   *deploy({ environment, sourceCommitSha, maybeJobSummaryPath, maybeRepository }: DeployInput): EffectGen<void, string> {
@@ -136,8 +137,8 @@ export class DeployerImpl
    * downloads. Packing has no such ordering, so all of it happens at once.
    *
    * A release can be run again after an earlier run of it stopped partway (cancelled by a newer push, or
-   * failed): the base package already listed means that run finished, and platform packages already listed
-   * are skipped when they hold this build's bytes (see `platformPackagesToPublish`).
+   * failed). A listed version cannot be replaced. Check that its tarball downloads before treating the
+   * release as complete, and skip platform packages with this build's bytes (see `platformPackagesToPublish`).
    */
   private *publishRelease(input: {
     readonly build: StampedBuild;
@@ -152,12 +153,6 @@ export class DeployerImpl
     const baseDir = resolve(outDir, BASE_PACKAGE_DIR);
     const maybeRegistry = yield* this.readPublishRegistry(baseDir);
     const registryName = Option.getOrElse(maybeRegistry, () => "npm's registry");
-
-    // `plan` asked the same question when the build ran; an earlier run of this release may have finished since.
-    if (yield* this.dependencies.Npm.versionExists({ spec: `${name}@${stampedBase}`, registry: maybeRegistry })) {
-      yield* Effect.log(`${name}@${stampedBase} is already on ${registryName}, so an earlier run released it and there is nothing to publish`);
-      return;
-    }
 
     yield* this.updateManifest(baseDir, {
       version: stampedBase,
@@ -186,6 +181,13 @@ export class DeployerImpl
         { concurrency: "unbounded" },
       ),
     );
+
+    // `plan` asked the same question when the build ran; an earlier run of this release may have finished since.
+    if (yield* this.dependencies.Npm.versionExists({ spec: `${name}@${stampedBase}`, registry: maybeRegistry })) {
+      yield* this.waitForBase(`${name}@${stampedBase}`, maybeRegistry, Option.some(packed.baseTarball.integrity));
+      yield* Effect.log(`${name}@${stampedBase} is already on ${registryName}, so an earlier run released it and there is nothing to publish`);
+      return;
+    }
 
     const unpublished = yield* this.platformPackagesToPublish({ name, registry: maybeRegistry, platformPackages: packed.platformPackages });
 
@@ -227,6 +229,7 @@ export class DeployerImpl
 
     yield* Effect.log("Publishing base package");
     yield* this.publishOne(BASE_PACKAGE_DIR, packed.baseTarball.path, baseTag);
+    yield* this.waitForBase(`${name}@${stampedBase}`, maybeRegistry, Option.some(packed.baseTarball.integrity));
     yield* Effect.log(`Published ${unpublished.length + 1} packages`);
   }
 
@@ -355,6 +358,21 @@ export class DeployerImpl
       yield* Effect.log(`  Still waiting after ${waitedSeconds}s for ${missing}`);
       yield* Effect.sleep(`${PLATFORM_PACKAGES_CHECK_SECONDS} seconds`);
       pending = stillPending.map(({ platformPackage }) => platformPackage);
+    }
+  }
+
+  /** A listed version cannot be published again, even while its tarball is still propagating. */
+  private *waitForBase(spec: string, registry: Option.Option<string>, maybeExpectedIntegrity: Option.Option<string> = Option.none()): EffectGen<void, string> {
+    const startedAt = yield* Clock.currentTimeMillis;
+    while (true) {
+      const availability = yield* this.dependencies.Npm.availability({ spec, registry }, { kind: "base", maybeExpectedIntegrity });
+      if (availability._tag === "Downloadable") return;
+      const elapsedMs = Number(yield* Clock.currentTimeMillis) - Number(startedAt);
+      if (elapsedMs + PLATFORM_PACKAGES_CHECK_SECONDS * 1_000 > PLATFORM_PACKAGES_TIMEOUT_SECONDS * 1_000) {
+        return yield* Effect.fail(`The registry accepted ${spec} but its base tarball is still unavailable. Retry this release without changing its version.`);
+      }
+      yield* Effect.log(`Waiting for the registry to serve the base package ${spec}.`);
+      yield* Effect.sleep(`${PLATFORM_PACKAGES_CHECK_SECONDS} seconds`);
     }
   }
 

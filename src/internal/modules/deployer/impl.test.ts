@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -9,7 +10,7 @@ import { TestClock } from "effect/testing";
 import { effunct } from "effective-modules";
 import { libraryModules } from "../index";
 import { NpmImpl } from "../npm/impl";
-import { Availability, type PlanReleaseInput, type SetupPackageRegistryInput } from "../npm/interface";
+import { Availability, type PlanReleaseInput, type SetupPackageRegistryInput, type TarballProbe } from "../npm/interface";
 import { OSPlatformImpl } from "../os-platform/impl";
 import type { SpawnProcessInput } from "../os-platform/interface";
 import { DeployerImpl } from "./impl";
@@ -29,6 +30,8 @@ interface Release {
    * How many checks of each platform package find it not yet downloadable; a platform left out never downloads.
    */
   readonly downloadableAfter: Readonly<Record<string, number>>;
+  /** How many probes find the published base package unavailable. */
+  readonly baseDownloadableAfter: number;
   /** The fields the built base package's manifest has beside its name and version. */
   readonly manifestFields: object;
   /** The fake registry, spec (`<name>@<version>`) to integrity, to share it with an earlier run; publishing adds to it. */
@@ -47,6 +50,7 @@ interface Release {
 const AT_ONCE = { "darwin-arm64": 0, "linux-x64": 0 };
 const built = (): Release => ({
   downloadableAfter: AT_ONCE,
+  baseDownloadableAfter: 0,
   manifestFields: {},
   registry: new Map(),
   build: "a",
@@ -129,13 +133,18 @@ function release(input: Release) {
         ? { deploy: false as const }
         : { deploy: true as const, url: `https://www.npmjs.com/package/${name}/v/${version}` };
     },
-    *availability({ spec, registry }: { spec: string; registry: Option.Option<string> }) {
+    *availability({ spec, registry }: { spec: string; registry: Option.Option<string> }, probe: TarballProbe = { kind: "platform" }) {
+      if (probe.kind === "base" && Option.exists(probe.maybeExpectedIntegrity, (expected) => listed.get(spec) !== expected)) {
+        return yield* Effect.fail(`The registry lists different bytes for ${spec} than this release packed.`);
+      }
       registries.push(registry);
       const count = Option.getOrElse(Option.fromUndefinedOr(checks.get(spec)), () => 0) + 1;
       checks.set(spec, count);
       events.push(`check ${spec}`);
-      const maybeAfter = Record.findFirst(input.downloadableAfter, (_after, platform) => spec.endsWith(platform));
-      return Option.exists(maybeAfter, ([, after]) => count > after)
+      const available = PLATFORMS.some((platform) => spec.endsWith(`-${platform}`))
+        ? Option.exists(Record.findFirst(input.downloadableAfter, (_after, platform) => spec.endsWith(platform)), ([, after]) => count > after)
+        : count > input.baseDownloadableAfter;
+      return available
         ? Availability.Downloadable({ tarballUrl: `https://registry.example/${spec}.tgz` })
         : Availability.NotYet({ reason: "the registry does not list it yet" });
     },
@@ -210,12 +219,32 @@ describe("publishing a release", () => {
       `check ${PKG}@1.0.0-latest-linux-x64`,
       `check ${PKG}@1.0.0-latest-linux-x64`,
       "publish base",
+      `check ${PKG}@1.0.0`,
     ]);
     expect(logs).toContain(
       "Waiting for npm's registry to serve all 2 platform packages before publishing the base package (checking every 10 seconds, for up to 15 minutes)",
     );
     expect(logs).toContain(`  Still waiting after 0s for linux-x64 (${PKG}@1.0.0-latest-linux-x64): the registry does not list it yet`);
     expect(logs).toContain(`  - linux-x64 downloads after 20s: https://registry.example/${PKG}@1.0.0-latest-linux-x64.tgz`);
+  });
+
+  test("waits for the exact base tarball after npm accepts it", async () => {
+    const fixture = release({ ...built(), baseDownloadableAfter: 2 });
+    const { result } = await deploy(fixture);
+    expect(Result.isSuccess(result)).toBe(true);
+    const check = `check ${PKG}@1.0.0`;
+    expect(fixture.events.slice(-4)).toEqual(["publish base", check, check, check]);
+  });
+
+  test("a delayed base times out without reporting success and a retry only checks availability", async () => {
+    const registry = new Map<string, string>();
+    const first = release({ ...built(), registry, baseDownloadableAfter: Number.POSITIVE_INFINITY });
+    const { result, logs } = await deploy(first);
+    expect(Result.isFailure(result) && result.failure).toContain(`${PKG}@1.0.0 but its base tarball is still unavailable`);
+    expect(logs).not.toContain("Published 3 packages");
+    const retry = release({ ...built(), registry, baseDownloadableAfter: 1 });
+    expect(Result.isSuccess((await deploy(retry)).result)).toBe(true);
+    expect(retry.events).toEqual([`check ${PKG}@1.0.0`, `check ${PKG}@1.0.0`]);
   });
 
   test("leaves the base package unpublished when a platform package never downloads", async () => {
@@ -289,7 +318,7 @@ describe("publishing a release", () => {
     const fixture = release({ ...built(), manifestFields: { publishConfig: { registry: "https://registry.example/" } } });
     const { result, logs } = await deploy(fixture);
     expect(Result.isSuccess(result)).toBe(true);
-    expect(fixture.registries).toEqual([Option.some("https://registry.example/"), Option.some("https://registry.example/")]);
+    expect(fixture.registries).toEqual(Array.from({ length: 3 }, () => Option.some("https://registry.example/")));
     expect(logs).toContain(
       "Waiting for https://registry.example/ to serve all 2 platform packages before publishing the base package (checking every 10 seconds, for up to 15 minutes)",
     );
@@ -313,6 +342,7 @@ describe("running a release again after an earlier run stopped partway", () => {
       `check ${PKG}@1.0.0-latest-darwin-arm64`,
       `check ${PKG}@1.0.0-latest-linux-x64`,
       "publish base",
+      `check ${PKG}@1.0.0`,
     ]);
     expect(logs).toContain("  - darwin-arm64 is already on npm's registry with this build's contents, so it is not published again");
     expect(logs).toContain("Published 2 packages");
@@ -345,11 +375,18 @@ describe("running a release again after an earlier run stopped partway", () => {
     );
   });
 
-  test("publishes nothing when the base package is already listed, since an earlier run finished the release", async () => {
+  test("rejects a listed base package from a different build before any publish or registry setup", async () => {
     const fixture = release({ ...built(), registry: registryListing(`${PKG}@1.0.0`) });
+    const { result } = await deploy(fixture);
+    expect(result).toEqual(Result.fail(`The registry lists different bytes for ${PKG}@1.0.0 than this release packed.`));
+    expect(fixture.events).toEqual([]);
+  });
+
+  test("checks a listed base package without publishing it again", async () => {
+    const fixture = release({ ...built(), registry: new Map([[`${PKG}@1.0.0`, "sha512-a-base"]]) });
     const { result, logs } = await deploy(fixture);
     expect(Result.isSuccess(result)).toBe(true);
-    expect(fixture.events).toEqual([]);
+    expect(fixture.events).toEqual([`check ${PKG}@1.0.0`]);
     expect(logs).toContain(`${PKG}@1.0.0 is already on npm's registry, so an earlier run released it and there is nothing to publish`);
   });
 });
@@ -376,7 +413,7 @@ describe("planning a release", () => {
   test("asks npm about the base package at this environment's version, and returns its answer", async () => {
     const fixture = release({ ...built(), registry: registryListing(`${PKG}@1.0.0`) });
     expect(await plan(fixture, "latest")).toEqual({ deploy: false });
-    expect(fixture.events).toEqual([`planRelease ${PKG}@1.0.0`]);
+    expect(fixture.events).toEqual([`planRelease ${PKG}@1.0.0`, `check ${PKG}@1.0.0`]);
   });
 
   test.each([
@@ -679,7 +716,9 @@ describe("npm trusted publishing setup during deploy", () => {
     write("base", { name: PKG, version: "1.0.0-local" });
     for (const platform of PLATFORMS) write(platform, { name: `${PKG}-${platform}`, version: `1.0.0-local-${platform}` });
 
-    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("", { status: 200 }) });
+    const bytes = "base package contents";
+    const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(bytes, { status: 200 }) });
     const commands: Array<{ readonly command: string; readonly args: ReadonlyArray<string> }> = [];
     const logs: Array<string> = [];
     const capture = Logger.make(({ logLevel, message }) => {
@@ -703,11 +742,12 @@ describe("npm trusted publishing setup during deploy", () => {
         if (isNpmSubcommand(args, "pack")) {
           const packageDir = Option.getOrThrow(Arr.get(args, 2));
           const label = basename(packageDir);
-          return { exitCode: 0, stdout: JSON.stringify([{ filename: `${label}.tgz`, integrity: `sha512-${label}` }]), stderr: "" };
+          return { exitCode: 0, stdout: JSON.stringify([{ filename: `${label}.tgz`, integrity }]), stderr: "" };
         }
         if (isNpmSubcommand(args, "view")) {
           const field = Option.getOrThrow(Arr.get(args, 3));
           if (field === "name") return { exitCode: 0, stdout: JSON.stringify(PKG), stderr: "" };
+          if (field === "dist") return { exitCode: 0, stdout: JSON.stringify({ tarball: `${server.url.origin}/base.tgz`, integrity }), stderr: "" };
           if (field === "dist.tarball") return { exitCode: 0, stdout: JSON.stringify(`${server.url.origin}/pkg.tgz`), stderr: "" };
           return { exitCode: 1, stdout: "", stderr: "npm error code E404" };
         }

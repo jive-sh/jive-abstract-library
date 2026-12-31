@@ -1,15 +1,20 @@
-import { Effect, Layer, pipe } from "effect";
+import { Effect, Layer, Option, Schema, pipe } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { FetchHttpClient } from "effect/http";
 import { effunct } from "effective-modules";
 import type { DeployPlan } from "./deploy-plan";
 import { resolve } from "node:path";
+import { environmentVariable } from "../common/environment";
 import { isPrivateManifest, privatePackageLine, readManifestFile, updateManifestFile } from "../common/manifest-file";
+import { DEPLOY_ENVIRONMENT_ENV_VAR_NAME } from "../common/pipeline-context";
 import { libraryModules } from "../modules";
 import { NpmImpl } from "../modules/npm/impl";
 import type { PlanReleaseInput } from "../modules/npm/interface";
 import { OSPlatformImpl } from "../modules/os-platform/impl";
 import { baseDistTag, baseVersion, prereleaseOf } from "../modules/deployer/versions";
+import { isEnvironment, LOCAL_ENVIRONMENT } from "./manifest";
+
+const PackageName = Schema.Struct({ name: Schema.NonEmptyString });
 
 /**
  * Packaging and publishing for any package built by a Jive template, not just this one. A template
@@ -79,11 +84,23 @@ export function publishPackage(target: ReleaseTarget): Effect.Effect<void, strin
     effunct(function* () {
       const npm = yield* libraryModules.Npm;
       const manifestPath = resolve(target.packageDir, "package.json");
-      if (isPrivateManifest(yield* readManifestFile(manifestPath))) return yield* Effect.fail(privatePackageLine(`The package in ${target.packageDir}`));
+      const manifest = yield* readManifestFile(manifestPath);
+      if (isPrivateManifest(manifest)) return yield* Effect.fail(privatePackageLine(`The package in ${target.packageDir}`));
 
       yield* updateManifestFile(manifestPath, { version: target.version });
       yield* Effect.log(`Packing ${target.version}`);
       const tarball = yield* npm.pack(target.packageDir, target.outDir);
+      const maybePackageName = Option.map(Schema.decodeUnknownOption(PackageName)(manifest), ({ name }) => name);
+      if (Option.isSome(maybePackageName)) {
+        const maybeEnvironment = yield* Effect.sync(() =>
+          Option.filter(environmentVariable(DEPLOY_ENVIRONMENT_ENV_VAR_NAME), (env) => !isEnvironment(env, LOCAL_ENVIRONMENT)),
+        );
+        yield* npm.setupPackageRegistry({
+          packageName: maybePackageName.value,
+          maybeEnvironment,
+          maybeRepository: Option.none(),
+        });
+      }
       yield* Effect.log(`Publishing ${target.version} under ${target.distTag}`);
       yield* npm.publish({ tarballPath: tarball.path, tag: target.distTag });
       yield* Effect.log(`Published ${target.version}`);

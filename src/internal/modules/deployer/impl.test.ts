@@ -2,13 +2,14 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { Clock, Effect, Layer, Logger, Option, Record, Result, Schema, pipe } from "effect";
+import { Array as Arr, Clock, Effect, Layer, Logger, Option, Record, Result, Schema, pipe } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
+import { FetchHttpClient } from "effect/http";
 import { TestClock } from "effect/testing";
 import { effunct } from "effective-modules";
 import { libraryModules } from "../index";
 import { NpmImpl } from "../npm/impl";
-import { Availability, type PlanReleaseInput } from "../npm/interface";
+import { Availability, type PlanReleaseInput, type SetupPackageRegistryInput } from "../npm/interface";
 import { OSPlatformImpl } from "../os-platform/impl";
 import type { SpawnProcessInput } from "../os-platform/interface";
 import { DeployerImpl } from "./impl";
@@ -73,6 +74,7 @@ function release(input: Release) {
   for (const platform of PLATFORMS) write(platform, { name: `${PKG}-${platform}`, version: `1.0.0-local-${platform}` });
 
   const events: string[] = [];
+  const setupCalls: SetupPackageRegistryInput[] = [];
   const publishOrder: string[] = [];
   let inFlightPublishes = 0;
   let maxInFlightPublishes = 0;
@@ -91,6 +93,10 @@ function release(input: Release) {
       const tarball = { path: `${packageDir}.tgz`, integrity: `sha512-${input.build}-${label}` };
       packed.set(tarball.path, { spec: `${name}@${version}`, integrity: tarball.integrity });
       return tarball;
+    },
+    *setupPackageRegistry(setup: SetupPackageRegistryInput) {
+      setupCalls.push(setup);
+      events.push(`setup ${setup.packageName}`);
     },
     *publish({ tarballPath }: { tarballPath: string }) {
       const label = basename(tarballPath, ".tgz");
@@ -142,6 +148,7 @@ function release(input: Release) {
   return {
     dir,
     events,
+    setupCalls,
     publishOrder,
     maxInFlightPublishes: () => maxInFlightPublishes,
     registries,
@@ -174,6 +181,7 @@ async function deploy(fixture: ReturnType<typeof release>, writeJobSummary = fal
                 environment: "latest",
                 sourceCommitSha: "abcdef1234",
                 maybeJobSummaryPath: writeJobSummary ? Option.some(jobSummaryPath) : Option.none(),
+                maybeRepository: Option.some({ owner: "test-org", name: "demo" }),
               });
             })(),
           ),
@@ -194,6 +202,7 @@ describe("publishing a release", () => {
     const { result, logs } = await deploy(fixture, true);
     expect(Result.isSuccess(result)).toBe(true);
     expect(fixture.events).toEqual([
+      `setup ${PKG}`,
       "publish darwin-arm64",
       "publish linux-x64",
       `check ${PKG}@1.0.0-latest-darwin-arm64`,
@@ -298,7 +307,13 @@ describe("running a release again after an earlier run stopped partway", () => {
     const rerun = release({ ...built(), registry });
     const { result, logs } = await deploy(rerun);
     expect(Result.isSuccess(result)).toBe(true);
-    expect(rerun.events).toEqual(["publish linux-x64", `check ${PKG}@1.0.0-latest-darwin-arm64`, `check ${PKG}@1.0.0-latest-linux-x64`, "publish base"]);
+    expect(rerun.events).toEqual([
+      `setup ${PKG}`,
+      "publish linux-x64",
+      `check ${PKG}@1.0.0-latest-darwin-arm64`,
+      `check ${PKG}@1.0.0-latest-linux-x64`,
+      "publish base",
+    ]);
     expect(logs).toContain("  - darwin-arm64 is already on npm's registry with this build's contents, so it is not published again");
     expect(logs).toContain("Published 2 packages");
     expect([...registry.keys()].sort()).toEqual([`${PKG}@1.0.0`, `${PKG}@1.0.0-latest-darwin-arm64`, `${PKG}@1.0.0-latest-linux-x64`]);
@@ -593,3 +608,251 @@ test.skipIf(process.platform === "win32")(
     expect(statSync(linuxBin).mode & 0o777).toBe(0o755);
   },
 );
+
+describe("npm trusted publishing setup during deploy", () => {
+  const ENV_KEYS = [
+    "CI",
+    "GITHUB_ACTIONS",
+    "JIVE_ORGANIZATION",
+    "GITHUB_REPOSITORY_OWNER",
+    "GITHUB_REPOSITORY",
+    "GITHUB_WORKFLOW_REF",
+    "JIVE_PIPELINE_CONTEXT",
+    "JIVE_DEPLOY_ENVIRONMENT",
+    "NPM_TOKEN",
+    "GITHUB_TOKEN",
+    "ACTIONS_ID_TOKEN_REQUEST_URL",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+  ] as const;
+
+  const setEnv = (name: string, maybeValue: Option.Option<string>) =>
+    Option.match(maybeValue, {
+      onNone: () => {
+        delete process.env[name];
+      },
+      onSome: (value) => {
+        process.env[name] = value;
+      },
+    });
+
+  async function withIsolatedEnv<A>(overrides: Readonly<Record<string, string>>, body: () => Promise<A>): Promise<A> {
+    const saved = ENV_KEYS.map((key) => [key, Option.fromUndefinedOr(process.env[key])] as const);
+    try {
+      for (const key of ENV_KEYS) delete process.env[key];
+      for (const [key, value] of Object.entries(overrides)) process.env[key] = value;
+      return await body();
+    } finally {
+      for (const [key, maybePrev] of saved) setEnv(key, maybePrev);
+    }
+  }
+
+  test("calls setupPackageRegistry once per unique package name before any publish", async () => {
+    const fixture = release(built());
+    const { result } = await deploy(fixture);
+    expect(Result.isSuccess(result)).toBe(true);
+    expect(fixture.setupCalls).toEqual([
+      {
+        packageName: PKG,
+        maybeEnvironment: Option.some("latest"),
+        maybeRepository: Option.some({ owner: "test-org", name: "demo" }),
+      },
+    ]);
+    const setupIndex = fixture.events.indexOf(`setup ${PKG}`);
+    const firstPublishIndex = fixture.events.findIndex((event) => event.startsWith("publish "));
+    expect(setupIndex).toBe(0);
+    expect(firstPublishIndex).toBeGreaterThan(setupIndex);
+  });
+
+  const isNpmSubcommand = (args: ReadonlyArray<string>, subcommand: string): boolean => Option.contains(Arr.get(args, 1), subcommand);
+
+  async function runEndToEndDeploy(options: {
+    readonly env: Readonly<Record<string, string>>;
+    readonly maybeRepository: Option.Option<{ readonly owner: string; readonly name: string }>;
+    readonly maybeJiveBin: Option.Option<string>;
+    readonly setupOutcome: Result.Result<{ readonly exitCode: number; readonly stderr: string }, string>;
+  }) {
+    const dir = mkdtempSync(join(scratch, "e2e-setup-"));
+    const write = (folder: string, manifest: object) => {
+      mkdirSync(join(dir, "dist", folder), { recursive: true });
+      writeFileSync(join(dir, "dist", folder, "package.json"), JSON.stringify(manifest));
+    };
+    write("base", { name: PKG, version: "1.0.0-local" });
+    for (const platform of PLATFORMS) write(platform, { name: `${PKG}-${platform}`, version: `1.0.0-local-${platform}` });
+
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("", { status: 200 }) });
+    const commands: Array<{ readonly command: string; readonly args: ReadonlyArray<string> }> = [];
+    const logs: Array<string> = [];
+    const capture = Logger.make(({ logLevel, message }) => {
+      logs.push(`${logLevel}: ${Array.isArray(message) ? message.join(" ") : String(message)}`);
+    });
+
+    const osPlatform = OSPlatformImpl.mockLayer({
+      *getCurrentDirectory() {
+        return dir;
+      },
+      *findExecutable() {
+        return options.maybeJiveBin;
+      },
+      *spawnProcess({ command, args }: SpawnProcessInput) {
+        commands.push({ command, args });
+        if (args.includes("package-registry.package")) {
+          if (Result.isFailure(options.setupOutcome)) return yield* Effect.fail(options.setupOutcome.failure);
+          return { exitCode: options.setupOutcome.success.exitCode, stdout: "", stderr: options.setupOutcome.success.stderr };
+        }
+        if (isNpmSubcommand(args, "--version")) return { exitCode: 0, stdout: "11.5.1\n", stderr: "" };
+        if (isNpmSubcommand(args, "pack")) {
+          const packageDir = Option.getOrThrow(Arr.get(args, 2));
+          const label = basename(packageDir);
+          return { exitCode: 0, stdout: JSON.stringify([{ filename: `${label}.tgz`, integrity: `sha512-${label}` }]), stderr: "" };
+        }
+        if (isNpmSubcommand(args, "view")) {
+          const field = Option.getOrThrow(Arr.get(args, 3));
+          if (field === "name") return { exitCode: 0, stdout: JSON.stringify(PKG), stderr: "" };
+          if (field === "dist.tarball") return { exitCode: 0, stdout: JSON.stringify(`${server.url.origin}/pkg.tgz`), stderr: "" };
+          return { exitCode: 1, stdout: "", stderr: "npm error code E404" };
+        }
+        if (isNpmSubcommand(args, "publish")) return { exitCode: 0, stdout: "", stderr: "" };
+        return yield* Effect.fail(`Unexpected spawn: ${command} ${args.join(" ")}`);
+      },
+    });
+
+    const layer = pipe(
+      DeployerImpl.Layer,
+      Layer.provideMerge(NpmImpl.Layer),
+      Layer.provideMerge(osPlatform),
+      Layer.provideMerge(BunFileSystem.layer),
+      Layer.provideMerge(FetchHttpClient.layer),
+    );
+
+    try {
+      const result = await withIsolatedEnv(options.env, () =>
+        Effect.runPromise(
+          pipe(
+            Effect.gen(function* () {
+              const testClock = yield* TestClock.make();
+              return yield* pipe(
+                Effect.result(
+                  effunct(function* () {
+                    yield* (yield* libraryModules.Deployer).deploy({
+                      environment: "latest",
+                      sourceCommitSha: "abcdef1234",
+                      maybeJobSummaryPath: Option.none(),
+                      maybeRepository: options.maybeRepository,
+                    });
+                  })(),
+                ),
+                Effect.provideService(Clock.Clock, { ...testClock, sleep: testClock.adjust }),
+              );
+            }),
+            Effect.scoped,
+            Effect.provide(layer),
+            Effect.provide(Logger.layer([capture])),
+          ),
+        ),
+      );
+      return { result, commands, logs };
+    } finally {
+      server.stop(true);
+    }
+  }
+
+  test("invokes jive org <org> on package-registry.package setup once before npm publish and succeeds", async () => {
+    const { result, commands } = await runEndToEndDeploy({
+      env: {
+        GITHUB_ACTIONS: "true",
+        JIVE_ORGANIZATION: "jive-sh",
+        GITHUB_REPOSITORY: "jive-sh/demo",
+        GITHUB_WORKFLOW_REF: "jive-sh/demo/.github/workflows/pipeline.yml@refs/heads/main",
+      },
+      maybeRepository: Option.some({ owner: "jive-sh", name: "demo" }),
+      maybeJiveBin: Option.some("/usr/local/bin/jive"),
+      setupOutcome: Result.succeed({ exitCode: 0, stderr: "" }),
+    });
+
+    expect(Result.isSuccess(result)).toBe(true);
+    const setupCalls = commands.filter(({ args }) => args.includes("package-registry.package"));
+    const publishCalls = commands.filter(({ args }) => isNpmSubcommand(args, "publish"));
+    expect(setupCalls).toEqual([
+      {
+        command: "/usr/local/bin/jive",
+        args: [
+          "org",
+          "jive-sh",
+          "on",
+          "package-registry.package",
+          "setup",
+          "--id",
+          PKG,
+          "--repository",
+          "jive-sh/demo",
+          "--workflowFile",
+          "pipeline.yml",
+          "--environment",
+          "latest",
+        ],
+      },
+    ]);
+    expect(publishCalls).toHaveLength(3);
+    const setupIndex = commands.findIndex(({ args }) => args.includes("package-registry.package"));
+    const firstPublishIndex = commands.findIndex(({ args }) => isNpmSubcommand(args, "publish"));
+    expect(setupIndex).toBeGreaterThanOrEqual(0);
+    expect(firstPublishIndex).toBeGreaterThan(setupIndex);
+  });
+
+  test("fails open on setup refusal or unavailable jive, logs a concise warning, and still runs npm publish", async () => {
+    const refused = await runEndToEndDeploy({
+      env: {
+        CI: "true",
+        JIVE_ORGANIZATION: "jive-sh",
+        GITHUB_REPOSITORY: "jive-sh/demo",
+        NPM_TOKEN: "npm_secretshouldnotleak",
+      },
+      maybeRepository: Option.some({ owner: "jive-sh", name: "demo" }),
+      maybeJiveBin: Option.some("/usr/local/bin/jive"),
+      setupOutcome: Result.succeed({ exitCode: 1, stderr: "npm connector is not bound (token npm_secretshouldnotleak)" }),
+    });
+
+    expect(Result.isSuccess(refused.result)).toBe(true);
+    expect(refused.commands.filter(({ args }) => isNpmSubcommand(args, "publish"))).toHaveLength(3);
+    const refusedWarnings = refused.logs.filter((line) => line.startsWith("Warn: Skipping npm trusted publishing setup"));
+    expect(refusedWarnings).toHaveLength(1);
+    expect(Option.getOrThrow(Arr.head(refusedWarnings))).not.toContain("npm_secretshouldnotleak");
+
+    const unavailable = await runEndToEndDeploy({
+      env: {
+        CI: "true",
+        JIVE_ORGANIZATION: "jive-sh",
+        GITHUB_REPOSITORY: "jive-sh/demo",
+      },
+      maybeRepository: Option.some({ owner: "jive-sh", name: "demo" }),
+      maybeJiveBin: Option.none(),
+      setupOutcome: Result.fail("Failed to run bunx: ENOENT"),
+    });
+
+    expect(Result.isSuccess(unavailable.result)).toBe(true);
+    expect(unavailable.commands.filter(({ args }) => isNpmSubcommand(args, "publish"))).toHaveLength(3);
+    expect(unavailable.logs).toContain(`Warn: Skipping npm trusted publishing setup for ${PKG}: Failed to run bunx: ENOENT`);
+  });
+
+  test("skips package-registry setup cleanly when org/repo CI context is absent and still runs npm publish", async () => {
+    const outsideCi = await runEndToEndDeploy({
+      env: {},
+      maybeRepository: Option.none(),
+      maybeJiveBin: Option.some("/usr/local/bin/jive"),
+      setupOutcome: Result.succeed({ exitCode: 0, stderr: "" }),
+    });
+    expect(Result.isSuccess(outsideCi.result)).toBe(true);
+    expect(outsideCi.commands.filter(({ args }) => args.includes("package-registry.package"))).toEqual([]);
+    expect(outsideCi.commands.filter(({ args }) => isNpmSubcommand(args, "publish"))).toHaveLength(3);
+
+    const missingContextInCi = await runEndToEndDeploy({
+      env: { CI: "true" },
+      maybeRepository: Option.none(),
+      maybeJiveBin: Option.some("/usr/local/bin/jive"),
+      setupOutcome: Result.succeed({ exitCode: 0, stderr: "" }),
+    });
+    expect(Result.isSuccess(missingContextInCi.result)).toBe(true);
+    expect(missingContextInCi.commands.filter(({ args }) => args.includes("package-registry.package"))).toEqual([]);
+    expect(missingContextInCi.commands.filter(({ args }) => isNpmSubcommand(args, "publish"))).toHaveLength(3);
+  });
+});

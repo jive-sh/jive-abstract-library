@@ -1,5 +1,6 @@
 import type { Option } from "effect";
 import type { EffectGen } from "effective-modules";
+import type { Repository } from "../../common/pipeline-context";
 import type { DeployPlan } from "../../public/deploy-plan";
 
 export interface DeployInput {
@@ -12,6 +13,8 @@ export interface DeployInput {
    * release appends its platform packages' download times to it; outside CI there is none.
    */
   readonly maybeJobSummaryPath: Option.Option<string>;
+  /** Repository `{ owner, name }` from `JIVE_PIPELINE_CONTEXT`, used when setting up npm trusted publishing. */
+  readonly maybeRepository: Option.Option<Repository>;
 }
 
 export interface PlanInput {

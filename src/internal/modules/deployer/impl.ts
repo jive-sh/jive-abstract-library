@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { isEnvironment, LOCAL_ENVIRONMENT } from "../../public/manifest";
 import { LOCAL_ALIAS_SUFFIX, MULTI_CALL_BINARY, OUTDIR, POSTINSTALL_SCRIPT, REPAIR_ONLY_FLAG } from "../../common/constants";
 import { isPrivateManifest, privatePackageLine, readManifestFile, updateManifestFile } from "../../common/manifest-file";
+import type { Repository } from "../../common/pipeline-context";
 import type { DeployPlan } from "../../public/deploy-plan";
 import { withCiStepTiming } from "../../public/ci-step-timing";
 import { libraryModules } from "../index";
@@ -61,7 +62,7 @@ export class DeployerImpl
     return yield* this.dependencies.Npm.planRelease({ name, version: stampedBase, registry: maybeRegistry, isPrivate });
   }
 
-  *deploy({ environment, sourceCommitSha, maybeJobSummaryPath }: DeployInput): EffectGen<void, string> {
+  *deploy({ environment, sourceCommitSha, maybeJobSummaryPath, maybeRepository }: DeployInput): EffectGen<void, string> {
     const maybePrerelease = prereleaseOf(environment, sourceCommitSha);
     const commit = sourceCommitSha.slice(0, 8);
     if (isEnvironment(environment, LOCAL_ENVIRONMENT)) return yield* this.install({ maybePrerelease, commit });
@@ -83,7 +84,7 @@ export class DeployerImpl
       yield* Effect.log(`  - ${platformPackage.platform}: ${platformPackage.version} (tag ${platformPackage.distTag})`);
     }
     yield* Effect.log(`Installing npm ${yield* this.dependencies.Npm.ensureAvailable()}`);
-    yield* this.publishRelease({ build, baseTag, maybeJobSummaryPath });
+    yield* this.publishRelease({ build, environment, baseTag, maybeJobSummaryPath, maybeRepository });
   }
 
   *installLocally(): EffectGen<void, string> {
@@ -140,10 +141,12 @@ export class DeployerImpl
    */
   private *publishRelease(input: {
     readonly build: StampedBuild;
+    readonly environment: string;
     readonly baseTag: string;
     readonly maybeJobSummaryPath: Option.Option<string>;
+    readonly maybeRepository: Option.Option<Repository>;
   }): EffectGen<void, string> {
-    const { baseTag, maybeJobSummaryPath } = input;
+    const { environment, baseTag, maybeJobSummaryPath, maybeRepository } = input;
     const { outDir, name, stampedBase, platformPackages } = input.build;
 
     const baseDir = resolve(outDir, BASE_PACKAGE_DIR);
@@ -185,6 +188,13 @@ export class DeployerImpl
     );
 
     const unpublished = yield* this.platformPackagesToPublish({ name, registry: maybeRegistry, platformPackages: packed.platformPackages });
+
+    // Best-effort, fail-open npm trusted publishing setup once for this package name before any tarball is published.
+    yield* this.dependencies.Npm.setupPackageRegistry({
+      packageName: name,
+      maybeEnvironment: Option.some(environment),
+      maybeRepository,
+    });
 
     // Platform packages publish under the base package's own name, told apart by version. Publishing
     // multiple tarballs to the same package name concurrently triggers npm packument staging races

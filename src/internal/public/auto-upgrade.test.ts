@@ -42,21 +42,23 @@ const quoteSh = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
 type FakeInstall = ReturnType<typeof fakeInstall>;
 
 /**
- * A bun global install of `PKG` 1.0.0 in a throwaway directory, as `postinstall.cjs` leaves one: the command hard-linked
+ * A bun install of `PKG` 1.0.0 in a throwaway directory, as `postinstall.cjs` leaves one: the command hard-linked
  * to the platform package's program. A fake `bun` first on `searchPath` answers `info` with `tags.json`, and `add`
  * installs the version it names the same way, unless `add-fails` exists, when it prints to both streams and exits 1.
  * It appends each call to `calls` and records the install script's.
  */
-function fakeInstall(tags: Record<string, string>) {
+function fakeInstall(tags: Record<string, string>, scope: "local" | "global" = "global") {
   const root = mkdtempSync(join(scratch, "install-"));
-  const global = join(root, ".bun/install/global");
+  const global = join(root, scope === "global" ? ".bun/install/global" : "project");
   const packageDir = join(global, "node_modules", PKG);
   const platformDir = join(global, "node_modules", `${PKG}-${platform}`);
   const program = join(platformDir, "multi-call-binary");
   const commandPath = join(packageDir, "bin", "demo");
   mkdirSync(join(packageDir, "bin"), { recursive: true });
   mkdirSync(platformDir, { recursive: true });
-  writeFileSync(join(global, "package.json"), "{}");
+  const manifest = scope === "global" ? {} : { dependencies: { [PKG]: "1.0.0" } };
+  writeFileSync(join(global, "package.json"), JSON.stringify(manifest));
+  if (scope === "local") writeFileSync(join(global, "bun.lock"), "{}");
   writeFileSync(join(packageDir, "postinstall.cjs"), "");
   writeFileSync(join(platformDir, "package.json"), JSON.stringify({ name: `${PKG}-${platform}` }));
   writeFileSync(join(root, "tags.json"), JSON.stringify(tags));
@@ -426,15 +428,19 @@ function onlyUpgradeLogDirectory(install: FakeInstall): string {
  * Runs autoUpgrade in its own process, as a daemon would, until it exits, `done` holds or 20 seconds pass; its exit code
  * is none when it had to be stopped.
  */
-async function runAutoUpgrade(install: FakeInstall, done: () => boolean): Promise<{ output: string; maybeExitCode: Option.Option<number> }> {
+async function runAutoUpgrade(
+  install: FakeInstall,
+  done: () => boolean,
+  entry: "autoUpgrade" | "autoUpgradeGlobal" = "autoUpgrade",
+): Promise<{ output: string; maybeExitCode: Option.Option<number> }> {
   const library = resolve(import.meta.dir, "auto-upgrade.ts");
   const child = Bun.spawn(
     [
       process.execPath,
       "-e",
-      `import { autoUpgrade } from ${JSON.stringify(library)};
+      `import { ${entry} } from ${JSON.stringify(library)};
     import { Option } from ${JSON.stringify(Bun.resolveSync("effect", import.meta.dir))};
-    autoUpgrade({ packageName: ${JSON.stringify(PKG)}, maybeCommandPath: Option.some(${JSON.stringify(install.commandPath)}) });`,
+    ${entry}({ packageName: ${JSON.stringify(PKG)}, maybeCommandPath: Option.some(${JSON.stringify(install.commandPath)}) });`,
     ],
     {
       cwd: install.root,
@@ -457,6 +463,37 @@ async function runAutoUpgrade(install: FakeInstall, done: () => boolean): Promis
 }
 
 describe.skipIf(process.platform === "win32")("autoUpgrade, in its own process", () => {
+  test("autoUpgradeGlobal leaves a project's pinned dependency and lockfile alone", async () => {
+    const install = fakeInstall(published("1.0.1"), "local");
+    const { output } = await runAutoUpgrade(install, () => existsSync(join(install.root, "calls")), "autoUpgradeGlobal");
+    expect(output).toContain(`${install.packageDir} is not a direct global installation`);
+    expect(existsSync(join(install.root, "calls"))).toBe(false);
+    expect(readFileSync(join(install.global, "package.json"), "utf8")).toBe(JSON.stringify({ dependencies: { [PKG]: "1.0.0" } }));
+    expect(readFileSync(join(install.global, "bun.lock"), "utf8")).toBe("{}");
+  }, 30_000);
+
+  test("autoUpgradeGlobal leaves a checkout linked from the global package directory alone", async () => {
+    const install = fakeInstall(published("1.0.1"));
+    const checkout = join(install.root, "checkout");
+    renameSync(install.packageDir, checkout);
+    symlinkSync(checkout, install.packageDir);
+    const { output } = await runAutoUpgrade(install, () => existsSync(join(install.root, "calls")), "autoUpgradeGlobal");
+    expect(output).toContain(`${install.commandPath} is not inside an install of it`);
+    expect(existsSync(join(install.root, "calls"))).toBe(false);
+    expect(realpathSync(install.packageDir)).toBe(checkout);
+  }, 30_000);
+
+  test("autoUpgradeGlobal skips a nested dependency of another global package", async () => {
+    const install = fakeInstall(published("1.0.1"));
+    const nested = join(install.global, "node_modules/other/node_modules", PKG);
+    mkdirSync(join(nested, ".."), { recursive: true });
+    renameSync(install.packageDir, nested);
+    const commandPath = join(nested, "bin", "demo");
+    const { output } = await runAutoUpgrade({ ...install, commandPath }, () => existsSync(join(install.root, "calls")), "autoUpgradeGlobal");
+    expect(output).toContain(`${nested} is not a direct global installation`);
+    expect(existsSync(join(install.root, "calls"))).toBe(false);
+  }, 30_000);
+
   test("installs a newer version once this platform's build is out, with the manager that installed it", async () => {
     const install = fakeInstall(published("1.0.1"));
     const { output } = await runAutoUpgrade(install, () => existsSync(join(install.root, "install-script-ran")));
@@ -469,14 +506,16 @@ describe.skipIf(process.platform === "win32")("autoUpgrade, in its own process",
     );
   }, 30_000);
 
-  test("a daemon its service manager started exits for it to start the version it installed", async () => {
+  test("autoUpgradeGlobal installs one newer global version and exits so the service manager starts it", async () => {
     const install = fakeInstall(published("1.0.1"));
     mkdirSync(join(install.root, ".jive/daemons"), { recursive: true });
     writeFileSync(
       join(install.root, ".jive/daemons/jive-daemon.test.demo.demo.0000000000.json"),
       JSON.stringify(registration(install, realpathSync(process.execPath))),
     );
-    const { output, maybeExitCode } = await runAutoUpgrade(install, () => false);
+    const { output, maybeExitCode } = await runAutoUpgrade(install, () => false, "autoUpgradeGlobal");
+    expect(callsOf(install, "add")).toBe(1);
+    expect(readFileSync(install.commandPath, "utf8")).toBe("program 1.0.1\n");
     expect(maybeExitCode).toEqual(Option.some(RESTART_EXIT_CODE));
     expect(output).toContain(`Upgrading ${PKG} from 1.0.0 to 1.0.1 with bun`);
     expect(output).toContain(`${install.packageDir} now holds ${PKG} 1.0.1 in place of 1.0.0; exiting so the service manager starts this daemon on it`);

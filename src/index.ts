@@ -145,7 +145,7 @@ export {
 export { daemonStatuses, exitWhenUninstalled, repairDaemonRecords } from "./internal/public/daemon";
 
 export { upgrade, type UpgradeOptions } from "./internal/public/upgrade";
-export { autoUpgrade } from "./internal/public/auto-upgrade";
+export { autoUpgrade, autoUpgradeGlobal } from "./internal/public/auto-upgrade";
 
 export { DAEMON_ID_PREFIX } from "./internal/common/constants";
 export type { DaemonRegistration, DaemonStatus, DaemonUnitKind } from "./internal/modules/daemon/interface";

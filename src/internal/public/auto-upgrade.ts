@@ -8,6 +8,7 @@ import { libraryModules, type LibraryModules } from "../modules";
 import { DaemonImpl } from "../modules/daemon/impl";
 import type { DaemonRegistration } from "../modules/daemon/interface";
 import { platformDistTag, platformVersion } from "../modules/deployer/versions";
+import { isDirectGlobalInstall } from "../modules/installed-package/detect";
 import { InstallRun, type FileIdentity, type Install, type PlatformPackage } from "../modules/installed-package/interface";
 import { installedPackageLayer, ownSearchPath, type UpgradeOptions } from "./upgrade";
 
@@ -48,9 +49,20 @@ export const RESTART_EXIT_CODE = 75;
 const layer = pipe(DaemonImpl.Layer, Layer.provideMerge(installedPackageLayer)) satisfies Layer.Layer<never, unknown, never>;
 
 export function autoUpgrade(options: UpgradeOptions): void {
+  startAutoUpgrade(options, "any");
+}
+
+/** Update only direct global installations. Projects keep control of their own versions. */
+export function autoUpgradeGlobal(options: UpgradeOptions): void {
+  startAutoUpgrade(options, "global");
+}
+
+type InstallationPolicy = "any" | "global";
+
+function startAutoUpgrade(options: UpgradeOptions, policy: InstallationPolicy): void {
   Effect.runFork(
     pipe(
-      effunct(keepUpgraded)(options),
+      effunct(keepUpgraded)(options, policy),
       Effect.flatMap(
         Option.match({
           onNone: () => Effect.void,
@@ -121,13 +133,13 @@ const ProgramCheck = Data.taggedEnum<ProgramCheck>();
 type Requirements = LibraryModules.InstalledPackage | LibraryModules.Daemon | LibraryModules.OSPlatform;
 
 /** Checks every 5 minutes until this process must exit for the installed version to run, then returns the exit code. */
-export function* keepUpgraded(options: UpgradeOptions): EffectGen<Option.Option<number>, never, Requirements> {
+export function* keepUpgraded(options: UpgradeOptions, policy: InstallationPolicy = "any"): EffectGen<Option.Option<number>, never, Requirements> {
   const progress: Progress = { maybeLastReport: Option.none(), startedFrom: StartedFrom.Unread(), maybeRunning: Option.none() };
-  let found = yield* Effect.result(effunct(findTarget)(options));
+  let found = yield* Effect.result(effunct(findTarget)(options, policy));
   while (Result.isFailure(found)) {
     yield* reportTo(progress)(`Could not start keeping ${options.packageName} up to date: ${found.failure}; trying again every ${CHECK_INTERVAL}`);
     yield* Effect.sleep(CHECK_INTERVAL);
-    found = yield* Effect.result(effunct(findTarget)(options));
+    found = yield* Effect.result(effunct(findTarget)(options, policy));
   }
   if (Option.isNone(found.success)) return Option.none();
   const target = found.success.value;
@@ -139,7 +151,7 @@ export function* keepUpgraded(options: UpgradeOptions): EffectGen<Option.Option<
 }
 
 /** The install this process runs from, or none, having said why, when there is none to upgrade. */
-function* findTarget(options: UpgradeOptions): EffectGen<Option.Option<Target>, string, Requirements> {
+function* findTarget(options: UpgradeOptions, policy: InstallationPolicy): EffectGen<Option.Option<Target>, string, Requirements> {
   const { packageName } = options;
   const osPlatform = yield* libraryModules.OSPlatform;
   const installedPackage = yield* libraryModules.InstalledPackage;
@@ -154,6 +166,10 @@ function* findTarget(options: UpgradeOptions): EffectGen<Option.Option<Target>, 
     return Option.none();
   }
   const install = maybeInstall.value;
+  if (policy === "global" && !(yield* isDirectGlobalInstall(install, packageName))) {
+    yield* Effect.log(`Skipping automatic upgrades for ${packageName} because ${install.packageDir} is not a direct global installation`);
+    return Option.none();
+  }
   const maybePlatform = yield* installedPackage.platform({ packageName, install });
   if (Option.isNone(maybePlatform)) {
     yield* Effect.log(`Not upgrading ${packageName} automatically: none of its platform packages is installed with ${install.packageDir}`);

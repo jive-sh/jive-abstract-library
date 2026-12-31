@@ -728,23 +728,16 @@ describe("npm trusted publishing setup during deploy", () => {
       const result = await withIsolatedEnv(options.env, () =>
         Effect.runPromise(
           pipe(
-            Effect.gen(function* () {
-              const testClock = yield* TestClock.make();
-              return yield* pipe(
-                Effect.result(
-                  effunct(function* () {
-                    yield* (yield* libraryModules.Deployer).deploy({
-                      environment: "latest",
-                      sourceCommitSha: "abcdef1234",
-                      maybeJobSummaryPath: Option.none(),
-                      maybeRepository: options.maybeRepository,
-                    });
-                  })(),
-                ),
-                Effect.provideService(Clock.Clock, { ...testClock, sleep: testClock.adjust }),
-              );
-            }),
-            Effect.scoped,
+            Effect.result(
+              effunct(function* () {
+                yield* (yield* libraryModules.Deployer).deploy({
+                  environment: "latest",
+                  sourceCommitSha: "abcdef1234",
+                  maybeJobSummaryPath: Option.none(),
+                  maybeRepository: options.maybeRepository,
+                });
+              })(),
+            ),
             Effect.provide(layer),
             Effect.provide(Logger.layer([capture])),
           ),

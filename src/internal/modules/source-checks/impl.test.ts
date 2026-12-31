@@ -1,7 +1,20 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { Array as Arr, Effect, Option, Result, Schema, pipe } from "effect";
 import { effunct } from "effective-modules";
 import { name as LIBRARY, version as LIBRARY_VERSION } from "../../../../package.json";
@@ -14,7 +27,7 @@ import { platformBinaryFile } from "../builder/impl";
 import { BASE_PACKAGE_DIR, PLATFORMS } from "../builder/interface";
 import { OSPlatformImpl } from "../os-platform/impl";
 import type { SpawnProcessInput } from "../os-platform/interface";
-import { printFinding } from "./checks";
+import { CHANGE_HEADER, printFinding } from "./checks";
 import { ensureLintingBun, requireLintingBun, runBunTool } from "./shipped-bun";
 
 /**
@@ -139,7 +152,7 @@ function makePackage(files: Readonly<Record<string, string>>): string {
   // Forced, as a package that tracks a file its .gitignore lists did.
   const tracked = Object.keys(all).filter((path) => !path.startsWith("../") && !path.includes("node_modules/third-party/"));
   expect(run({ cmd: ["git", "init", "--quiet"], cwd: dir })).toMatchObject({ exitCode: 0 });
-  expect(run({ cmd: ["git", "add", "--force", ...tracked], cwd: dir })).toMatchObject({ exitCode: 0 });
+  expect(run({ cmd: ["git", "add", "--force", "--", ...tracked], cwd: dir })).toMatchObject({ exitCode: 0 });
   return dir;
 }
 
@@ -196,6 +209,8 @@ testBuilt(
     expect(output).toContain("No problems in 3 files");
     expect(output).not.toContain("own lint script");
     expect(output).not.toContain("own fmt script");
+    expect(output).not.toContain(CHANGE_HEADER);
+    expect(output).not.toContain("diff --git");
   },
   AUDIT_TIMEOUT_MS,
 );
@@ -1012,6 +1027,134 @@ testBuilt(
   AUDIT_TIMEOUT_MS,
 );
 
+/** A file of one line, before the format check and as `bun fmt` lays it out. */
+interface Reformatted {
+  readonly path: string;
+  readonly before: string;
+  readonly after: string;
+}
+
+/** Git's abbreviated id of a file's contents, as the index line of a patch names it. */
+const blobId = (text: string): string =>
+  new Bun.CryptoHasher("sha1")
+    .update(`blob ${new TextEncoder().encode(text).length}\0${text}`)
+    .digest("hex")
+    .slice(0, 7);
+
+/** The part of a patch for one such file, as git writes it: a name with a space ends its --- and +++ lines with a tab. */
+const filePatch = ({ path, before, after }: Reformatted): string => {
+  const end = path.includes(" ") ? "\t" : "";
+  const removed = before.endsWith("\n") ? [`-${before.slice(0, -1)}`] : [`-${before}`, "\\ No newline at end of file"];
+  return [
+    `diff --git a/${path} b/${path}`,
+    `index ${blobId(before)}..${blobId(after)} 100644`,
+    `--- a/${path}${end}`,
+    `+++ b/${path}${end}`,
+    "@@ -1 +1 @@",
+    ...removed,
+    `+${after.slice(0, -1)}`,
+    "",
+  ].join("\n");
+};
+
+/** The same package in a folder of a git repository, as a package of a workspace can be, rather than at its top. */
+function makeNestedPackage(files: Readonly<Record<string, string>>): string {
+  const dir = makePackage(files);
+  rmSync(join(dir, ".git"), { recursive: true });
+  expect(run({ cmd: ["git", "init", "--quiet"], cwd: dirname(dir) })).toMatchObject({ exitCode: 0 });
+  expect(run({ cmd: ["git", "add", basename(dir)], cwd: dirname(dir) })).toMatchObject({ exitCode: 0 });
+  return dir;
+}
+
+const REFORMATTED: ReadonlyArray<{
+  readonly layout: string;
+  readonly make: (files: Readonly<Record<string, string>>) => string;
+  /** The package's folder from the top of the repository, which starts every path of the patch. */
+  readonly prefix: string;
+  readonly files: ReadonlyArray<Reformatted>;
+}> = [
+  {
+    layout: "one file",
+    make: makePackage,
+    prefix: "",
+    files: [{ path: "src/single.ts", before: "export const single = 'single'\n", after: `export const single = "single";\n` }],
+  },
+  {
+    layout: "several files",
+    make: makePackage,
+    prefix: "",
+    files: [
+      { path: "src/one.ts", before: "export const one = 'one'\n", after: `export const one = "one";\n` },
+      { path: "test/two.ts", before: "export const two = [ 1,2 ]\n", after: "export const two = [1, 2];\n" },
+    ],
+  },
+  {
+    layout: "a file whose name has a space",
+    make: makePackage,
+    prefix: "",
+    files: [{ path: "src/my file.ts", before: "export const spaced = 'spaced'\n", after: `export const spaced = "spaced";\n` }],
+  },
+  {
+    layout: "a file whose name starts with a dash",
+    make: makePackage,
+    prefix: "",
+    // At the package's root, so that its argument begins with the dash.
+    files: [{ path: "-dashed.ts", before: "export const dashed = 'dashed'\n", after: `export const dashed = "dashed";\n` }],
+  },
+  {
+    layout: "a file without a final newline",
+    make: makePackage,
+    prefix: "",
+    files: [{ path: "src/unended.ts", before: `export const unended = "unended";`, after: `export const unended = "unended";\n` }],
+  },
+  {
+    layout: "a package in a folder of its repository",
+    make: makeNestedPackage,
+    prefix: "consumer/",
+    files: [{ path: "src/nested.ts", before: "export const nested = 'nested'\n", after: `export const nested = "nested";\n` }],
+  },
+];
+
+testBuilt.each([...REFORMATTED])(
+  "prints the change bun fmt wants in $layout as a patch that git apply takes in the package's folder, and changes no file itself",
+  ({ make, prefix, files }) => {
+    const dir = make(Object.fromEntries(files.map(({ path, before }) => [path, before])));
+    const { exitCode, output } = audit(dir);
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    expect(output).toContain(`\n${CHANGE_HEADER}\n`);
+    expect(output).toContain("✗ bun fmt failed: the files listed above aren't formatted: apply the patch above, or format them with:\n    bun --config=");
+    // The patch is the whole of what is printed between the line above it and the failures.
+    const printed = Option.getOrThrow(Arr.last(output.split(`\n${CHANGE_HEADER}\n`)))
+      .split("\n✗ ", 1)
+      .join("");
+    const patch = `${printed}\n`;
+    expect(patch).toBe(files.map((file) => filePatch({ ...file, path: `${prefix}${file.path}` })).join(""));
+    for (const { path, before } of files) expect(readFileSync(join(dir, path), "utf8")).toBe(before);
+    expect(readdirSync(scratch).filter((name) => name.startsWith("jive-fmt-"))).toEqual([]);
+
+    const patchFile = join(dirname(dir), "format.patch");
+    writeFileSync(patchFile, patch);
+    expect(run({ cmd: ["git", "apply", patchFile], cwd: dir })).toMatchObject({ exitCode: 0 });
+    for (const { path, after } of files) expect(readFileSync(join(dir, path), "utf8")).toBe(after);
+    expect(audit(dir)).toMatchObject({ exitCode: 0 });
+  },
+  AUDIT_TIMEOUT_MS * 2,
+);
+
+testBuilt(
+  "says that bun fmt couldn't finish, and shows no change, when a file can't be read as code",
+  () => {
+    const dir = makePackage({ "src/broken.ts": "export const = 1\n", "src/unformatted.ts": "export const a = 'single'\n" });
+    const { exitCode, output } = audit(dir);
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    expect(output).toContain("\n✗ bun fmt failed: it exited 2 before finishing\n");
+    expect(output).not.toContain(CHANGE_HEADER);
+    expect(output).not.toContain("diff --git");
+    expect(readFileSync(join(dir, "src", "unformatted.ts"), "utf8")).toBe("export const a = 'single'\n");
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
 testBuilt.each([
   { layout: "an install", make: makePackage },
   { layout: "an isolated install that gets this library through another abstract", make: makeIsolatedPackage },
@@ -1225,7 +1368,9 @@ test("runs Bun's tools via bun on PATH, without BUN_BE_BUN, the pipeline's token
   const before = currentEnvironment();
   Object.assign(process.env, { GITHUB_TOKEN: "run-token", BUN_OPTIONS: "--quiet", KEPT: "kept" });
   try {
-    await Effect.runPromise(pipe(effunct(runBunTool)({ tool: "lint", args: ["--all"], stdout: "inherit" }), Effect.provide(osPlatform)));
+    await Effect.runPromise(
+      pipe(effunct(runBunTool)({ tool: "lint", args: ["--all"], stdout: "inherit", stderr: "inherit", maybeCwd: Option.none() }), Effect.provide(osPlatform)),
+    );
   } finally {
     for (const name of ["GITHUB_TOKEN", "BUN_OPTIONS", "KEPT"]) delete process.env[name];
     Object.assign(process.env, before);
@@ -1244,7 +1389,13 @@ test("fails with a clear error when bun is missing from PATH", async () => {
       return Option.none();
     },
   });
-  const runResult = await Effect.runPromise(pipe(effunct(runBunTool)({ tool: "lint", args: [], stdout: "pipe" }), Effect.result, Effect.provide(missingBun)));
+  const runResult = await Effect.runPromise(
+    pipe(
+      effunct(runBunTool)({ tool: "lint", args: [], stdout: "pipe", stderr: "inherit", maybeCwd: Option.none() }),
+      Effect.result,
+      Effect.provide(missingBun),
+    ),
+  );
   expect(runResult).toMatchObject({
     failure: 'Cannot run "bun lint": "bun" was not found on PATH. Install Bun 1.5.0 or later and ensure it is on PATH',
   });

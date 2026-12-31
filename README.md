@@ -388,15 +388,33 @@ error: This can be undefined: pass it to Option.fromUndefinedOr right here.  no-
 
 Running bun fmt
 src/ages.ts
+The change bun fmt wants, as a patch: save it from the next line on as a file, and run git apply <file> in the package's folder
+diff --git a/src/ages.ts b/src/ages.ts
+index e7f59f1..805c76e 100644
+--- a/src/ages.ts
++++ b/src/ages.ts
+@@ -1,3 +1,3 @@
+ const ages = new Map([["ann", 41]]);
+ export const youngest = null;
+-export const listed = [ages.get('ann')];
++export const listed = [ages.get("ann")];
 ✗ bun lint failed: fix each finding above: it names the file, the line, the rule and what is wrong, and for a banned form what to use instead. For a no-unsafe rule, the value is any: decode it with Effect's Schema, or declare its type where it comes from. Where the type can't be resolved, nothing declares it: install the package that does, or add its library, such as DOM, to lib in tsconfig.json
     Lint again, without the rest of the audit: node_modules/jive-abstract-library/bin/jive-library lint
 ✗ type-aware rules failed: fix each finding above: it names the file, the line, the rule and what to use instead
     Lint again, without the rest of the audit: node_modules/jive-abstract-library/bin/jive-library lint
-✗ bun fmt failed: the files listed above aren't formatted. Format them with:
+✗ bun fmt failed: the files listed above aren't formatted: apply the patch above, or format them with:
     bun --config=node_modules/jive-abstract-library/bunfig.toml fmt --no-script --no-config --no-editorconfig
 ```
 
 Under GitHub Actions, the findings of `bun lint` and the type-aware rules are also annotations on their lines.
+
+**A file that isn't formatted is fixed from the log alone**: the audit prints the change `bun fmt` wants as a patch. Save it, from
+the line after the one that introduces it, as a file, and run `git apply <file>` in the package's folder. Its paths start from
+the top of the repository, where `git apply` reads them, so it fits a package that is a folder of its repository too. The
+audit formats copies of the files in a temporary folder, removed when the check ends or is interrupted, and never changes a file of the
+package. The patch is printed whole, however long, since one cut short no longer applies and a package fixed part by part
+would take a run for each part. When `bun fmt` can't finish, as on a file that isn't valid code, the audit says so and
+prints no patch.
 
 **What is checked** is every JavaScript and TypeScript file a person writes, in any folder: source, tests, scripts,
 templates and fixtures. Files a tool writes are left out in one of two ways: the package's `.gitignore` lists them, as

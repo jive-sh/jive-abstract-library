@@ -1,9 +1,10 @@
-import { Effect, type FileSystem, Option } from "effect";
+import { Effect, type FileSystem, Option, Result } from "effect";
 import type { EffectGen } from "effective-modules";
 import { TYPESCRIPT_FILE } from "../../common/typescript";
 import { libraryModules, type LibraryModules } from "../index";
 import type { PackageFiles } from "./package-files";
-import { bunToolCommand, runBunTool } from "./shipped-bun";
+import { formatChange } from "./format-change";
+import { bunToolCommand, listedPaths, named, runBunTool } from "./shipped-bun";
 import type { Finding } from "./typed-rule";
 import { findTypedProblems } from "./typed-rules";
 
@@ -42,8 +43,8 @@ const FIX_LINT_FINDINGS =
   " Where the type can't be resolved, nothing declares it: install the package that does, or add its library, such as DOM, to lib in tsconfig.json";
 const FIX_TYPED_FINDINGS = "fix each finding above: it names the file, the line, the rule and what to use instead";
 
-/** As arguments that are paths, whatever character they begin with. */
-const named = (files: ReadonlyArray<string>): ReadonlyArray<string> => files.map((file) => `./${file}`);
+/** The line above the patch of a failed format check. */
+export const CHANGE_HEADER = "The change bun fmt wants, as a patch: save it from the next line on as a file, and run git apply <file> in the package's folder";
 
 const lint: SourceCheck = {
   name: "bun lint",
@@ -57,7 +58,10 @@ const lint: SourceCheck = {
       ...(untyped.length === 0 ? [] : [[...args, "--no-type-aware", ...named(untyped)]]),
     ];
     const exitCodes: Array<number> = [];
-    for (const each of runs) exitCodes.push((yield* runBunTool({ tool: "lint", args: each, stdout: "inherit" })).exitCode);
+    for (const each of runs) {
+      const ran = yield* runBunTool({ tool: "lint", args: each, stdout: "inherit", stderr: "inherit", maybeCwd: Option.none() });
+      exitCodes.push(ran.exitCode);
+    }
     const exitCode = Math.max(...exitCodes);
     if (exitCode !== 0) return yield* Effect.fail(exitCode === FOUND_SOMETHING ? FIX_LINT_FINDINGS : `it exited ${exitCode} before finishing`);
   },
@@ -96,15 +100,26 @@ const typedRules: SourceCheck = {
 const format: SourceCheck = {
   name: "bun fmt",
   timingStep: "audit:fmt",
-  *run() {
+  *run({ rootDir }) {
     // --list-different is --check without its closing advice to run a plain `bun fmt`, which would use other settings.
-    const { exitCode } = yield* runBunTool({ tool: "fmt", args: [...FORMAT_ARGS, "--list-different"], stdout: "inherit" });
-    if (exitCode === 0) return;
-    return yield* Effect.fail(
-      exitCode === FOUND_SOMETHING
-        ? `the files listed above aren't formatted. Format them with:\n    ${yield* bunToolCommand({ tool: "fmt", args: FORMAT_ARGS })}`
-        : `it exited ${exitCode} before finishing`,
-    );
+    const listed = yield* runBunTool({ tool: "fmt", args: [...FORMAT_ARGS, "--list-different"], stdout: "pipe", stderr: "inherit", maybeCwd: Option.none() });
+    const files = listedPaths({ rootDir, stdout: listed.stdout });
+    if (files.length > 0) yield* Effect.log(files.join("\n"));
+    if (listed.exitCode === 0) return;
+    if (listed.exitCode !== FOUND_SOMETHING) return yield* Effect.fail(`it exited ${listed.exitCode} before finishing`);
+    if (files.length === 0) return yield* Effect.fail(`it exited ${listed.exitCode} without naming a file`);
+
+    const formatCommand = yield* bunToolCommand({ tool: "fmt", args: FORMAT_ARGS });
+    const changed = yield* Effect.result(Effect.gen(() => formatChange({ rootDir, files, args: FORMAT_ARGS })));
+    if (Result.isFailure(changed)) {
+      return yield* Effect.fail(
+        `the files listed above aren't formatted, and the change bun fmt wants can't be shown: ${changed.failure}. Format them with:\n    ${formatCommand}`,
+      );
+    }
+    // Whole, however long, as the CI log is the one place an author can read it: a patch cut short no longer applies, and
+    // a package formatted in parts would take a run for each part.
+    yield* Effect.log(`${CHANGE_HEADER}\n${changed.success.replace(/\n$/, "")}`);
+    return yield* Effect.fail(`the files listed above aren't formatted: apply the patch above, or format them with:\n    ${formatCommand}`);
   },
 };
 

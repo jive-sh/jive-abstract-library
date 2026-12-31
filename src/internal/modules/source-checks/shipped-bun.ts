@@ -1,6 +1,6 @@
 import { Effect, Option, Record } from "effect";
 import type { EffectGen } from "effective-modules";
-import { relative, resolve } from "node:path";
+import { relative, resolve, sep } from "node:path";
 import { BUNFIG_FILE } from "../../common/constants";
 import { checkEnvironment } from "../../common/environment";
 import { shippedPackageDir } from "../../common/shipped-package";
@@ -15,7 +15,20 @@ export interface BunToolInput {
   readonly tool: "lint" | "fmt";
   readonly args: ReadonlyArray<string>;
   readonly stdout: ProcessStdio;
+  readonly stderr: ProcessStdio;
+  /** Where it runs; none is the package's folder, where this process runs. */
+  readonly maybeCwd: Option.Option<string>;
 }
+
+/** Files of the package as a tool's arguments that are paths, whatever character they begin with. */
+export const named = (files: ReadonlyArray<string>): ReadonlyArray<string> => files.map((file) => `./${file}`);
+
+/** The files a tool printed one per line, by `/`-separated path from the package root. */
+export const listedPaths = (input: { readonly rootDir: string; readonly stdout: string }): ReadonlyArray<string> =>
+  input.stdout
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map((path) => relative(input.rootDir, resolve(input.rootDir, path)).split(sep).join("/"));
 
 export function* requireLintingBun(version: string): EffectGen<void, string> {
   if (Bun.semver.order(version, OLDEST_BUN) >= 0) return;
@@ -73,9 +86,10 @@ export function* runBunTool(input: BunToolInput): EffectGen<ProcessResult, strin
     ...SPAWN_PROCESS_DEFAULTS,
     command: "bun",
     args: [`--config=${yield* shippedSettingsPath()}`, input.tool, "--no-script", ...input.args],
+    maybeCwd: input.maybeCwd,
     maybeEnv: Option.some(env),
     stdout: input.stdout,
-    stderr: "inherit",
+    stderr: input.stderr,
   });
 }
 

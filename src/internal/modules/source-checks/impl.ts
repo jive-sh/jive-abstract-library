@@ -1,6 +1,6 @@
 import { Array as Arr, Effect, FileSystem, Option, Schema, pipe } from "effect";
 import { implementing, type EffectGen } from "effective-modules";
-import { dirname, relative, resolve, sep } from "node:path";
+import { dirname, resolve } from "node:path";
 import { name as PACKAGE_NAME } from "../../../../package.json";
 import { BUNFIG_FILE, PACKAGE_JSON_FILE } from "../../common/constants";
 import { errorMessage } from "../../common/json";
@@ -12,7 +12,7 @@ import { LINT_CHECKS, SOURCE_CHECKS, type SourceCheck } from "./checks";
 import type { ISourceChecks, LintInput } from "./interface";
 import { ESLINT_FILES, isSettingsFile, settingsInBunfig, settingsInPackageJson } from "./package-settings";
 import type { PackageFiles } from "./package-files";
-import { ensureLintingBun, lintCommand, runBunTool, shippedSettingsPath, type BunToolInput } from "./shipped-bun";
+import { ensureLintingBun, lintCommand, listedPaths, runBunTool, shippedSettingsPath, type BunToolInput } from "./shipped-bun";
 import { findUntypedFiles } from "./untyped-files";
 
 /** The files `bun lint` and `bun fmt` check. */
@@ -183,12 +183,9 @@ export class SourceChecksImpl
   /** The files a tool would check, by `/`-separated path from the package root. */
   private *listFiles(input: { readonly rootDir: string } & Pick<BunToolInput, "tool" | "args">): EffectGen<ReadonlyArray<string>, string> {
     const { rootDir, tool, args } = input;
-    const listed = yield* this.provided(runBunTool({ tool, args: ["--list-files", ...args], stdout: "pipe" }));
+    const listed = yield* this.provided(runBunTool({ tool, args: ["--list-files", ...args], stdout: "pipe", stderr: "inherit", maybeCwd: Option.none() }));
     if (listed.exitCode !== 0) return yield* Effect.fail(`bun ${tool} --list-files exited ${listed.exitCode}`);
-    return listed.stdout
-      .split("\n")
-      .filter((line) => line.length > 0)
-      .map((path) => relative(rootDir, resolve(rootDir, path)).split(sep).join("/"));
+    return listedPaths({ rootDir, stdout: listed.stdout });
   }
 
   /** Runs a step with the modules this one has. */

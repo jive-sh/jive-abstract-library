@@ -1,6 +1,5 @@
 import { Data, type Option, Schema } from "effect";
 import type { EffectGen } from "effective-modules";
-import type { Repository } from "../../common/pipeline-context";
 import type { DeployPlan } from "../../public/deploy-plan";
 
 /** Registry chosen by the built manifest, when it overrides npm's configuration. */
@@ -21,15 +20,6 @@ export interface PublishInput {
   readonly tarballPath: string;
   /** npm dist-tag the package is published under. */
   readonly tag: string;
-}
-
-export interface SetupPackageRegistryInput {
-  /** npm package name being published (for example `"jive-abstract-library"` or `"@jive-sh/jive"`). */
-  readonly packageName: string;
-  /** Target deploy environment (for example `"latest"` or `"preview"`), when set. */
-  readonly maybeEnvironment: Option.Option<string>;
-  /** Repository `{ owner, name }` from the pipeline context, used when `GITHUB_REPOSITORY` is unset. */
-  readonly maybeRepository: Option.Option<Repository>;
 }
 
 /** A tarball `pack` wrote, with the integrity npm computed for it: the same `sha512-…` value a registry lists as `dist.integrity` once it is published. */
@@ -70,12 +60,6 @@ export interface INpm {
   ensureAvailable(): EffectGen<string, string>;
   /** Packs a package directory into a tarball in outDir, returning its absolute path and integrity. */
   pack(packageDir: string, outDir: string): EffectGen<PackedTarball, string>;
-  /**
-   * Best-effort, fail-open setup of npm trusted publishing via `jive org <org> on package-registry.package setup`
-   * when running in CI with organization and repository context. Logs a concise warning and returns cleanly if
-   * `jive` is absent, refuses, times out, or exits nonzero, so publishing proceeds.
-   */
-  setupPackageRegistry(input: SetupPackageRegistryInput): EffectGen<void>;
   publish(input: PublishInput): EffectGen<void, string>;
   /** Platform checks use HEAD. Base checks verify the entire response and fail on conflicting bytes. */
   availability(input: { readonly spec: string; readonly registry: Option.Option<string> }, probe: TarballProbe): EffectGen<Availability, string>;

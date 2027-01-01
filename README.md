@@ -131,9 +131,16 @@ To avoid sending one `jive org <org> on observability.metric ingestBatch` CLI/HT
    telemetry instrumentation per `jive-sh/jive#21`). Flush reads all spooled samples for the job, merges them
    into **one** `observability.metric ingestBatch --id cicd --input -` request with strictly monotonic timestamps
    per series, and deletes the spool file.
+
+   To send a batch, the job must have run `jive login --ci` for the target organization. The sender checks for the
+   GitHub Actions OIDC variables but never signs in. It passes the original `RUNNER_TEMP`, `GITHUB_ACTIONS`,
+   `GITHUB_REPOSITORY`, `GITHUB_REPOSITORY_ID`, `GITHUB_JOB`, `GITHUB_RUN_ID`, and `GITHUB_RUN_ATTEMPT` to the
+   CLI so it can check that the session in `RUNNER_TEMP/.jive-ci/session.json` belongs to this job and
+   organization and has not expired. The CLI gets a separate empty `JIVE_HOME` and no deployment secrets.
+
 3. **Fail-open and opt-out guarantees:**
    - Setting `JIVE_CI_TELEMETRY_DISABLED=1` (or `true`) skips both spooling and flushing with zero CLI calls.
-   - A missing or empty spool file is a silent no-op (zero CLI calls).
+   - A missing or empty spool file skips the CLI call and produces only a notice on stderr.
    - If the organization has no observability connector installed, OIDC is unavailable, or the CLI fails/times
      out, flush logs a redacted single-line notice on stderr, deletes the spool file, and exits `0`.
 

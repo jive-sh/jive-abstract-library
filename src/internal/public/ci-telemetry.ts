@@ -10,10 +10,9 @@
  * flush (`flushCiCommandTelemetry` / `jive-library cicd flush-telemetry`) merges all spooled samples into
  * one `observability.metric ingestBatch` call and deletes the spool file.
  *
- * Relies solely on GitHub Actions CI OIDC (`id-token: write`) with zero GitHub Actions secrets,
- * zero direct HTTP calls, and zero vendor-specific names or endpoints. Telemetry runs only in CI and
- * is strictly fail-open so missing OIDC tokens, missing observability connectors, missing grants, or
- * transient CLI/network errors never pollute stdout or fail a hook.
+ * The CLI uses the unexpired session established by `jive login --ci` for this job and organization.
+ * The sender still checks for GitHub Actions OIDC variables but never signs in. Missing credentials,
+ * connectors or grants and transient CLI/network errors never pollute stdout or fail a hook.
  */
 
 import { Array as Arr, Cause, Effect, Exit, Option, Record as Rec, Schema, pipe } from "effect";
@@ -538,10 +537,13 @@ const CLI_ENV_ALLOWLIST: ReadonlySet<string> = new Set([
   "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
   "GITHUB_ACTIONS",
   "GITHUB_REPOSITORY",
+  "GITHUB_REPOSITORY_ID",
   "GITHUB_REPOSITORY_OWNER",
   "GITHUB_REF",
   "GITHUB_EVENT_NAME",
   "GITHUB_JOB",
+  "GITHUB_RUN_ID",
+  "GITHUB_RUN_ATTEMPT",
   "JIVE_ORGANIZATION",
   "SYSTEMROOT",
   "COMSPEC",
@@ -552,11 +554,9 @@ const CLI_ENV_ALLOWLIST: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Selects only the runner, proxy, Bun, and GitHub OIDC variables the telemetry CLI needs so
- * deploy-phase secrets (such as `NPM_TOKEN` or `GITHUB_TOKEN`) and any runner-local `JIVE_HOME`
- * session state never enter the telemetry subprocess. When `maybeIsolatedJiveHome` is provided,
- * sets `JIVE_HOME` to that empty directory so the CLI authenticates via GitHub Actions OIDC
- * instead of reading `$HOME/.jive/session.json`.
+ * Preserve the original `RUNNER_TEMP` and GitHub job identity so the CLI can validate
+ * `RUNNER_TEMP/.jive-ci/session.json`. Exclude deploy secrets and the runner's `JIVE_HOME`.
+ * When supplied, the separate empty `JIVE_HOME` isolates personal login state.
  */
 export function buildCiTelemetryCliEnv(
   sourceEnv: Readonly<Record<string, string>>,

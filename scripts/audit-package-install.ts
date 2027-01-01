@@ -5,8 +5,8 @@
 import { Effect, Option, Schema, pipe } from "effect";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { delimiter, join, resolve } from "node:path";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { currentEnvironment } from "../src/internal/common/environment";
 import { layerLive } from "../src/internal/common/layer";
 import { updateManifestFile } from "../src/internal/common/manifest-file";
@@ -140,7 +140,20 @@ function checkInstall(input: { readonly manager: string; readonly tarball: strin
 
   // Check registration before running any launcher: its first-run repair must never mask a skipped postinstall.
   const modules = join(cwd, "node_modules");
-  const packageDir = realpathSync(join(modules, name));
+  const initial = callsIn(home);
+  const first = Option.getOrThrow(Option.fromUndefinedOr(initial[0]));
+  const fields = Schema.decodeUnknownSync(RecordFields)(first.record);
+  // Node and Bun can spell a Windows directory differently (including an 8.3 path). Check the directory's
+  // identity first, then hash the exact path that the installer registered.
+  const packageDir = Schema.decodeUnknownSync(Schema.NonEmptyString)(fields["packageDir"]);
+  const workingDirectory = dirname(dirname(packageDir));
+  assert.equal(packageDir, join(workingDirectory, "node_modules", name));
+  const identity = (path: string) => {
+    const { dev, ino } = statSync(path, { bigint: true });
+    return { dev, ino };
+  };
+  assert.deepEqual(identity(workingDirectory), identity(cwd), `${workingDirectory} must identify ${cwd}`);
+  assert.deepEqual(identity(packageDir), identity(join(modules, name)), `Expected the installed copy of ${name} in ${modules}, got ${packageDir}`);
   const digest = createHash("sha256").update(packageDir).digest("hex").slice(0, 10);
   const id = `jive-daemon._.${name}.watcher.${digest}`;
   const registry = join(home, ".jive", "daemons");
@@ -168,10 +181,7 @@ function checkInstall(input: { readonly manager: string; readonly tarball: strin
         ["launchctl", "print", target],
         ["launchctl", "kickstart", target],
       ];
-  const initial = callsIn(home);
   assert.deepEqual(initial.map((call) => call.argv), start);
-  const first = Option.getOrThrow(Option.fromUndefinedOr(initial[0]));
-  const fields = Schema.decodeUnknownSync(RecordFields)(first.record);
   const registeredAt = Schema.decodeUnknownSync(Schema.String)(fields["registeredAt"]);
   assert.equal(new Date(registeredAt).toISOString(), registeredAt);
   const searchPath = [...new Set(first.searchPath.split(delimiter).filter((dir) => dir !== ""))].join(delimiter);
@@ -180,7 +190,7 @@ function checkInstall(input: { readonly manager: string; readonly tarball: strin
     name: "watcher",
     packageName: name,
     packageDir,
-    workingDirectory: cwd,
+    workingDirectory,
     executable,
     executableDigest,
     registeredAt,
@@ -192,7 +202,7 @@ function checkInstall(input: { readonly manager: string; readonly tarball: strin
     unregister,
   });
   const contents = read(unit);
-  for (const value of [executable, cwd, logPath]) assert.ok(contents.includes(value), `${unit} lacks ${value}`);
+  for (const value of [executable, workingDirectory, logPath]) assert.ok(contents.includes(value), `${unit} lacks ${value}`);
   for (const phase of ["install", "rerun"]) {
     if (phase === "rerun") run({ cmd: ["node", "./postinstall.cjs"], cwd: packageDir, env });
     for (const { command } of source) {

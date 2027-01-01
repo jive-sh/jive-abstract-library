@@ -59,7 +59,7 @@ export class DeployerImpl
     const maybeRegistry = yield* this.readPublishRegistry(resolve(outDir, BASE_PACKAGE_DIR));
     yield* Effect.log(`Planning ${environment}: the base package's version there is ${stampedBase}`);
     const plan = yield* this.dependencies.Npm.planRelease({ name, version: stampedBase, registry: maybeRegistry, isPrivate });
-    if (!plan.deploy && !isPrivate) yield* this.waitForBase(`${name}@${stampedBase}`, maybeRegistry);
+    if (!plan.deploy && !isPrivate) yield* this.waitForBase(`${name}@${stampedBase}`, maybeRegistry, Option.none());
     return plan;
   }
 
@@ -319,12 +319,13 @@ export class DeployerImpl
           timeoutSeconds: PLATFORM_PACKAGES_TIMEOUT_SECONDS,
         }),
       );
+    const check = effunct(npm.availability.bind(npm));
     let pending = platformPackages;
     while (true) {
       const checks = yield* Effect.forEach(
         pending,
         (platformPackage) =>
-          Effect.map(effunct(npm.availability.bind(npm))({ spec: `${name}@${platformPackage.version}`, registry }), (availability) => ({
+          Effect.map(check({ spec: `${name}@${platformPackage.version}`, registry }, { kind: "platform" }), (availability) => ({
             platformPackage,
             availability,
           })),
@@ -362,10 +363,10 @@ export class DeployerImpl
   }
 
   /** A listed version cannot be published again, even while its tarball is still propagating. */
-  private *waitForBase(spec: string, registry: Option.Option<string>, maybeExpectedIntegrity: Option.Option<string> = Option.none()): EffectGen<void, string> {
+  private *waitForBase(spec: string, maybeRegistry: Option.Option<string>, maybeExpectedIntegrity: Option.Option<string>): EffectGen<void, string> {
     const startedAt = yield* Clock.currentTimeMillis;
     while (true) {
-      const availability = yield* this.dependencies.Npm.availability({ spec, registry }, { kind: "base", maybeExpectedIntegrity });
+      const availability = yield* this.dependencies.Npm.availability({ spec, registry: maybeRegistry }, { kind: "base", maybeExpectedIntegrity });
       if (availability._tag === "Downloadable") return;
       const elapsedMs = Number(yield* Clock.currentTimeMillis) - Number(startedAt);
       if (elapsedMs + PLATFORM_PACKAGES_CHECK_SECONDS * 1_000 > PLATFORM_PACKAGES_TIMEOUT_SECONDS * 1_000) {

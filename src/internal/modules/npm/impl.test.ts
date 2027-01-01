@@ -79,7 +79,7 @@ const NOT_FOUND = failed("npm error code E404\nnpm error 404 No match found for 
 const TIMED_OUT = failed("npm error code ETIMEDOUT");
 
 describe("availability", () => {
-  const availability = (answer: ProcessResult) => withNpm(answer, (npm) => npm.availability({ spec: SPEC, registry: Option.none() }));
+  const availability = (answer: ProcessResult) => withNpm(answer, (npm) => npm.availability({ spec: SPEC, registry: Option.none() }, { kind: "platform" }));
 
   test("is not yet while the registry does not list the version", async () => {
     const { result } = await availability(NOT_FOUND);
@@ -99,7 +99,7 @@ describe("availability", () => {
   });
 
   test("asks the registry the package publishes to, or npm's configured one", async () => {
-    const custom = await withNpm(NOT_FOUND, (npm) => npm.availability({ spec: SPEC, registry: Option.some(REGISTRY) }));
+    const custom = await withNpm(NOT_FOUND, (npm) => npm.availability({ spec: SPEC, registry: Option.some(REGISTRY) }, { kind: "platform" }));
     expect(custom.argv.slice(-2)).toEqual(["--registry", REGISTRY]);
     expect((await availability(NOT_FOUND)).argv).not.toContain("--registry");
   });
@@ -109,7 +109,7 @@ describe("base tarball availability", () => {
   const spec = "@test/demo@1.0.0";
   const bytes = "complete tarball";
   const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
-  const registry = Option.some(REGISTRY);
+  const input = { spec, registry: Option.some(REGISTRY) };
   const check = async (status: number, body: string, maybeExpectedIntegrity: Option.Option<string> = Option.none()) => {
     const server = Bun.serve({
       port: 0,
@@ -119,7 +119,7 @@ describe("base tarball availability", () => {
     try {
       const tarball = `${server.url.origin}/base.tgz`;
       const answer = found(JSON.stringify({ tarball, integrity }));
-      const { result, argv } = await withNpm(answer, (npm) => npm.availability({ spec, registry }, { kind: "base", maybeExpectedIntegrity }));
+      const { result, argv } = await withNpm(answer, (npm) => npm.availability(input, { kind: "base", maybeExpectedIntegrity }));
       return { result, argv, tarball };
     } finally {
       server.stop(true);
@@ -150,7 +150,7 @@ describe("base tarball availability", () => {
 
   test("keeps waiting while the registry has no integrity or the lookup times out", async () => {
     for (const answer of [found(JSON.stringify({ tarball: served.url.origin })), NOT_FOUND, TIMED_OUT]) {
-      const { result } = await withNpm(answer, (npm) => npm.availability({ spec, registry }, { kind: "base", maybeExpectedIntegrity: Option.none() }));
+      const { result } = await withNpm(answer, (npm) => npm.availability(input, { kind: "base", maybeExpectedIntegrity: Option.none() }));
       expect(Result.isSuccess(result) && result.success._tag).toBe("NotYet");
     }
   });

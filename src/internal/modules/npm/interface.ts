@@ -71,7 +71,7 @@ export interface INpm {
    * Base checks read the entire tarball and verify its integrity. Transport failures are retryable.
    * A conflicting registry integrity or a completed download with different bytes fails the release.
    */
-  availability(input: { readonly spec: string; readonly registry: Option.Option<string> }, probe?: TarballProbe): EffectGen<Availability, string>;
+  availability(input: { readonly spec: string; readonly registry: Option.Option<string> }, probe: TarballProbe): EffectGen<Availability, string>;
   /**
    * Whether `registry` lists `spec` (`<name>@<version>`): the registry the package publishes to, or npm's
    * configured one when none is given. A missing package and a missing version are both false; anything but

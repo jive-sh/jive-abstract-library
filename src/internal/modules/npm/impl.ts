@@ -207,10 +207,7 @@ export class NpmImpl extends implementing(libraryModules.Npm).uses(libraryModule
     }
   }
 
-  *availability(
-    input: { readonly spec: string; readonly registry: Option.Option<string> },
-    probe: TarballProbe = { kind: "platform" },
-  ): EffectGen<Availability, string> {
+  *availability(input: { readonly spec: string; readonly registry: Option.Option<string> }, probe: TarballProbe): EffectGen<Availability, string> {
     const { spec, registry } = input;
     const osPlatform = this.dependencies.OSPlatform;
     const view = yield* Effect.result(

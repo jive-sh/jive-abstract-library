@@ -133,8 +133,9 @@ function release(input: Release) {
         ? { deploy: false as const }
         : { deploy: true as const, url: `https://www.npmjs.com/package/${name}/v/${version}` };
     },
-    *availability({ spec, registry }: { spec: string; registry: Option.Option<string> }, probe: TarballProbe = { kind: "platform" }) {
-      if (probe.kind === "base" && Option.exists(probe.maybeExpectedIntegrity, (expected) => listed.get(spec) !== expected)) {
+    *availability({ spec, registry }: { spec: string; registry: Option.Option<string> }, probe: TarballProbe) {
+      const maybeListed = Option.fromUndefinedOr(listed.get(spec));
+      if (probe.kind === "base" && Option.exists(probe.maybeExpectedIntegrity, (expected) => !Option.contains(maybeListed, expected))) {
         return yield* Effect.fail(`The registry lists different bytes for ${spec} than this release packed.`);
       }
       registries.push(registry);
@@ -142,7 +143,10 @@ function release(input: Release) {
       checks.set(spec, count);
       events.push(`check ${spec}`);
       const available = PLATFORMS.some((platform) => spec.endsWith(`-${platform}`))
-        ? Option.exists(Record.findFirst(input.downloadableAfter, (_after, platform) => spec.endsWith(platform)), ([, after]) => count > after)
+        ? Option.exists(
+            Record.findFirst(input.downloadableAfter, (_after, platform) => spec.endsWith(platform)),
+            ([, after]) => count > after,
+          )
         : count > input.baseDownloadableAfter;
       return available
         ? Availability.Downloadable({ tarballUrl: `https://registry.example/${spec}.tgz` })

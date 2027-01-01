@@ -14,6 +14,11 @@ maxWarnings = 0 # a warning fails the audit too
 "require-yield" = "off" # an Effect generator may have nothing to yield
 "@typescript-eslint/ban-ts-comment" = "off" # the @ts- pattern below also refuses one that gives a reason
 "@typescript-eslint/no-empty-object-type" = ["error", { allowInterfaces = "with-single-extends", allowObjectTypes = "always" }] # {} is refused below
+# Unused names, as TypeScript's noUnusedParameters and noUnusedLocals have them, which the audit leaves to these two rules since
+# they can't be switched off: every unused parameter, not only those after the last one used, but for one that starts with _;
+# and an unused private member, `private` ones included.
+"@typescript-eslint/no-unused-vars" = ["error", { args = "all", argsIgnorePattern = "^_" }]
+"@typescript-eslint/no-unused-private-class-members" = "error"
 # Null and undefined can hide behind any, which a type check reads as every type. These need types, which Bun works out itself.
 # What to do about them is in the audit's closing line, since Bun's messages don't say.
 # no-unsafe-return is off: it reports `Effect.gen(() => generator)`, since an Effect generator takes any back from its yields.
@@ -21,6 +26,18 @@ maxWarnings = 0 # a warning fails the audit too
 "@typescript-eslint/no-unsafe-assignment" = "error"
 "@typescript-eslint/no-unsafe-call" = "error"
 "@typescript-eslint/no-unsafe-member-access" = "error"
+# Libraries Effect replaces, and their subpaths. Bun checks import and export … from, not require() or import().
+"no-restricted-imports" = ["error", { patterns = [
+  { regex = "^(?:axios|node-fetch|got|undici)(?:/|$)", message = "Call HTTP through Effect's HttpClient, from effect/http." },
+  { regex = "^(?:zod|yup|io-ts)(?:/|$)", message = "Decode with Effect's Schema." },
+  { regex = "^(?:@prisma/client|drizzle-orm|typeorm|kysely)(?:/|$)", message = "Query the database with effect-qb." },
+] }]
+"no-console" = "error" # log with Effect.log, Effect.logWarning or Effect.logError, whose logger formats the line
+"no-restricted-globals" = ["error", { globals = [{ name = "fetch", message = "Call HTTP through Effect's HttpClient, from effect/http." }], checkGlobalObject = true }]
+"@typescript-eslint/no-floating-promises" = "error"
+"@typescript-eslint/no-misused-promises" = "error"
+# A default clause doesn't count as a case, so adding a member to a union finds every switch on it.
+"@typescript-eslint/switch-exhaustiveness-check" = "error"
 "bun/no-restricted-text" = ["error", { patterns = [
   { pattern = "(?:^|\\n)[\\s/*]*@ts-(?:ignore|expect-error|nocheck)\\b", message = "Comments that hide type errors are banned: fix the type, or decode the value with Effect's Schema.", in = ["comments"] },
   { pattern = "(?:eslint|oxlint|biome|tslint)-(?:disable|enable|ignore)|\\beslint\\s+[\\w@/-]+\\s*:", message = "Comments that hide lint findings are banned: fix the code.", in = ["comments"] },
@@ -53,13 +70,28 @@ maxWarnings = 0 # a warning fails the audit too
   { selector = "BinaryExpression[right.operator='typeof'][left.value='undefined']", message = "Comparing with undefined is banned: use Option.isNone." },
   # Not about null: `bun fmt` merges these spaces, which changes what is shown, and no setting stops it.
   { selector = 'JSXText[raw=/(^|\S)[ \t]{2,}(\S|$)/]', message = "The formatter merges repeated spaces in JSX text: write the text as a string, as in {\"a  b\"}, or leave one space." },
+  { selector = "TSInterfaceBody > TSMethodSignature > TSTypeAnnotation > TSTypeReference[typeName.left.name='Effect'][typeName.right.name='Effect']", message = "An interface method is a generator its callers yield*: return Effect.fn.Return<A, E, R>, or EffectGen<A, E, R> with effective-modules, not Effect.Effect." },
+  { selector = "VariableDeclarator[init.callee.object.name='Schema'][id.name=/(Struct|Encoded|Decoded)$/]:not([init.callee.property.name=/^(decode|encode)/])", message = "Name a schema for the domain concept alone, without Struct, Encoded or Decoded at the end." },
 ]
 
 # bun:test types expect.objectContaining(…) and the other matchers any, so a test may pass one on. Reading from an any or calling
-# it is refused there too.
+# it is refused there too. A test may call the fake server it started with fetch.
 [[lint.overrides]]
 files = ["*.{test,spec}.{ts,tsx,js,jsx}"]
-rules = { "@typescript-eslint/no-unsafe-argument" = "off", "@typescript-eslint/no-unsafe-assignment" = "off" }
+rules = { "@typescript-eslint/no-unsafe-argument" = "off", "@typescript-eslint/no-unsafe-assignment" = "off", "no-restricted-globals" = "off" }
+
+# A plain CommonJS launcher runs before Effect is loaded, so it writes with console.
+[[lint.overrides]]
+files = ["*.cjs"]
+rules = { "no-console" = "off" }
+
+# Under the shared tsconfig's "moduleResolution": "bundler", a relative import needs no extension. TypeScript needs one for
+# JSON and for CommonJS or ES module JavaScript, and plain JavaScript that Node.js runs needs one for every file. A path into
+# a package, as in acme-widgets/config.js, is left alone: it names what the package's exports define, where .js is part of the
+# name. Bun reads pathGroupOverrides only beside "pattern", which is why the extensions are written inside it.
+[[lint.overrides]]
+files = ["*.{ts,tsx,mts,cts}"]
+rules = { "import/extensions" = ["error", "never", { pattern = { json = "always", cjs = "always", mjs = "always" }, pathGroupOverrides = [{ pattern = "[!.]*/**", action = "ignore" }] }] }
 
 # Bun's defaults, written out so that no other settings file can change them, except the width, which is the one that changes
 # the fewest lines of Jive's own packages, and what would change more than a file's layout.

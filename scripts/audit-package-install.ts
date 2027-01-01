@@ -9,6 +9,7 @@ import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFile
 import { delimiter, dirname, join, resolve } from "node:path";
 import { currentEnvironment } from "../src/internal/common/environment";
 import { layerLive } from "../src/internal/common/layer";
+import { terminalLogger } from "../src/internal/common/logger";
 import { updateManifestFile } from "../src/internal/common/manifest-file";
 import { libraryModules } from "../src/internal/modules";
 import { findPlatformById } from "../src/internal/modules/builder/interface";
@@ -117,7 +118,7 @@ function callsIn(home: string) {
     .map((line) => Schema.decodeUnknownSync(Call)(line));
 }
 
-function checkInstall(input: { readonly manager: string; readonly tarball: string }) {
+function checkInstall(input: { readonly manager: string; readonly tarball: string }): string {
   const { manager, tarball } = input;
   const home = join(root, manager);
   const cwd = join(home, "project");
@@ -226,8 +227,14 @@ function checkInstall(input: { readonly manager: string; readonly tarball: strin
       [`${id}.json`],
     );
   }
-  console.log(`PASS ${platform.id} ${manager}: widget, watcher and complete ${id} registration before and after postinstall rerun`);
+  return `PASS ${platform.id} ${manager}: widget, watcher and complete ${id} registration before and after postinstall rerun`;
 }
 
-const tarball = await Effect.runPromise(pipe(buildFixture, Effect.provide(layerLive)));
-for (const manager of ["npm", "bun"]) checkInstall({ manager, tarball });
+await Effect.runPromise(
+  pipe(
+    buildFixture,
+    Effect.flatMap((tarball) => Effect.forEach(["npm", "bun"], (manager) => Effect.log(checkInstall({ manager, tarball })))),
+    Effect.provide(layerLive),
+    Effect.provide(terminalLogger),
+  ),
+);

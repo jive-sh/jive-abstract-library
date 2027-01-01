@@ -7,9 +7,10 @@ import { maybePrefix } from "./option-names";
 import type { PackageFiles } from "./package-files";
 import { withCheckedFiles } from "./type-checker";
 import type { Finding, TypedRule } from "./typed-rule";
+import { noFloatingEffect, returnYieldStar, yieldStar } from "./unrun-effects";
 
 /** The rules `bun lint` can't express, because they read more of a type than Bun gives a rule of ours. */
-const TYPED_RULES: ReadonlyArray<TypedRule> = [noInferredNullish, noNullableObject, maybePrefix];
+const TYPED_RULES: ReadonlyArray<TypedRule> = [noInferredNullish, noNullableObject, maybePrefix, noFloatingEffect, yieldStar, returnYieldStar];
 
 /** Everything the rules find in `files`, file by file. */
 export function* findTypedProblems(input: PackageFiles): EffectGen<ReadonlyArray<Finding>, string, FileSystem.FileSystem | LibraryModules.OSPlatform> {

@@ -44,10 +44,18 @@ export function* typeScriptCompiler(
 /** What a package's tsconfig.json says, with what it extends; none when the package has none. Fails on one TypeScript can't read. */
 export function* readTsconfig(rootDir: string): EffectGen<Option.Option<ts.ParsedCommandLine>, string> {
   const path = resolve(rootDir, TSCONFIG_FILE);
-  return ts.sys.fileExists(path) ? Option.some(yield* parseTsconfig(path)) : Option.none();
+  return ts.sys.fileExists(path) ? Option.some(yield* parseTsconfig({ path, extendedConfigCache: new Map() })) : Option.none();
 }
 
-function* parseTsconfig(path: string): EffectGen<ts.ParsedCommandLine, string> {
+/**
+ * What the tsconfig.json at `path` says, with what it extends. Fails on one TypeScript can't read. TypeScript fills
+ * `extendedConfigCache` with every config it extends, itself or through another.
+ */
+export function* parseTsconfig(input: {
+  readonly path: string;
+  readonly extendedConfigCache: Map<string, ts.ExtendedConfigCacheEntry>;
+}): EffectGen<ts.ParsedCommandLine, string> {
+  const { path, extendedConfigCache } = input;
   const problems: Array<string> = [];
   const maybeParsed = Option.fromUndefinedOr(
     ts.getParsedCommandLineOfConfigFile(
@@ -59,9 +67,40 @@ function* parseTsconfig(path: string): EffectGen<ts.ParsedCommandLine, string> {
           problems.push(ts.flattenDiagnosticMessageText(messageText, "\n"));
         },
       },
+      extendedConfigCache,
     ),
   );
   return Option.isSome(maybeParsed) ? maybeParsed.value : yield* Effect.fail(`Cannot read ${path}: ${problems.join("\n")}`);
+}
+
+const WrittenOptions = Schema.Struct({ compilerOptions: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.Unknown)) });
+
+/** One config of those a tsconfig.json is made of, with the compiler options written in it. */
+export interface ChainedConfig {
+  readonly path: string;
+  readonly writtenOptions: Readonly<Record<string, unknown>>;
+}
+
+/** What a tsconfig.json says after every extends, and the configs that made it: itself first, then each it extends. */
+export interface TsconfigChain {
+  readonly options: ts.CompilerOptions;
+  readonly configs: ReadonlyArray<ChainedConfig>;
+}
+
+export function* readTsconfigChain(path: string): EffectGen<TsconfigChain, string> {
+  const extendedConfigCache = new Map<string, ts.ExtendedConfigCacheEntry>();
+  const { options } = yield* parseTsconfig({ path, extendedConfigCache });
+  const paths = [path, ...Array.from(extendedConfigCache.values(), ({ extendedResult }) => extendedResult.fileName)];
+  const configs = paths.map((each) => ({
+    path: each,
+    writtenOptions: pipe(
+      Option.fromUndefinedOr(ts.sys.readFile(each)),
+      Option.flatMap((text) => Schema.decodeUnknownOption(WrittenOptions)(ts.parseConfigFileTextToJson(each, text).config)),
+      Option.flatMap(({ compilerOptions }) => compilerOptions),
+      Option.getOrElse(() => ({})),
+    ),
+  }));
+  return { options, configs };
 }
 
 const Extending = Schema.Struct({ extends: Schema.OptionFromOptionalKey(Schema.Union([Schema.String, Schema.Array(Schema.String)])) });
@@ -100,7 +139,7 @@ export function packageConfigsOf(tsconfigPath: string): ReadonlyArray<PackageCon
  * them, less what is installed. That leaves out most of what `tsc` loads, so this takes a fraction of its time.
  */
 export function* filesReadBy(tsconfigPath: string): EffectGen<ReadonlySet<string>, string> {
-  const { fileNames, options } = yield* parseTsconfig(tsconfigPath);
+  const { fileNames, options } = yield* parseTsconfig({ path: tsconfigPath, extendedConfigCache: new Map() });
   return yield* Effect.sync(() => {
     const own: ts.CompilerOptions = { ...options, noLib: true, types: [] };
     const host = ts.createCompilerHost(own);

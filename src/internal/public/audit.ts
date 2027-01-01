@@ -1,5 +1,5 @@
 import { BunFileSystem } from "@effect/platform-bun";
-import { Array as Arr, Data, Effect, FileSystem, Layer, Option, Record, Result, Schema, pipe } from "effect";
+import { Array as Arr, Cause, Data, Effect, FileSystem, Layer, Option, Record, Result, Schema, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
 import { basename, resolve } from "node:path";
 import { LOCK_RETRY_BUDGET, retryWhileBrieflyLocked } from "../common/briefly-locked";
@@ -19,6 +19,7 @@ import { libraryModules, type LibraryModules } from "../modules";
 import { platformBinaryFile } from "../modules/builder/impl";
 import { BASE_PACKAGE_DIR, PLATFORMS, findPlatformById, type Platform } from "../modules/builder/interface";
 import { SPAWN_PROCESS_DEFAULTS, type ProcessResult } from "../modules/os-platform/interface";
+import { refuseRelaxedOptions } from "../modules/source-checks/strict-options";
 import {
   AffectedFiles,
   listExistingPackageFiles,
@@ -27,6 +28,8 @@ import {
   selectTestsFromGraph,
   type PackageDependencyGraph,
 } from "../modules/test-selection/affected-files";
+import { reportLines } from "../modules/selection-plan/report";
+import { readGlobalToolingConfig } from "../modules/test-selection/impl";
 import { ChangeImpact, TestSelection } from "../modules/test-selection/interface";
 import { TEST_FILE, hasTestFile } from "../modules/test-selection/test-files";
 import { withBuildCheckoutOutOfReach } from "./build-checkout";
@@ -201,6 +204,7 @@ type AuditCoreModules =
   | LibraryModules.TestSelection
   | LibraryModules.SourceChecks
   | LibraryModules.Builder
+  | LibraryModules.SelectionPlan
   | FileSystem.FileSystem;
 
 interface ResolvedAuditState {
@@ -608,7 +612,8 @@ function* typeCheck(context: AuditContext): EffectGen<void, string, AuditCoreMod
     const exitCode = yield* runCheck({ command: tscCommand, args: typeChecking });
     if (exitCode !== 0) return yield* Effect.fail(`tsc exited ${exitCode}`);
   });
-  yield* runEvery([included, ...(Option.isSome(maybeTsconfig) ? [Effect.gen(checkLeftOutFiles)] : [])]);
+  const strictness = Effect.gen(() => refuseRelaxedOptions({ rootDir: context.rootDir, tsconfig: resolve(context.rootDir, TSCONFIG_FILE) }));
+  yield* runEvery([included, ...(Option.isSome(maybeTsconfig) ? [strictness, Effect.gen(checkLeftOutFiles)] : [])]);
 }
 
 function* testChanges(state: ResolvedAuditState): EffectGen<void, string, AuditCoreModules> {
@@ -622,6 +627,10 @@ function* testChanges(state: ResolvedAuditState): EffectGen<void, string, AuditC
   }
   const allTestFiles = context.trackedFiles.filter((file) => TEST_FILE.test(file));
   const selection = selectTestsFromGraph({ affected, maybeGraph, trackedFiles: context.trackedFiles });
+  yield* withCiStepTiming(
+    "audit:select:report",
+    Effect.gen(() => reportFunctionLevelPlan({ state, allTestFiles, fileLevelRuns: selection._tag === "Everything" ? allTestFiles : selection.testFiles })),
+  );
   if (selection._tag === "Affected" && selection.testFiles.length === 0) {
     yield* Effect.log(`None of the ${selection.total} test files depends on a changed file, so no test runs`);
     return;
@@ -645,6 +654,42 @@ function* testChanges(state: ResolvedAuditState): EffectGen<void, string, AuditC
     args: ["test", ...filesToRun.map((file) => `./${file}`)],
   });
   if (exitCode !== 0) return yield* Effect.fail(`bun test exited ${exitCode}`);
+}
+
+/**
+ * Prints what the function-level plan would run next to what today's file graph runs, without changing what runs: the plan
+ * decides only once runs like these, and breaking functions on purpose, show it misses nothing. Any failure of its own is a
+ * warning, never a failed audit.
+ */
+function* reportFunctionLevelPlan(input: {
+  readonly state: ResolvedAuditState;
+  readonly allTestFiles: ReadonlyArray<string>;
+  readonly fileLevelRuns: ReadonlyArray<string>;
+}): EffectGen<void, never, AuditCoreModules> {
+  const { state, allTestFiles, fileLevelRuns } = input;
+  const { context, affected } = state;
+  if (context.changed._tag !== "Compared" || affected._tag !== "Scoped") return;
+  const { commitSha } = context.changed;
+  const report = Effect.gen(function* () {
+    const git = yield* libraryModules.Git;
+    const { localPreloadFiles } = yield* Effect.gen(() => readGlobalToolingConfig(context.rootDir));
+    const preloads = [...localPreloadFiles];
+    const plan = yield* (yield* libraryModules.SelectionPlan).plan({
+      rootDir: context.rootDir,
+      candidateFiles: context.trackedFiles,
+      // package.json and bun.lock are settled by their structural comparison: a version bump changes nothing, a dependency names its package.
+      changedFiles: affected.dirtyFiles,
+      baselineCommit: commitSha,
+      readBaselineFile: (path) => Effect.gen(() => git.readFileAtCommit({ commit: commitSha, path })),
+      changedPackages: affected.dirtyPackages,
+      units: allTestFiles.map((id) => ({ id, entryFiles: [id, ...preloads] })),
+    });
+    yield* Effect.log(reportLines({ plan, fileLevelRuns, allTestFiles }).join("\n"));
+  });
+  yield* pipe(
+    report,
+    Effect.catchCause((cause) => Effect.logWarning(`The function-level plan could not be reported: ${Cause.pretty(cause)}`)),
+  );
 }
 
 function runLintExtension<R>(extension: AuditLintExtension<R>, context: AuditContext): Effect.Effect<void, string, R> {

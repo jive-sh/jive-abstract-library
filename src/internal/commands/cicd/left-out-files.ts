@@ -11,6 +11,7 @@ import { PLATFORMS } from "../../modules/builder/interface";
 import { SPAWN_PROCESS_DEFAULTS } from "../../modules/os-platform/interface";
 import { findUntypedFolders } from "../../modules/source-checks/nested-packages";
 import { type PackageFiles, findTsconfigs } from "../../modules/source-checks/package-files";
+import { refuseRelaxedOptions } from "../../modules/source-checks/strict-options";
 import checkTypesText from "./check-types.cjs" with { type: "text" };
 
 type TypeCheckModules = LibraryModules.OSPlatform | LibraryModules.Git | FileSystem.FileSystem;
@@ -131,7 +132,8 @@ function* checkWith(
 /**
  * Type-checks every TypeScript file git tracks that the package's tsconfig.json leaves out, each with the options of the
  * tsconfig.json nearest to it, as the rules that need types do. So a test, a script or a folder with a config of its own is
- * checked without anyone having to include it.
+ * checked without anyone having to include it. A config of its own that type-checks less than the shared one fails, as the
+ * package's own does.
  */
 export function* checkLeftOutFiles(): EffectGen<void, string, TypeCheckModules> {
   const rootDir = yield* (yield* libraryModules.OSPlatform).getCurrentDirectory();
@@ -144,7 +146,12 @@ export function* checkLeftOutFiles(): EffectGen<void, string, TypeCheckModules> 
     Arr.groupBy(({ tsconfig }) => tsconfig),
   );
   const maybeOwn = yield* findOwnPackage(rootDir);
+  const ownTsconfig = resolve(rootDir, TSCONFIG_FILE);
   yield* runEvery(
-    Object.entries(groups).map(([tsconfig, group]) => Effect.gen(() => checkWith({ rootDir, tsconfig, maybeOwn, files: group.map(({ file }) => file) }))),
+    Object.entries(groups).flatMap(([tsconfig, group]) => [
+      // The type check refuses the package's own tsconfig.json itself.
+      ...(tsconfig === ownTsconfig ? [] : [Effect.gen(() => refuseRelaxedOptions({ rootDir, tsconfig }))]),
+      Effect.gen(() => checkWith({ rootDir, tsconfig, maybeOwn, files: group.map(({ file }) => file) })),
+    ]),
   );
 }

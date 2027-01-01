@@ -72,6 +72,7 @@ test(
       "Running bun lint",
       "Running type-aware rules",
       "0 problem(s) in 1 files",
+      "Nothing for the Convex query rules to check: package.json declares no convex",
       "Lint complete. The audit also checks the types, the tests and the format",
     ]) {
       expect(output).toContain(said);

@@ -154,14 +154,28 @@ export function buildPackageManifest<A, I>(
   validate: PackageManifestValidator<A> = noExtraManifestValidation,
 ): Effect.Effect<A, string, FileSystem.FileSystem> {
   return Effect.gen(function* () {
-    const jsonSchemaSource = Option.getOrElse(input.maybeJsonSchema, (): PackageJsonSchemaSource => input.schema);
-    if (yield* writePackageSchema({ rootDir: input.rootDir, schema: jsonSchemaSource })) {
+    if (yield* writePackageSchema({ rootDir: input.rootDir, schema: packageSchemaSource(input) })) {
       yield* Effect.log(`Updated ${PACKAGE_SCHEMA_FILE}`);
     }
+    return yield* checkPackageManifest(input, validate);
+  });
+}
+
+/** Validates `package.json` against the abstract's schema and runs any cross-field validation, writing nothing. */
+export function checkPackageManifest<A, I>(
+  input: PackageManifestCheckInput<A, I>,
+  validate: PackageManifestValidator<A>,
+): Effect.Effect<A, string, FileSystem.FileSystem> {
+  return Effect.gen(function* () {
     const manifest = yield* loadPackageJsonIn({ rootDir: input.rootDir, schema: input.schema });
     yield* validate(manifest);
     return manifest;
   });
+}
+
+/** What `package.schema.json` is rendered from: the editor schema when the abstract gives one, otherwise its manifest schema. */
+export function packageSchemaSource<A, I>(input: PackageManifestCheckInput<A, I>): PackageJsonSchemaSource {
+  return Option.getOrElse(input.maybeJsonSchema, (): PackageJsonSchemaSource => input.schema);
 }
 
 /**
@@ -174,7 +188,7 @@ export function auditPackageManifest<A, I>(
   validate: PackageManifestValidator<A> = noExtraManifestValidation,
 ): Effect.Effect<A, string, FileSystem.FileSystem> {
   return Effect.gen(function* () {
-    const jsonSchemaSource = Option.getOrElse(input.maybeJsonSchema, (): PackageJsonSchemaSource => input.schema);
+    const jsonSchemaSource = packageSchemaSource(input);
     const loadResult = yield* Effect.result(loadPackageJsonIn({ rootDir: input.rootDir, schema: input.schema }));
 
     if (Result.isFailure(loadResult)) {

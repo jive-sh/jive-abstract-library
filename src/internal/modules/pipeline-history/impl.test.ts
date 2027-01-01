@@ -21,8 +21,8 @@ const api = Bun.serve({
     return Response.json(answer.body, { status: answer.status });
   },
 });
-afterAll(() => {
-  api.stop(true);
+afterAll(async () => {
+  await api.stop(true);
 });
 
 /** The variables a GitHub Actions step running for a push to the `feature/x` branch has. */

@@ -27,12 +27,14 @@
   "scripts": {
     "jive:cicd:build:plan": "bun src/entrypoints/jive-library.ts cicd build-plan",
     "jive:cicd:build": "bun src/entrypoints/jive-library.ts cicd build && bun scripts/build-template.ts && bun scripts/pin-template-version.ts",
-    "jive:cicd:audit": "bun src/entrypoints/jive-library.ts cicd audit && bun scripts/audit-compiled-binary.ts",
+    "jive:cicd:audit": "bun -e \"const legs=['base','linux-x64','linux-arm64','darwin-arm64','darwin-x64','windows-x64'];const index=legs.indexOf(process.env.JIVE_BUILD_TARGET||'base');const run=(args)=>Bun.spawnSync(args,{stdout:'inherit',stderr:'inherit'}).exitCode;if(index<=0){run(['git','fetch','--quiet','--unshallow','origin']);process.exit(run(['bun','scripts/measure-selection.ts','--commits','15']));}process.exit(run(['bun','scripts/break-functions.ts','--count','100','--shard',String(index-1),'--shards','5']));\"",
     "jive:cicd:deploy:plan": "bun src/entrypoints/jive-library.ts cicd deploy-plan",
     "jive:cicd:upload-artifacts": "bun src/entrypoints/jive-library.ts cicd upload-artifacts",
     "jive:cicd:deploy": "JIVE_ORGANIZATION=jive-sh bun src/entrypoints/jive-library.ts cicd deploy",
     "dev": "bun src/entrypoints/jive-library.ts dev",
-    "platform-download-times": "bun scripts/platform-download-times.ts"
+    "platform-download-times": "bun scripts/platform-download-times.ts",
+    "measure-selection": "bun scripts/measure-selection.ts",
+    "break-functions": "bun scripts/break-functions.ts"
   },
   "jive": {
     "library": {

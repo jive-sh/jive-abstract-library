@@ -2,6 +2,7 @@ import { Effect, type FileSystem, Option, Result } from "effect";
 import type { EffectGen } from "effective-modules";
 import { TYPESCRIPT_FILE } from "../../common/typescript";
 import { libraryModules, type LibraryModules } from "../index";
+import { declaresConvex, findConvexScanProblems } from "./convex-scans";
 import type { PackageFiles } from "./package-files";
 import { formatChange } from "./format-change";
 import { bunToolCommand, listedPaths, named, runBunTool } from "./shipped-bun";
@@ -42,6 +43,9 @@ const FIX_LINT_FINDINGS =
   " For a no-unsafe rule, the value is any: decode it with Effect's Schema, or declare its type where it comes from." +
   " Where the type can't be resolved, nothing declares it: install the package that does, or add its library, such as DOM, to lib in tsconfig.json";
 const FIX_TYPED_FINDINGS = "fix each finding above: it names the file, the line, the rule and what to use instead";
+const FIX_CONVEX_FINDINGS =
+  "fix each finding above: it names the file, the line, the rule and what to use instead. A query that has to read many documents" +
+  " reads them a page at a time, with .paginate(...) over an index";
 
 /** The line above the patch of a failed format check. */
 export const CHANGE_HEADER = "The change bun fmt wants, as a patch: save it from the next line on as a file, and run git apply <file> in the package's folder";
@@ -97,6 +101,23 @@ const typedRules: SourceCheck = {
   },
 };
 
+const convexScans: SourceCheck = {
+  name: "Convex query rules",
+  timingStep: "audit:lint-scans",
+  *run({ rootDir, files, untyped }) {
+    if (!(yield* declaresConvex(rootDir))) {
+      yield* Effect.log("Nothing for the Convex query rules to check: package.json declares no convex");
+      return;
+    }
+    const typed = files.filter((file) => TYPESCRIPT_FILE.test(file) && !untyped.includes(file));
+    const findings = yield* findConvexScanProblems({ rootDir, files: typed });
+    const annotated = Option.isSome(yield* (yield* libraryModules.OSPlatform).readEnv("GITHUB_ACTIONS"));
+    for (const finding of findings) yield* Effect.log(printFinding(finding, { annotated }));
+    yield* Effect.log(`${findings.length} Convex query problem(s) in ${typed.length} files`);
+    if (findings.length > 0) return yield* Effect.fail(FIX_CONVEX_FINDINGS);
+  },
+};
+
 const format: SourceCheck = {
   name: "bun fmt",
   timingStep: "audit:fmt",
@@ -124,7 +145,7 @@ const format: SourceCheck = {
 };
 
 /** The checks that lint. `bun lint` alone isn't enough: it says nothing of what the type-aware rules would find. */
-export const LINT_CHECKS: ReadonlyArray<SourceCheck> = [lint, typedRules];
+export const LINT_CHECKS: ReadonlyArray<SourceCheck> = [lint, typedRules, convexScans];
 
 /** Every check the audit runs on a package's source, in order. */
 export const SOURCE_CHECKS: ReadonlyArray<SourceCheck> = [...LINT_CHECKS, format];

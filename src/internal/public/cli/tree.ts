@@ -68,7 +68,7 @@ export interface CommandInput<Flags extends FlagSet> {
 
 /** What a command does with what was typed after it. */
 interface Program<Flags extends FlagSet, E, R> {
-  run(input: CommandInput<Flags>): Effect.Effect<void, E, R>;
+  run(input: CommandInput<Flags>): Effect.fn.Return<void, E, R>;
 }
 
 /**
@@ -212,7 +212,17 @@ interface CommandOptions<Flags extends FlagSet, Eff extends AnyEffect> extends D
 export function command<const Flags extends FlagSet, Eff extends AnyEffect = never>(
   options: CommandOptions<Flags, Eff>,
 ): Command<NoInfer<Flags>, ErrorOf<NoInfer<Eff>>, ServicesOf<NoInfer<Eff>> | FlagServices<NoInfer<Flags>>> {
-  return new Command(options.description, options.flags, { run: (input: CommandInput<Flags>) => Effect.gen(() => options.run(input)) }, false, Option.none());
+  return new Command(
+    options.description,
+    options.flags,
+    {
+      *run(input: CommandInput<Flags>) {
+        yield* Effect.gen(() => options.run(input));
+      },
+    },
+    false,
+    Option.none(),
+  );
 }
 
 interface PassThroughOptions<Eff extends AnyEffect, CompleteEff extends AnyEffect> extends Described {
@@ -232,7 +242,11 @@ export function passThroughCommand<Eff extends AnyEffect = never, CompleteEff ex
   return new Command<NoFlags, ErrorOf<Eff>, ServicesOf<Eff> | ServicesOf<CompleteEff>>(
     options.description,
     {},
-    { run: ({ args }) => Effect.gen(() => options.run({ args })) },
+    {
+      *run({ args }) {
+        yield* Effect.gen(() => options.run({ args }));
+      },
+    },
     true,
     Option.map(options.maybeComplete, (complete) => (words) => Effect.gen(() => complete(words))),
   );

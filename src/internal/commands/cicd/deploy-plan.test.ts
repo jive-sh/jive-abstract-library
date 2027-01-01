@@ -28,8 +28,8 @@ const registry = Bun.serve({
   },
 });
 const scratch = mkdtempSync(join(tmpdir(), "deploy-plan-test-"));
-afterAll(() => {
-  registry.stop(true);
+afterAll(async () => {
+  await registry.stop(true);
   rmSync(scratch, { recursive: true, force: true });
 });
 

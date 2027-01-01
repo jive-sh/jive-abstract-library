@@ -4,7 +4,8 @@
  * What lives here: the shape a package.json must have to be built by this abstract, the release helpers a
  * package's own deploy script may need, the dev server, daemon registration, upgrades, and the pieces every
  * other abstract builds its own CLI from: `makeCicdCommandFactory` (the six hooks' input reading, output printing
- * and exit handling), `runLibraryHook` (one of this package's own hooks, run as a step of that abstract's),
+ * and exit handling), `defineBuildCommand` (this package's build, with the abstract's own step before the local
+ * install), `runLibraryHook` (one of this package's own hooks, run as a step of that abstract's),
  * `makeJivePackageJsonSchema` (the fields every Jive package has, plus that abstract's own block),
  * `discoverLibrarySchema` and `resolveCopyEntries` (the `library` block narrowed to a package's files, and the build's
  * check of `jive.library.copy`, each taking the paths the extending abstract's own build writes) and `loadPackageJson`. An abstract imports these rather than restating them. A package's own modules run host
@@ -77,6 +78,7 @@ export {
   type DefineAuditCommandInput,
   type RunAuditInput,
 } from "./internal/public/audit";
+export { defineBuildCommand, type DefineBuildCommandInput, type FinishBaseInput } from "./internal/public/build";
 export { CI_STEP_TIMINGS_ENV, recordCiStepTiming, withCiStepTiming, type CiStepOutcome, type CiStepTiming } from "./internal/public/ci-step-timing";
 export {
   CI_TELEMETRY_ACTIVE_ENV,
@@ -209,3 +211,4 @@ export {
   type ITestSelection,
   type Remote,
 } from "./internal/public/test-selection";
+export { findConvexScanProblems, printFinding, type Finding } from "./internal/public/convex-scans";

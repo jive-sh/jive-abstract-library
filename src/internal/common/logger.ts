@@ -51,7 +51,9 @@ function styleForLevel(level: LogLevel.LogLevel, text: string): string {
       return styleText("red", text);
     case "Fatal":
       return styleText(["bold", "red"], text);
-    default:
+    case "All":
+    case "Info":
+    case "None":
       return text;
   }
 }

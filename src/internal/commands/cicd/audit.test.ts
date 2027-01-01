@@ -1,7 +1,20 @@
 import { afterAll, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { BunFileSystem } from "@effect/platform-bun";
@@ -881,7 +894,7 @@ function makeWindowsReader(): string {
 
 function expectWindowsCheckoutBack(dir: string, entries: ReadonlyArray<string>): void {
   expectCheckoutBack(dir);
-  expect(readdirSync(dir).sort()).toEqual(entries);
+  expect(readdirSync(dir).sort()).toEqual([...entries]);
   expect(realpathSync(join(dir, NODE_MODULES_DIR))).toBe(realpathSync(NODE_MODULES));
   expect(existsSync(join(dir, "dist", "windows-x64", "multi-call-binary.exe"))).toBe(true);
 }

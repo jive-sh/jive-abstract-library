@@ -1,52 +1,58 @@
-import { Effect, FileSystem, Result, pipe } from "effect";
-import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { Effect, FileSystem, pipe } from "effect";
+import type { EffectGen } from "effective-modules";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { LOCK_RETRY_BUDGET, retryWhileBrieflyLocked } from "../common/briefly-locked";
 import { acquireUseCleanUp } from "../common/clean-up";
 import { NODE_MODULES_DIR } from "../common/constants";
+import { runEvery } from "../common/run-every";
 
-/** What a folder moved out of reach is renamed to, beside where it was, so a run killed before it moves it back says where it went. */
+/** Beside the checkout so even a killed audit leaves the original files on the same volume, at a predictable path. */
 export const OUT_OF_REACH_SUFFIX = ".out-of-reach-for-jive-audit";
 
-/** A folder moved out of reach, and where it went. */
-interface MovedFolder {
+interface CheckoutEntry {
   readonly path: string;
   readonly movedTo: string;
 }
 
-/** The folders a command run by `withBuildCheckoutOutOfReach` cannot reach. */
+interface CheckoutMoves {
+  readonly restore: Array<Effect.Effect<void, string>>;
+  readonly paths: Array<string>;
+}
+
 export interface BuildCheckoutOutOfReach {
   /** The checkout, as given and with its links followed, then every node_modules folder above it or above the commands' folder. */
   readonly paths: ReadonlyArray<string>;
 }
 
 /**
- * Runs `use` while `checkout`, and every node_modules folder in or above `commandDir` or above `checkout`, are renamed
- * away, so a command started from `commandDir` reaches none of them, as on a machine that never had the checkout. Each
- * folder is moved back when `use` ends, also when it fails or is interrupted (a SIGINT or SIGTERM to the audit
- * interrupts it); only a process killed outright leaves them at `<name>.out-of-reach-for-jive-audit`, beside where
- * they were. A move another process blocks is tried again for `LOCK_RETRY_BUDGET`; a folder that still can't be moved
- * back fails the audit, naming it and where it is, after the failure of `use` when that failed too.
- *
- * Renaming needs no permission or tool a runner may lack, and works on Linux and macOS. Windows refuses to rename a
- * folder that is any process's working directory, and the checkout is that of the shell and `bun run` that started
- * the audit, so the audit does not call this on Windows. Nor does it outside GitHub Actions, where other programs may
- * be using these folders.
+ * Only on GitHub Actions. Linux and macOS let us rename the whole checkout. Windows keeps the shell's working
+ * directory and the running audit executable in place, so move their contents and siblings instead. Register each
+ * undo before the next move, so even a lock halfway through setup restores everything already moved.
  */
 export function withBuildCheckoutOutOfReach<A, R>(
   input: { readonly checkout: string; readonly commandDir: string },
   use: (outOfReach: BuildCheckoutOutOfReach) => Effect.Effect<A, string, R>,
 ): Effect.Effect<A, string, R | FileSystem.FileSystem> {
   return acquireUseCleanUp(
-    moveOutOfReach(input),
-    ({ moved, checkoutAsGiven }) => use({ paths: [...new Set([checkoutAsGiven, ...moved.map(({ path }) => path)])] }),
-    ({ moved }) => moveBack(moved),
+    Effect.sync((): CheckoutMoves => ({ restore: [], paths: [] })),
+    (moves) =>
+      Effect.gen(function* () {
+        yield* Effect.uninterruptible(moveOutOfReach({ ...input, moves }));
+        return yield* use({ paths: [...new Set([input.checkout, ...moves.paths])] });
+      }),
+    (moves) =>
+      Effect.gen(function* () {
+        yield* runEvery(moves.restore.reverse());
+        if (moves.paths.length > 0) yield* Effect.log(`Moved ${moves.paths.join(", ")} back`);
+      }),
   );
 }
 
 function moveOutOfReach(input: {
   readonly checkout: string;
   readonly commandDir: string;
-}): Effect.Effect<{ readonly moved: ReadonlyArray<MovedFolder>; readonly checkoutAsGiven: string }, string, FileSystem.FileSystem> {
+  readonly moves: CheckoutMoves;
+}): Effect.Effect<void, string, FileSystem.FileSystem> {
   return Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const realPathOf = (path: string) =>
@@ -72,60 +78,59 @@ function moveOutOfReach(input: {
       if (isThere) folders.push(candidate);
     }
 
-    const moved: Array<MovedFolder> = [];
-    for (const path of folders) {
-      const movedTo = join(dirname(path), `${basename(path)}${OUT_OF_REACH_SUFFIX}`);
-      const moving = yield* Effect.result(moveFolder({ path, movedTo }));
-      if (Result.isFailure(moving)) {
-        const movedBack = yield* Effect.result(moveBack(moved));
-        return yield* Effect.fail(Result.isFailure(movedBack) ? `${moving.failure}\n✗ ${movedBack.failure}` : moving.failure);
+    const executable = process.platform === "win32" ? (yield* realPathOf(process.execPath)) : process.execPath;
+    function* move(entry: CheckoutEntry): EffectGen<void, string> {
+      const { path, movedTo } = entry;
+      const cannotMove = (reason: string) => `Cannot move ${path} out of the compiled commands' reach: ${reason}`;
+      if (process.platform === "win32" && (path === checkout || isInside({ folder: executable, container: path }))) {
+        if (relative(path, executable) === "") return;
+        yield* pipe(
+          fs.makeDirectory(movedTo),
+          Effect.mapError((e) => cannotMove(`Cannot create ${movedTo}: ${e.message}. Check for files left by an earlier audit before retrying.`)),
+        );
+        // Never remove a backup recursively: failed restores must leave the originals available for recovery.
+        input.moves.restore.push(
+          retryWhileBrieflyLocked({
+            operation: fs.remove(movedTo),
+            describe: (reason) => `Cannot remove ${movedTo}: ${reason}. Check for files to restore to ${path}.`,
+            budget: LOCK_RETRY_BUDGET,
+          }),
+        );
+        const names = yield* pipe(
+          fs.readDirectory(path),
+          Effect.mapError((e) => cannotMove(e.message)),
+        );
+        for (const name of [...names].sort()) yield* move({ path: join(path, name), movedTo: join(movedTo, name) });
+        return;
       }
-      moved.push({ path, movedTo });
-    }
-    yield* Effect.log(`Moved ${folders.join(", ")} out of reach while the compiled commands run, as on a machine that never had the checkout`);
-    return { moved, checkoutAsGiven: input.checkout };
-  });
-}
 
-function moveFolder(folder: MovedFolder): Effect.Effect<void, string, FileSystem.FileSystem> {
-  return Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const cannotMove = (reason: string) => `Cannot move ${folder.path} out of the compiled commands' reach: ${reason}`;
-    const isTaken = yield* pipe(
-      fs.exists(folder.movedTo),
-      Effect.mapError((e) => cannotMove(e.message)),
-    );
-    if (isTaken) {
-      return yield* Effect.fail(
-        cannotMove(
-          `${folder.movedTo} is already there, left by an audit killed before it could move it back. Move it back to ${folder.path},` +
-            ` or delete it if ${folder.path} is there again, and run the audit again.`,
-        ),
+      const isTaken = yield* pipe(
+        fs.exists(movedTo),
+        Effect.mapError((e) => cannotMove(e.message)),
       );
-    }
-    yield* retryWhileBrieflyLocked({ operation: fs.rename(folder.path, folder.movedTo), describe: cannotMove, budget: LOCK_RETRY_BUDGET });
-  });
-}
-
-/** Moves each folder back, the last moved first, and tries every one even when one fails. */
-function moveBack(moved: ReadonlyArray<MovedFolder>): Effect.Effect<void, string, FileSystem.FileSystem> {
-  return Effect.gen(function* () {
-    if (moved.length === 0) return;
-    const fs = yield* FileSystem.FileSystem;
-    const failures: Array<string> = [];
-    for (const folder of [...moved].reverse()) {
-      const result = yield* Effect.result(
-        retryWhileBrieflyLocked({
-          operation: fs.rename(folder.movedTo, folder.path),
-          describe: (reason) => `Cannot move ${folder.movedTo} back to ${folder.path}: ${reason}. Move it back before anything else uses it.`,
-          budget: LOCK_RETRY_BUDGET,
+      if (isTaken) return yield* Effect.fail(cannotMove(`${movedTo} already exists. Check for files to restore to ${path} before retrying.`));
+      yield* retryWhileBrieflyLocked({ operation: fs.rename(path, movedTo), describe: cannotMove, budget: LOCK_RETRY_BUDGET });
+      input.moves.restore.push(
+        Effect.gen(function* () {
+          const occupied = yield* pipe(
+            fs.exists(path),
+            Effect.mapError((e) => `Cannot check ${path} before restoring ${movedTo}: ${e.message}`),
+          );
+          if (occupied) return yield* Effect.fail(`Cannot restore ${movedTo} over a new ${path}. Move the new entry aside and restore the original.`);
+          yield* retryWhileBrieflyLocked({
+            operation: fs.rename(movedTo, path),
+            describe: (reason) => `Cannot move ${movedTo} back to ${path}: ${reason}. Move it back before anything else uses it.`,
+            budget: LOCK_RETRY_BUDGET,
+          });
         }),
       );
-      if (Result.isFailure(result)) failures.push(result.failure);
     }
-    // The command prints the first `✗` itself.
-    if (failures.length > 0) return yield* Effect.fail(failures.join("\n✗ "));
-    yield* Effect.log(`Moved ${moved.map(({ path }) => path).join(", ")} back`);
+
+    for (const path of folders) {
+      yield* move({ path, movedTo: `${path}${OUT_OF_REACH_SUFFIX}` });
+      input.moves.paths.push(path);
+    }
+    yield* Effect.log(`Moved ${folders.join(", ")} out of reach while the compiled commands run, as on a machine that never had the checkout`);
   });
 }
 
@@ -137,5 +142,5 @@ function foldersAbove(folder: string): ReadonlyArray<string> {
 
 function isInside(input: { readonly folder: string; readonly container: string }): boolean {
   const path = relative(input.container, input.folder);
-  return path === "" || (!path.startsWith("..") && !isAbsolute(path));
+  return path === "" || (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path));
 }

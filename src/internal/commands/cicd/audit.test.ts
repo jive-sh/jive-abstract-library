@@ -869,6 +869,11 @@ test.skipIf(Option.isNone(maybeHostPlatform) || process.platform === "win32")(
   60_000,
 );
 
+const WINDOWS_DISPATCHER = `if (basename(process.execPath).toLowerCase() === "multi-call-binary.exe") {
+  console.error(${JSON.stringify(DISPATCHER_NOTICE)});
+  process.exit(1);
+}`;
+
 function compileWindowsLeg(dir: string): void {
   const compiled = Bun.spawnSync(["bun", "build", "--compile", "vendor/entry.ts", "--outfile", join("dist", "windows-x64", "multi-call-binary.exe")], {
     cwd: dir,
@@ -884,7 +889,7 @@ function makeWindowsReader(): string {
     [
       'import { readFileSync } from "node:fs";',
       'import { basename } from "node:path";',
-      `if (basename(process.execPath).toLowerCase() === "multi-call-binary.exe") { console.error(${JSON.stringify(DISPATCHER_NOTICE)}); process.exit(1); }`,
+      WINDOWS_DISPATCHER,
       `console.log(readFileSync(${JSON.stringify(join(dir, "build-data.txt"))}, "utf8"));`,
     ].join("\n"),
   );
@@ -920,13 +925,67 @@ test.skipIf(process.platform !== "win32")(
 );
 
 test.skipIf(process.platform !== "win32")(
+  "on Windows, hides files beside the running audit executable and restores them after a successful smoke test",
+  async () => {
+    const dir = makeNativeLeg({ binary: () => "", files: { "tools/bin/data.txt": "original", "vendor/entry.ts": "" } });
+    const command = join(dir, "tools", "bin", `${CLI_CMD_NAME}.exe`);
+    copyFileSync(Option.getOrThrow(maybeCompiled), command);
+    const entries = readdirSync(dir).sort();
+    writeFileSync(
+      join(dir, "vendor", "entry.ts"),
+      [
+        'import { readdirSync } from "node:fs";',
+        'import { basename } from "node:path";',
+        `if (readdirSync(${JSON.stringify(dir)}).join() !== "tools") process.exit(5);`,
+        `if (readdirSync(${JSON.stringify(dirname(command))}).join() !== ${JSON.stringify(basename(command))}) process.exit(6);`,
+        WINDOWS_DISPATCHER,
+        'console.log("demo 1.0.0");',
+      ].join("\n"),
+    );
+    compileWindowsLeg(dir);
+    const launch = { cmd: [command, "cicd", "audit"], argv0: CLI_CMD_NAME };
+    const { output, exitCode } = await audit({ dir, launch }, { JIVE_BUILD_TARGET: "windows-x64" });
+    expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+    expect(output).toContain("Native binary smoke-test passed for dist/windows-x64/multi-call-binary.exe (demo)");
+    expect(readFileSync(join(dir, "tools", "bin", "data.txt"), "utf8")).toBe("original");
+    expectWindowsCheckoutBack(dir, entries);
+  },
+  90_000,
+);
+
+test.skipIf(process.platform !== "win32")(
+  "on Windows, refuses to reuse a backup left by an interrupted audit",
+  async () => {
+    const dir = makeWindowsReader();
+    const entries = readdirSync(dir).sort();
+    const backup = `${dir}${OUT_OF_REACH_SUFFIX}`;
+    mkdirSync(backup);
+    packageDirs.push(backup);
+    writeFileSync(join(backup, "build-data.txt"), "previous");
+    const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "windows-x64" });
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    expect(output).toContain(`Cannot create ${backup}`);
+    expect(readdirSync(dir).sort()).toEqual(entries);
+    expect(readFileSync(join(dir, "build-data.txt"), "utf8")).toBe("demo 1.0.0");
+    expect(readFileSync(join(backup, "build-data.txt"), "utf8")).toBe("previous");
+  },
+  90_000,
+);
+
+test.skipIf(process.platform !== "win32")(
   "on Windows, restores earlier moves and refuses to run the binary when a checkout directory stays locked",
   async () => {
     const dir = makeWindowsReader();
     const locked = join(dir, "zz-held");
     mkdirSync(locked);
     const entries = readdirSync(dir).sort();
-    const holder = spawn("bun", ["-e", 'require("node:fs").writeFileSync("ready", ""); setTimeout(() => {}, 60_000);'], {
+    const observe = [
+      'const fs = require("node:fs");',
+      'fs.writeFileSync("ready", "");',
+      'const timer = setInterval(() => { if (!fs.existsSync("../build-data.txt")) { fs.writeFileSync("moved", ""); clearInterval(timer); } }, 50);',
+      "setTimeout(() => process.exit(0), 60_000);",
+    ].join("\n");
+    const holder = spawn("bun", ["-e", observe], {
       cwd: locked,
       detached: true,
       stdio: "ignore",
@@ -943,6 +1002,7 @@ test.skipIf(process.platform !== "win32")(
       expect(output).toContain(`Cannot move ${locked} out of the compiled commands' reach`);
       expect(output).toContain("still so after trying for 10s");
       expect(output).not.toContain("out of reach while the compiled commands run");
+      expect(existsSync(join(locked, "moved"))).toBe(true);
       expect(readFileSync(join(dir, "build-data.txt"), "utf8")).toBe("demo 1.0.0");
       expectWindowsCheckoutBack(dir, entries);
     } finally {
@@ -981,7 +1041,7 @@ function makeWindowsLeg(input: { readonly holder: Holder; readonly holdSeconds: 
         'import { existsSync } from "node:fs";',
         'import { basename, dirname, join } from "node:path";',
         'const flag = process.argv.length > 2 ? process.argv[2] : "";',
-        `if (basename(process.execPath).toLowerCase() === "multi-call-binary.exe") { console.error(${JSON.stringify(DISPATCHER_NOTICE)}); process.exit(1); }`,
+        WINDOWS_DISPATCHER,
         `if (flag === "--hold") setTimeout(() => {}, ${input.holdSeconds * 1000});`,
         "else {",
         `  if (flag === "--help") { ${starts[input.holder]} }`,

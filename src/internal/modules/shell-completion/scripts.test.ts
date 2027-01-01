@@ -166,8 +166,10 @@ describe.skipIf(skipMissing("zsh"))("zsh", () => {
 
 describe.skipIf(skipMissing("fish"))("fish", () => {
   /** fish's own `complete -C` completes a command line without a terminal. */
-  const tab = (environment: Record<string, string>, line: string) =>
-    shellOutput(["fish", "--no-config", "-c", `source "$XDG_CONFIG_HOME/fish/completions/fixturecli.fish"; complete -C '${line}'`], environment);
+  const tab = (environment: Record<string, string>, line: string) => {
+    const executable = allowMissingShells ? "fish" : Option.getOrThrow(environmentVariable("JIVE_TEST_FISH"));
+    return shellOutput([executable, "--no-config", "-c", `source "$XDG_CONFIG_HOME/fish/completions/fixturecli.fish"; complete -C '${line}'`], environment);
+  };
 
   test("offers values with descriptions", async () => {
     const environment = await setUpFor("fish");

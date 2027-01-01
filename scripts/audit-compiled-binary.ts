@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { checkEnvironment, environmentVariable } from "../src/internal/common/environment";
 import { BUILD_TARGET_ENV_VAR_NAME } from "../src/internal/common/pipeline-context";
+import { findPlatformById } from "../src/internal/modules/builder/interface";
 
 const ROOT = resolve(import.meta.dir, "..");
 const AUDIT_TEST_FILE = "./src/internal/commands/cicd/audit.test.ts";
@@ -61,7 +62,45 @@ const runInstallTests = Effect.gen(function* () {
   if (exitCode !== 0) return yield* Effect.fail(`package install tests exited with code ${exitCode}`);
 });
 
-const result = await Effect.runPromise(pipe(runCompiledTests, Effect.andThen(runInstallTests), Effect.result));
+/** Run independently of base's changed-file selection. Bun exits zero for skipped tests and filters that match nothing. */
+const runCompletionTests = Effect.gen(function* () {
+  const maybePlatform = Option.flatMap(environmentVariable(BUILD_TARGET_ENV_VAR_NAME), (target) => findPlatformById(target.trim()));
+  if (Option.isNone(maybePlatform)) return;
+  const { id, os } = maybePlatform.value;
+  const maybeFish = Option.fromNullOr(Bun.which("fish"));
+  yield* Effect.log(`${id}: fish on PATH: ${Option.getOrElse(maybeFish, () => "absent (#25 remains open)")}`);
+  const suites = [{ executable: "pwsh", name: "PowerShell", tests: 1 }];
+  if (os !== "win32") {
+    suites.push({ executable: "bash", name: "bash", tests: 2 });
+    if (os === "darwin") suites.push({ executable: "zsh", name: "zsh", tests: 3 });
+    if (Option.isSome(maybeFish)) suites.push({ executable: "fish", name: "fish", tests: 1 });
+  }
+  for (const { executable } of suites) {
+    if (Option.isNone(Option.fromNullOr(Bun.which(executable)))) return yield* Effect.fail(`${id}: required shell ${executable} is missing from PATH`);
+  }
+
+  const pattern = `^(${suites.map(({ name }) => name).join("|")}) `;
+  const child = yield* Effect.try({
+    try: () =>
+      Bun.spawnSync([process.execPath, "test", "./src/internal/modules/shell-completion/scripts.test.ts", "--test-name-pattern", pattern], {
+        cwd: ROOT,
+        env: { ...Record.remove(checkEnvironment(), BUILD_TARGET_ENV_VAR_NAME), NO_COLOR: "1" },
+      }),
+    catch: (cause) => `${id}: could not run shell completion tests: ${String(cause)}`,
+  });
+  process.stdout.write(child.stdout);
+  process.stderr.write(child.stderr);
+  if (child.exitCode !== 0) return yield* Effect.fail(`${id}: shell completion tests exited with code ${child.exitCode}`);
+
+  const lines = Bun.stripANSI(`${child.stdout.toString()}\n${child.stderr.toString()}`).split(/\r?\n/);
+  if (lines.some((line) => /^\((skip|todo)\)/.test(line))) return yield* Effect.fail(`${id}: a shell completion test was skipped`);
+  for (const { name, tests } of suites) {
+    const passed = lines.filter((line) => line.startsWith(`(pass) ${name} > `)).length;
+    if (passed < tests) return yield* Effect.fail(`${id}: expected at least ${tests} passing ${name} completion tests, got ${passed}`);
+  }
+});
+
+const result = await Effect.runPromise(pipe(runCompiledTests, Effect.andThen(runInstallTests), Effect.andThen(runCompletionTests), Effect.result));
 if (Result.isFailure(result)) {
   process.stderr.write(`✗ ${result.failure}\n`);
   process.exit(1);

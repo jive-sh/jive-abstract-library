@@ -44,7 +44,7 @@ const {
 } = require("fs");
 const { createHash } = require("crypto");
 const { homedir, userInfo } = require("os");
-const { basename, delimiter, dirname, join } = require("path");
+const { basename, delimiter, dirname, join, relative } = require("path");
 
 /**
  * What package.json's "bin" names, so what a package manager links to and people start: a launcher per command
@@ -256,10 +256,8 @@ function installedJsonPath(packageDir) {
  * this says the commands are stale: after an install or upgrade the package manager skipped this script for. They are also
  * stale when installed.json is missing or can't be read, and setting up again writes it anew.
  */
-function commandsAreCurrent(input) {
+function commandsAreCurrent(pkg, platformPackage) {
   if (process.platform !== "win32") return false;
-  const pkg = readPackage(input.packageDir);
-  const platformPackage = currentPlatformPackage(pkg);
   if (!pkg.commands.every((command) => existsSync(commandTarget({ packageDir: pkg.packageDir, command })))) return false;
 
   try {
@@ -321,11 +319,11 @@ function startThroughShell(launcherPath) {
  * Points every command at the installed platform package's program: on macOS and Linux each launcher in bin/ is replaced
  * by a hard link to it, which the shell then starts from commands/; on Windows a .exe beside each launcher in bin/, with
  * installed.json recording the version, unless the commands are already that version's. On macOS and Linux any number of
- * runs may do this at once, and one that is stopped halfway leaves commands that work.
+ * runs may do this at once, and one that is stopped halfway leaves commands that work. Returns whether it linked them.
  */
 function linkCommands(pkg) {
   const platformPackage = currentPlatformPackage(pkg);
-  if (commandsAreCurrent({ packageDir: pkg.packageDir })) return;
+  if (commandsAreCurrent(pkg, platformPackage)) return false;
 
   const firstTargetPath = commandTarget({ packageDir: pkg.packageDir, command: pkg.commands[0] });
   linkOrCopyFirstExecutable(platformPackage.binaryPath, firstTargetPath);
@@ -336,10 +334,11 @@ function linkCommands(pkg) {
 
   if (process.platform === "win32") {
     writeFileSync(installedJsonPath(pkg.packageDir), jsonFileText({ version: platformPackage.version }));
-    return;
+  } else {
+    // Last, once every program is there for the shell to start.
+    for (const command of pkg.commands) startThroughShell(join(pkg.packageDir, COMMANDS_DIR, command));
   }
-  // Last, once every program is there for the shell to start.
-  for (const command of pkg.commands) startThroughShell(join(pkg.packageDir, COMMANDS_DIR, command));
+  return true;
 }
 
 /* ------------------------------------------------------------------ Tab completion ---------- */
@@ -1002,24 +1001,21 @@ function startDaemons({ pkg, names, installing }) {
 }
 
 /**
- * Sets up the package at `packageDir`: links its commands to the installed platform package's program, registers its
- * daemons (or, with `repairOnly`, removes this copy's registrations), and with `setUpCompletion` asks its completion
- * commands to set up Tab completion.
- *
- * Every step replaces what an earlier run did rather than assuming it is the first: package.json's postinstall names
- * this file, and a package manager may run it again at any later install (bun reruns a trusted folder dependency's on
- * later global installs). A daemon whose unit file and executable that rerun finds unchanged keeps running.
+ * The launcher supplies its real directory even through a package manager's link. A folder named dist/base alone
+ * says nothing about who built it. The source package above the build must be the same Jive package.
  */
-function setUp(input) {
-  const pkg = readPackage(input.packageDir);
-  linkCommands(pkg);
-  startUsing(pkg, input);
-}
-
-/** What follows once the commands are linked: the daemons and Tab completion. */
-function startUsing(pkg, input) {
-  registerDaemons(pkg, input.repairOnly);
-  if (input.setUpCompletion) setUpMissingCompletion(pkg);
+function isCheckoutBuild(pkg) {
+  const root = dirname(dirname(pkg.packageDir));
+  if (relative(join(root, "dist", "base"), pkg.packageDir) !== "") return false;
+  const source = join(root, "package.json");
+  try {
+    const manifest = JSON.parse(readFileSync(source, "utf-8"));
+    return manifest.name === pkg.name && "jive" in manifest;
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    console.error(`Cannot read ${source}, leaving daemons unchanged: ${reasonOf(error)}`);
+    return true;
+  }
 }
 
 /** Whether this run is the package's first: the one that makes the file. */
@@ -1034,28 +1030,24 @@ function isFirstRun(packageDir) {
 }
 
 /**
- * Leaves `command`'s program where its launcher starts it. Every run that gets here links the commands, since each needs
- * its own at once. Only the first registers the daemons and sets up Tab completion: runs side by side would stop each
- * other's daemons and write the same startup file.
+ * On Windows the launcher runs every time, so only a repair needs setup. On macOS and Linux concurrent first runs
+ * each need their command linked at once, but only one should register daemons or set up completion.
  */
 function setUpForRun(input) {
   const { packageDir, command, setUpCompletion } = input;
-  if (process.platform === "win32") {
-    if (!commandsAreCurrent({ packageDir })) setUp({ packageDir, repairOnly: false, setUpCompletion });
-    return;
-  }
-
   const pkg = readPackage(packageDir);
   try {
-    linkCommands(pkg);
-    if (!isFirstRun(packageDir)) return;
+    if (!linkCommands(pkg)) return;
+    if (process.platform !== "win32" && !isFirstRun(packageDir)) return;
   } catch (error) {
     if (!NOT_WRITABLE.includes(error.code)) throw error;
     fail(
       `${pkg.name} was installed without running its install script, so its first run sets it up, and this user can't write ${packageDir} (${reasonOf(error)}). Run ${command} once as a user who can.`,
     );
   }
-  startUsing(pkg, { repairOnly: false, setUpCompletion });
+  // Even repair-only registration prunes records and logs, which a checkout command must leave alone.
+  if (!isCheckoutBuild(pkg)) registerDaemons(pkg, false);
+  if (setUpCompletion) setUpMissingCompletion(pkg);
 }
 
 // What a command's launcher uses, plus log rotation helpers tested for parity with the library.
@@ -1072,5 +1064,8 @@ module.exports = {
 // Run as package.json's postinstall (`node ./postinstall.cjs`); a launcher only uses the exports above.
 if (require.main === module) {
   const repairOnly = process.argv.includes(REPAIR_ONLY_FLAG);
-  setUp({ packageDir: realpathSync(__dirname), repairOnly, setUpCompletion: !repairOnly });
+  const pkg = readPackage(realpathSync(__dirname));
+  linkCommands(pkg);
+  registerDaemons(pkg, repairOnly);
+  if (!repairOnly) setUpMissingCompletion(pkg);
 }

@@ -964,7 +964,9 @@ test.skipIf(process.platform !== "win32")(
     writeFileSync(join(backup, "build-data.txt"), "previous");
     const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "windows-x64" });
     expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
-    expect(output).toContain(`Cannot create ${backup}`);
+    // The runner may expand its temporary folder from an 8.3 alias to the full path.
+    expect(output).toContain("Cannot create ");
+    expect(output).toContain(`${basename(backup)}:`);
     expect(readdirSync(dir).sort()).toEqual(entries);
     expect(readFileSync(join(dir, "build-data.txt"), "utf8")).toBe("demo 1.0.0");
     expect(readFileSync(join(backup, "build-data.txt"), "utf8")).toBe("previous");
@@ -999,7 +1001,8 @@ test.skipIf(process.platform !== "win32")(
       expect(existsSync(ready)).toBe(true);
       const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "windows-x64" });
       expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
-      expect(output).toContain(`Cannot move ${locked} out of the compiled commands' reach`);
+      expect(output).toContain("Cannot move ");
+      expect(output).toContain(`${join(basename(dir), basename(locked))} out of the compiled commands' reach`);
       expect(output).toContain("still so after trying for 10s");
       expect(output).not.toContain("out of reach while the compiled commands run");
       expect(existsSync(join(locked, "moved"))).toBe(true);

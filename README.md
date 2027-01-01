@@ -222,6 +222,10 @@ install leaves a running daemon alone, and starts it only if the service manager
 install registers nothing. Everything the install step prints goes to stderr: when the package manager skips it
 (`bun x`), a command's first run does it, and that command's stdout stays the command's own.
 
+When you run a command from a checkout's own `dist/base` directory, even through a symlink, the launcher can repair
+command links and set up shell completion. It leaves daemon registrations and logs untouched. If you explicitly install
+that folder with `bun add -g --trust ./dist/base`, the install script still registers the daemons.
+
 - **Bounded daemon log rotation**: each daemon logs to `~/.jive/logs/<daemon-id>.log` in append mode across macOS,
   Linux and Windows. Once that file reaches 10 MiB, copy-truncate rotation moves at most the last 10 MiB into
   `<daemon-id>.log.1`, shifts existing backups up to 3 rotated generations (`.log.1` through `.log.3`, capping each

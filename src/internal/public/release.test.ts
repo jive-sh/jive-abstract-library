@@ -53,12 +53,8 @@ async function standalone(scenario: "listed" | "delayed" | "refused" | "corrupt"
   const missing = { exitCode: 1, stdout: "", stderr: "npm error code E404" };
   let delayed = scenario === "delayed";
   const os = OSPlatformImpl.mockLayer({
-    *findExecutable() {
-      return Option.none();
-    },
     *spawnProcess({ args }: SpawnProcessInput) {
       const ok = { exitCode: 0, stdout: "", stderr: "" };
-      if (args.includes("package-registry.package")) return ok;
       if (Option.contains(Arr.get(args, 1), "pack")) return { ...ok, stdout: JSON.stringify([{ filename: "client.tgz", integrity }]) };
       if (Option.contains(Arr.get(args, 1), "publish")) {
         events.push("publish");

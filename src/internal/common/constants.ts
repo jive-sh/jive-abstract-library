@@ -18,7 +18,7 @@ export const DAEMON_SOURCE_DIR = "src/daemons";
 export const ENTRYPOINT_SOURCE_DIR = "src/entrypoints";
 /**
  * Prefix every daemon registration carries, on every platform: the record file name, the launchd label, the
- * systemd unit and the scheduled task are all this same one string.
+ * systemd unit and the scheduled task all start with this string.
  *
  * It exists so Jive's own registrations are identifiable without the registry — which is the recovery path
  * for exactly the orphaned-unit problem the registry is there to prevent — and so a command that lists

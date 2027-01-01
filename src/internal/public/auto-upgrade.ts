@@ -8,6 +8,7 @@ import { libraryModules, type LibraryModules } from "../modules";
 import { DaemonImpl } from "../modules/daemon/impl";
 import type { DaemonRegistration } from "../modules/daemon/interface";
 import { platformDistTag, platformVersion } from "../modules/deployer/versions";
+import { isDirectGlobalInstall, requireGlobalUpgradeAccess } from "../modules/installed-package/detect";
 import { InstallRun, type FileIdentity, type Install, type PlatformPackage } from "../modules/installed-package/interface";
 import { installedPackageLayer, ownSearchPath, type UpgradeOptions } from "./upgrade";
 
@@ -48,9 +49,20 @@ export const RESTART_EXIT_CODE = 75;
 const layer = pipe(DaemonImpl.Layer, Layer.provideMerge(installedPackageLayer)) satisfies Layer.Layer<never, unknown, never>;
 
 export function autoUpgrade(options: UpgradeOptions): void {
+  startAutoUpgrade(options, "any");
+}
+
+/** Update writable, direct global installations on macOS and Linux. On Windows the daemon keeps running without checking for updates. */
+export function autoUpgradeGlobal(options: UpgradeOptions): void {
+  startAutoUpgrade(options, "global");
+}
+
+type InstallationPolicy = "any" | "global";
+
+function startAutoUpgrade(options: UpgradeOptions, policy: InstallationPolicy): void {
   Effect.runFork(
     pipe(
-      effunct(keepUpgraded)(options),
+      effunct(keepUpgraded)(options, policy),
       Effect.flatMap(
         Option.match({
           onNone: () => Effect.void,
@@ -121,27 +133,30 @@ const ProgramCheck = Data.taggedEnum<ProgramCheck>();
 type Requirements = LibraryModules.InstalledPackage | LibraryModules.Daemon | LibraryModules.OSPlatform;
 
 /** Checks every 5 minutes until this process must exit for the installed version to run, then returns the exit code. */
-export function* keepUpgraded(options: UpgradeOptions): EffectGen<Option.Option<number>, never, Requirements> {
+export function* keepUpgraded(options: UpgradeOptions, policy: InstallationPolicy = "any"): EffectGen<Option.Option<number>, never, Requirements> {
   const progress: Progress = { maybeLastReport: Option.none(), startedFrom: StartedFrom.Unread(), maybeRunning: Option.none() };
-  let found = yield* Effect.result(effunct(findTarget)(options));
+  let found = yield* Effect.result(effunct(findTarget)(options, policy));
   while (Result.isFailure(found)) {
     yield* reportTo(progress)(`Could not start keeping ${options.packageName} up to date: ${found.failure}; trying again every ${CHECK_INTERVAL}`);
     yield* Effect.sleep(CHECK_INTERVAL);
-    found = yield* Effect.result(effunct(findTarget)(options));
+    found = yield* Effect.result(effunct(findTarget)(options, policy));
   }
   if (Option.isNone(found.success)) return Option.none();
   const target = found.success.value;
   while (true) {
-    const maybeExitCode = yield* checkOnce(target, progress);
+    const maybeExitCode = yield* checkOnce(target, progress, policy);
     if (Option.isSome(maybeExitCode)) return maybeExitCode;
     yield* Effect.sleep(CHECK_INTERVAL);
   }
 }
 
 /** The install this process runs from, or none, having said why, when there is none to upgrade. */
-function* findTarget(options: UpgradeOptions): EffectGen<Option.Option<Target>, string, Requirements> {
+function* findTarget(options: UpgradeOptions, policy: InstallationPolicy): EffectGen<Option.Option<Target>, string, Requirements> {
   const { packageName } = options;
   const osPlatform = yield* libraryModules.OSPlatform;
+  const { os } = yield* osPlatform.getCurrentPlatform();
+  // Keep the Windows daemon running until a failed upgrade can recover at its registered path.
+  if (policy === "global" && os === "win32") return Option.none();
   const installedPackage = yield* libraryModules.InstalledPackage;
   const maybeRegistration = yield* (yield* libraryModules.Daemon).currentRegistration();
   const commandPath = Option.isSome(options.maybeCommandPath) ? options.maybeCommandPath.value : yield* osPlatform.getExecutablePath();
@@ -154,6 +169,10 @@ function* findTarget(options: UpgradeOptions): EffectGen<Option.Option<Target>, 
     return Option.none();
   }
   const install = maybeInstall.value;
+  if (policy === "global" && !(yield* isDirectGlobalInstall({ install, packageName, commandPath }))) {
+    yield* Effect.log(`Skipping automatic upgrades for ${packageName} because ${install.packageDir} is not a direct global installation`);
+    return Option.none();
+  }
   const maybePlatform = yield* installedPackage.platform({ packageName, install });
   if (Option.isNone(maybePlatform)) {
     yield* Effect.log(`Not upgrading ${packageName} automatically: none of its platform packages is installed with ${install.packageDir}`);
@@ -166,7 +185,7 @@ function* findTarget(options: UpgradeOptions): EffectGen<Option.Option<Target>, 
     UPGRADE_LOG_SUBDIR,
     createHash("sha256").update(install.packageDir).digest("hex").slice(0, 10),
   );
-  const run = installRun({ os: (yield* osPlatform.getCurrentPlatform()).os, maybeRegistration, outputDirectory });
+  const run = installRun({ os, maybeRegistration, outputDirectory });
   return Option.some({
     packageName,
     install,
@@ -177,7 +196,7 @@ function* findTarget(options: UpgradeOptions): EffectGen<Option.Option<Target>, 
   });
 }
 
-function* checkOnce(target: Target, progress: Progress): EffectGen<Option.Option<number>, never, Requirements> {
+function* checkOnce(target: Target, progress: Progress, policy: InstallationPolicy): EffectGen<Option.Option<number>, never, Requirements> {
   const { packageName, install, platformPackage, run } = target;
   const installedPackage = yield* libraryModules.InstalledPackage;
   const report = reportTo(progress);
@@ -229,6 +248,13 @@ function* checkOnce(target: Target, progress: Progress): EffectGen<Option.Option
       `${packageName} ${latest} is published, but this process cannot write ${maybeUnwritable.value}, so it leaves installing it to whoever can and restarts on it once they have`,
     );
     return Option.none();
+  }
+  if (policy === "global") {
+    const access = yield* Effect.result(effunct(requireGlobalUpgradeAccess)(target));
+    if (Result.isFailure(access)) {
+      yield* report(`Skipping automatic upgrades for ${packageName} because ${access.failure}`);
+      return Option.none();
+    }
   }
 
   yield* Effect.log(`Upgrading ${packageName} from ${installed.success} to ${latest} with ${install.packageManager}`);

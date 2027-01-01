@@ -16,8 +16,8 @@ export interface DaemonRegistration {
   /**
    * `jive-daemon.<package>.<daemon>.<digest of packageDir>`. The digest is what decides how many of a
    * daemon exist: a reinstall of the same copy replaces the registration at this id, while a second copy
-   * installed elsewhere gets its own. The whole string is also the launchd label, the systemd unit base and
-   * the scheduled task name, so one identifier names this daemon everywhere.
+   * installed elsewhere gets its own. This id is the launchd label and the systemd unit base. On Windows,
+   * use `unit` for the scheduled task name because new tasks also include a digest of the user's home directory.
    */
   readonly id: string;
   /** The `src/daemons/` entry this came from, which is also the command name inside the binary. */

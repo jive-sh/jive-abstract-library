@@ -1,7 +1,9 @@
 import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
+  accessSync,
   chmodSync,
+  constants,
   existsSync,
   linkSync,
   mkdirSync,
@@ -714,6 +716,51 @@ describe.skipIf(process.platform === "win32").each([
   const replaceCommand = (input: { readonly home: string; readonly command: string; readonly script: string }) =>
     replaceFile({ path: join(input.home, "fake-bin", input.command), contents: `#!/bin/sh\n${input.script}\n` });
 
+  test.skipIf(isRoot)("a second home can start and recover the daemon with a read-only installation", () => {
+    const { pkg, machine: owner, record } = installed();
+    const reader = serviceManagerHome({ platform });
+    const input = { packageDir: pkg.base, packageName: PKG, daemonName: record.name };
+    const script = `const { ensureDaemon } = require(${JSON.stringify(pkg.installScript)}); process.stdout.write(String(ensureDaemon(${JSON.stringify(input)})))`;
+    const start = (env: Readonly<Record<string, string>>) => run({ ...HERE, cmd: [reader.node, "-e", script], env });
+    const modules = dirname(dirname(pkg.base));
+    const folders = [dirname(modules), modules, dirname(pkg.base), pkg.base, join(pkg.base, BIN_DIR), join(pkg.base, COMMANDS_DIR)];
+    try {
+      for (const folder of folders) {
+        chmodSync(folder, 0o555);
+        expect(() => accessSync(folder, constants.W_OK)).toThrow();
+      }
+      expect(start({ ...reader.env, CI: "true" })).toEqual({ status: 0, stdout: "false", stderr: "" });
+      expect(reader.serviceManagerCalls()).toEqual([]);
+      expect(recordsIn(reader.home)).toEqual([]);
+
+      const started = { status: 0, stdout: "true", stderr: "" };
+      expect(start(reader.env)).toEqual(started);
+      expect(reader.serviceManagerCalls().some((call) => call.includes("enable-linger"))).toBe(false);
+      const registered = reader.record();
+      expect(registered).toMatchObject({
+        id: record.id,
+        executable: record.executable,
+        packageDir: pkg.base,
+        logPath: join(reader.home, DAEMON_HOME_DIR, DAEMON_LOG_SUBDIR, `${record.id}.log`),
+      });
+      expect(registered.files.every((file) => file.startsWith(`${reader.home}/`))).toBe(true);
+      const unit = readFileSync(registered.files[0], "utf8");
+      expect(unit).toContain(platform === "linux" ? "WantedBy=default.target" : "<key>RunAtLoad</key><true/>");
+      expect(unit).toContain(platform === "linux" ? "Restart=on-failure" : "<key>SuccessfulExit</key><false/>");
+      expect(start(reader.env)).toEqual(started);
+      expect(reader.events()).toEqual([`start ${registered.unit}`]);
+      reader.unload(registered.unit);
+      expect(start(reader.env)).toEqual(started);
+      expect(reader.events()).toEqual([`start ${registered.unit}`, `start ${registered.unit}`]);
+      expect(reader.record()).toEqual(registered);
+      expect(owner.record()).toEqual(record);
+      expect(owner.events()).toEqual([`start ${record.unit}`]);
+      expect(sameFile(pkg.program(record.name), pkg.binary(reported))).toBe(true);
+    } finally {
+      for (const folder of folders) chmodSync(folder, 0o755);
+    }
+  });
+
   test("says why a daemon this version no longer has could not be stopped, and removes its registration all the same", () => {
     const { pkg, machine, runInstall, record } = installed();
     const manifestPath = join(pkg.base, "package.json");
@@ -880,6 +927,31 @@ describe.skipIf(process.platform === "win32").each([
     expect(statSync(record.logPath).size).toBe(0);
     expect(statSync(`${record.logPath}.1`).size).toBe(DAEMON_LOG_MAX_BYTES);
   });
+});
+
+test.skipIf(process.platform === "win32")("two Windows homes register distinct tasks for the same executable", () => {
+  const daemonName = "demo-daemon";
+  const pkg = install({ ...PLAIN, daemons: [daemonName] });
+  writeFileSync(`${pkg.program(daemonName)}${WINDOWS_EXECUTABLE_SUFFIX}`, "linked program");
+  const input = { packageDir: pkg.base, packageName: PKG, daemonName };
+  const register = () => {
+    const user = scratchHome();
+    writeFileSync(join(user.home, "fake-bin", "schtasks"), '#!/bin/sh\necho "$*" >> "$HOME/service-manager-calls"\n', { mode: 0o755 });
+    const script = [
+      'Object.defineProperty(process, "platform", { value: "win32" });',
+      `const installer = require(${JSON.stringify(pkg.installScript)});`,
+      `if (!installer.ensureDaemon(${JSON.stringify(input)})) process.exit(1);`,
+    ].join("\n");
+    expect(run({ ...HERE, cmd: ["node", "-e", script], env: user.env })).toEqual({ status: 0, stdout: "", stderr: "" });
+    const record = readRecord(only(user.records()));
+    expect(user.serviceManagerCalls()).toEqual([`/Create /F /SC ONLOGON /TN ${record.unit} /TR "${record.files[0]}" /RL LIMITED`, `/Run /TN ${record.unit}`]);
+    expect(readFileSync(record.files[0], "utf8")).toContain("if %ERRORLEVEL% EQU 0 goto :eof");
+    return record;
+  };
+  const first = register();
+  const second = register();
+  expect(second.executable).toBe(first.executable);
+  expect(second.unit).not.toBe(first.unit);
 });
 
 describe.skipIf(process.platform === "win32")("postinstall.cjs log rotation helper parity and behavior", () => {

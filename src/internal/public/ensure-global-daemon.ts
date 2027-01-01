@@ -19,8 +19,7 @@ interface GlobalDaemon {
  * Register and start one declared daemon as this user, without changing the package or running an install.
  * True means the service manager accepted the start. The client still has to wait for the socket.
  */
-export const ensureGlobalDaemon = (input: GlobalDaemon): Effect.Effect<boolean, string> =>
-  pipe(effunct(ensure)(input), Effect.provide(installedPackageLayer));
+export const ensureGlobalDaemon = (input: GlobalDaemon): Effect.Effect<boolean, string> => pipe(effunct(ensure)(input), Effect.provide(installedPackageLayer));
 
 function* ensure(input: GlobalDaemon): EffectGen<boolean, string, LibraryModules.OSPlatform | LibraryModules.InstalledPackage> {
   if (Option.isSome(environmentVariable("CI"))) return false;
@@ -28,8 +27,8 @@ function* ensure(input: GlobalDaemon): EffectGen<boolean, string, LibraryModules
   const platform = yield* libraryModules.OSPlatform;
   const commandPath = yield* platform.getExecutablePath();
   const { os } = yield* platform.getCurrentPlatform();
-  const shared = os === "linux" ? sharedDaemonPackage(commandPath, packageName) : Option.none<string>();
-  if (Option.isSome(shared)) return yield* register(shared.value, commandPath, input);
+  const maybeShared = os === "linux" ? sharedDaemonPackage(commandPath, packageName) : Option.none<string>();
+  if (Option.isSome(maybeShared)) return yield* register(maybeShared.value, commandPath, input);
   const installed = yield* libraryModules.InstalledPackage;
   const maybeInstall = yield* installed.detect({ packageName, commandPath, searchPath: yield* ownSearchPath });
   if (Option.isNone(maybeInstall) || !(yield* isDirectGlobalInstall(maybeInstall.value, packageName))) return false;

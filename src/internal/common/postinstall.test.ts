@@ -944,10 +944,7 @@ test.skipIf(process.platform === "win32")("two Windows homes register distinct t
     ].join("\n");
     expect(run({ ...HERE, cmd: ["node", "-e", script], env: user.env })).toEqual({ status: 0, stdout: "", stderr: "" });
     const record = readRecord(only(user.records()));
-    expect(user.serviceManagerCalls()).toEqual([
-      `/Create /F /SC ONLOGON /TN ${record.unit} /TR "${record.files[0]}" /RL LIMITED`,
-      `/Run /TN ${record.unit}`,
-    ]);
+    expect(user.serviceManagerCalls()).toEqual([`/Create /F /SC ONLOGON /TN ${record.unit} /TR "${record.files[0]}" /RL LIMITED`, `/Run /TN ${record.unit}`]);
     expect(readFileSync(record.files[0], "utf8")).toContain("if %ERRORLEVEL% EQU 0 goto :eof");
     return record;
   };

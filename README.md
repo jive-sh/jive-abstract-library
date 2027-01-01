@@ -196,6 +196,15 @@ install leaves a running daemon alone, and starts it only if the service manager
 install registers nothing. Everything the install step prints goes to stderr: when the package manager skips it
 (`bun x`), a command's first run does it, and that command's stdout stays the command's own.
 
+A command in a shared global installation can call `ensureGlobalDaemon({ packageName, daemonName })`
+to register a declared daemon for the current user. The command needs only read and execute access to the
+installation. The service manager starts the daemon at login and restarts it after a crash.
+On Linux, this call leaves the user's logout policy unchanged.
+
+The effect returns `true` when the service manager accepts the start request. Wait for the daemon's
+socket before sending a request. The effect returns `false` in CI, in a build checkout or when the package
+is a nested dependency.
+
 - **Bounded daemon log rotation**: each daemon logs to `~/.jive/logs/<daemon-id>.log` in append mode across macOS,
   Linux and Windows. Once that file reaches 10 MiB, copy-truncate rotation moves at most the last 10 MiB into
   `<daemon-id>.log.1`, shifts existing backups up to 3 rotated generations (`.log.1` through `.log.3`, capping each

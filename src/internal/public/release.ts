@@ -1,20 +1,20 @@
-import { Effect, Layer, Option, Schema, pipe } from "effect";
+import { Effect, type FileSystem, Layer, Option, Schema, pipe } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { FetchHttpClient } from "effect/http";
-import { effunct } from "effective-modules";
+import { effunct, type EffectGen } from "effective-modules";
 import type { DeployPlan } from "./deploy-plan";
 import { resolve } from "node:path";
 import { environmentVariable } from "../common/environment";
 import { isPrivateManifest, privatePackageLine, readManifestFile, updateManifestFile } from "../common/manifest-file";
 import { DEPLOY_ENVIRONMENT_ENV_VAR_NAME } from "../common/pipeline-context";
-import { libraryModules } from "../modules";
+import { libraryModules, type LibraryModules } from "../modules";
 import { NpmImpl } from "../modules/npm/impl";
-import type { PlanReleaseInput } from "../modules/npm/interface";
+import { type PlanReleaseInput, PublishConfig } from "../modules/npm/interface";
 import { OSPlatformImpl } from "../modules/os-platform/impl";
 import { baseDistTag, baseVersion, prereleaseOf } from "../modules/deployer/versions";
 import { isEnvironment, LOCAL_ENVIRONMENT } from "./manifest";
 
-const PackageName = Schema.Struct({ name: Schema.NonEmptyString });
+const PackageManifest = Schema.Struct({ name: Schema.NonEmptyString, ...PublishConfig.fields });
 
 /**
  * Packaging and publishing for any package built by a Jive template, not just this one. A template
@@ -63,7 +63,7 @@ export function ensureNpm(): Effect.Effect<string, string> {
 /**
  * The `deploy-plan` hook's answer for a package whose deploy publishes `<name>@<version>` to npm: nothing to
  * deploy when that package is private, or when `registry` (the package's `publishConfig.registry`; none means npm's
- * configured registry) already lists that version, else a deploy to the version's npm page. The same check this
+ * configured registry) serves that version with its listed integrity, else a deploy to the version's npm page. The same check this
  * abstract's own plan makes.
  */
 export function planNpmRelease(input: PlanReleaseInput): Effect.Effect<DeployPlan, string> {
@@ -76,35 +76,39 @@ export function planNpmRelease(input: PlanReleaseInput): Effect.Effect<DeployPla
 }
 
 /**
- * Stamps the package's version into its manifest, packs it, and publishes it under its dist-tag. Fails on a package
+ * Stamps the package's version into its manifest, packs it, and verifies the download after publishing. Fails on a package
  * whose manifest says it is private, whatever was planned.
  */
 export function publishPackage(target: ReleaseTarget): Effect.Effect<void, string> {
-  return pipe(
-    effunct(function* () {
-      const npm = yield* libraryModules.Npm;
-      const manifestPath = resolve(target.packageDir, "package.json");
-      const manifest = yield* readManifestFile(manifestPath);
-      if (isPrivateManifest(manifest)) return yield* Effect.fail(privatePackageLine(`The package in ${target.packageDir}`));
+  return pipe(effunct(packAndPublish)(target), Effect.provide(layer));
+}
 
-      yield* updateManifestFile(manifestPath, { version: target.version });
-      yield* Effect.log(`Packing ${target.version}`);
-      const tarball = yield* npm.pack(target.packageDir, target.outDir);
-      const maybePackageName = Option.map(Schema.decodeUnknownOption(PackageName)(manifest), ({ name }) => name);
-      if (Option.isSome(maybePackageName)) {
-        const maybeEnvironment = yield* Effect.sync(() =>
-          Option.filter(environmentVariable(DEPLOY_ENVIRONMENT_ENV_VAR_NAME), (env) => !isEnvironment(env, LOCAL_ENVIRONMENT)),
-        );
-        yield* npm.setupPackageRegistry({
-          packageName: maybePackageName.value,
-          maybeEnvironment,
-          maybeRepository: Option.none(),
-        });
-      }
-      yield* Effect.log(`Publishing ${target.version} under ${target.distTag}`);
-      yield* npm.publish({ tarballPath: tarball.path, tag: target.distTag });
-      yield* Effect.log(`Published ${target.version}`);
-    })(),
-    Effect.provide(layer),
+export function* packAndPublish(target: ReleaseTarget): EffectGen<void, string, LibraryModules.Npm | FileSystem.FileSystem> {
+  const npm = yield* libraryModules.Npm;
+  const manifestPath = resolve(target.packageDir, "package.json");
+  const manifest = yield* readManifestFile(manifestPath);
+  if (isPrivateManifest(manifest)) return yield* Effect.fail(privatePackageLine(`The package in ${target.packageDir}`));
+  const { name, publishConfig } = yield* pipe(
+    Schema.decodeUnknownEffect(PackageManifest)(manifest),
+    Effect.mapError((e) => `Cannot identify the package and registry in ${manifestPath}: ${e.message}`),
   );
+
+  yield* updateManifestFile(manifestPath, { version: target.version });
+  yield* Effect.log(`Packing ${target.version}`);
+  const tarball = yield* npm.pack(target.packageDir, target.outDir);
+  const base = {
+    spec: `${name}@${target.version}`,
+    registry: Option.flatMap(publishConfig, (config) => config.registry),
+    maybeExpectedIntegrity: Option.some(tarball.integrity),
+  };
+  if (!(yield* npm.versionExists(base))) {
+    const maybeEnvironment = yield* Effect.sync(() =>
+      Option.filter(environmentVariable(DEPLOY_ENVIRONMENT_ENV_VAR_NAME), (env) => !isEnvironment(env, LOCAL_ENVIRONMENT)),
+    );
+    yield* npm.setupPackageRegistry({ packageName: name, maybeEnvironment, maybeRepository: Option.none() });
+    yield* Effect.log(`Publishing ${target.version} under ${target.distTag}`);
+    yield* npm.publish({ tarballPath: tarball.path, tag: target.distTag });
+  }
+  yield* npm.waitForBase(base);
+  yield* Effect.log(`Published ${target.version}`);
 }

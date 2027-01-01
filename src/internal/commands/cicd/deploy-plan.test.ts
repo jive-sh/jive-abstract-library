@@ -1,33 +1,48 @@
 import { afterAll, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { Option, Record, Schema } from "effect";
 import { DeployPlan, UnifiedDeployPlan } from "../../public/deploy-plan";
-import { currentEnvironment } from "../../common/environment";
+import { NPM_PACKAGE_SPEC } from "../../common/constants";
+import { checkEnvironment, environmentVariable } from "../../common/environment";
 import { DEPLOY_ENVIRONMENT_ENV_VAR_NAME, PIPELINE_CONTEXT_EXAMPLE, type PipelineContext } from "../../common/pipeline-context";
 
 const ENTRYPOINT = resolve(import.meta.dir, "../../../entrypoints/jive-library.ts");
 const NAME = "jive-deploy-plan-test";
+const published = { name: NAME, version: "1.0.0" };
+const tarballPath = `/${NAME}/-/${NAME}-${published.version}.tgz`;
+const bytes = await new Bun.Archive({ "package/package.json": JSON.stringify(published) }, { compress: "gzip" }).bytes();
+const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
 
 let asked = 0;
+let downloads = 0;
+let corruptDownload = false;
 /** A registry that lists `NAME` at 1.0.0 only, which the built package points npm at through `publishConfig`. */
 const registry = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
   fetch: (request) => {
     asked += 1;
-    return new URL(request.url).pathname === `/${NAME}`
-      ? Response.json({
-          name: NAME,
-          "dist-tags": { latest: "1.0.0" },
-          versions: { "1.0.0": { name: NAME, version: "1.0.0", dist: { tarball: `http://127.0.0.1/${NAME}-1.0.0.tgz` } } },
-          time: { "1.0.0": "2026-10-26T00:00:00.000Z" },
-        })
-      : new Response("{}", { status: 404 });
+    const url = new URL(request.url);
+    if (url.pathname === tarballPath && request.method === "GET") {
+      downloads += 1;
+      return new Response(corruptDownload ? "wrong bytes" : bytes, { headers: { "Content-Type": "application/octet-stream" } });
+    }
+    if (url.pathname !== `/${NAME}`) return new Response("{}", { status: 404 });
+    const dist = { tarball: new URL(tarballPath, url).href, integrity };
+    return Response.json({
+      name: NAME,
+      "dist-tags": { latest: published.version },
+      versions: { [published.version]: { ...published, dist } },
+      time: { [published.version]: "2026-10-26T00:00:00.000Z" },
+    });
   },
 });
 const scratch = mkdtempSync(join(tmpdir(), "deploy-plan-test-"));
+// Use the runner's npm for real view requests without letting bunx download npm from the public registry.
+writeFileSync(join(scratch, "bunx"), `#!/bin/sh\n[ "$1" = '${NPM_PACKAGE_SPEC}' ] || exit 1\nshift\nexec npm "$@"\n`, { mode: 0o755 });
 afterAll(() => {
   registry.stop(true);
   rmSync(scratch, { recursive: true, force: true });
@@ -53,9 +68,15 @@ async function runHook(input: {
       ...manifestFields,
     }),
   );
-  const baseEnv = Record.remove(Record.remove(currentEnvironment(), "NPM_TOKEN"), DEPLOY_ENVIRONMENT_ENV_VAR_NAME);
+  const baseEnv = Record.remove(Record.remove(checkEnvironment(), "NPM_TOKEN"), DEPLOY_ENVIRONMENT_ENV_VAR_NAME);
   const env = {
     ...baseEnv,
+    PATH: `${scratch}${delimiter}${Option.getOrThrow(environmentVariable("PATH"))}`,
+    BUN_CONFIG_REGISTRY: registry.url.href,
+    npm_config_registry: registry.url.href,
+    npm_config_cache: join(dir, "npm-cache"),
+    npm_config_update_notifier: "false",
+    NO_PROXY: "127.0.0.1",
     TMPDIR: scratch,
     JIVE_PIPELINE_CONTEXT: JSON.stringify(context),
     ...Option.match(maybeEnvironment, {
@@ -81,9 +102,23 @@ const unifiedDeployPlan = (input: { readonly version: string; readonly manifestF
   runHook({ hook: "deploy-plan", maybeEnvironment: Option.none(), ...input });
 
 test('legacy mode prints only {"deploy":false} when the registry already lists this version', async () => {
+  const before = downloads;
   const { stdout, stderr, exitCode } = await legacyDeployPlan("1.0.0");
   expect({ exitCode, stdout }).toEqual({ exitCode: 0, stdout: '{"deploy":false}\n' });
   expect(stderr).toContain(`${NAME}@1.0.0 is already on ${registry.url.href}`);
+  expect(downloads).toBe(before + 1);
+}, 60_000);
+
+test("a listed but corrupt base fails a unified plan without emitting empty tasks or scheduling publication", async () => {
+  corruptDownload = true;
+  try {
+    const { exitCode, stdout, stderr } = await unifiedDeployPlan({ version: published.version, manifestFields: {}, context: PIPELINE_CONTEXT_EXAMPLE });
+    expect(exitCode).toBe(1);
+    expect(stdout).toBe("");
+    expect(stderr).toContain("does not match its registry integrity");
+  } finally {
+    corruptDownload = false;
+  }
 }, 60_000);
 
 test("legacy mode plans no deploy of a private package's new version, saying why on stderr, and deploy refuses one, both without npm", async () => {
@@ -131,12 +166,14 @@ test("unified mode schedules Publish Tag latest on main COMMIT and DIRECT_WORKFL
 }, 60_000);
 
 test("unified mode emits empty tasks when version is already published, package is private, or branch/event is non-deployable", async () => {
+  const beforeDownloads = downloads;
   const alreadyPublished = await unifiedDeployPlan({
     version: "1.0.0",
     manifestFields: {},
     context: PIPELINE_CONTEXT_EXAMPLE,
   });
   expect(alreadyPublished.exitCode).toBe(0);
+  expect(downloads).toBe(beforeDownloads + 1);
   expect(Schema.decodeUnknownSync(Schema.fromJsonString(UnifiedDeployPlan), { onExcessProperty: "error" })(alreadyPublished.stdout)).toEqual({
     tasks: [],
     ordering: "sequential",

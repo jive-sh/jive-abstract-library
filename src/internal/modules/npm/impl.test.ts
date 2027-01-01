@@ -3,9 +3,10 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Array as Arr, Effect, Layer, Logger, Option, Record as Rec, Result, pipe } from "effect";
+import { Array as Arr, Clock, Effect, Layer, Logger, Option, Record as Rec, Result, pipe } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { FetchHttpClient } from "effect/http";
+import { TestClock } from "effect/testing";
 import { effunct, type EffectGen } from "effective-modules";
 import { libraryModules } from "../index";
 import { currentEnvironment } from "../../common/environment";
@@ -54,12 +55,12 @@ afterAll(() => {
 });
 
 /** Runs `use` on the Npm module with every npm command answered by `answer`; returns its outcome and npm's arguments. */
-async function withNpm<A>(answer: ProcessResult, use: (npm: INpm) => EffectGen<A, string>) {
+async function withNpm<A>(answer: ProcessResult | ((args: ReadonlyArray<string>) => ProcessResult), use: (npm: INpm) => EffectGen<A, string>) {
   const argv: Array<string> = [];
   const osPlatform = OSPlatformImpl.mockLayer({
     *spawnProcess({ command, args }: SpawnProcessInput) {
       argv.push(command, ...args);
-      return answer;
+      return typeof answer === "function" ? answer(args) : answer;
     },
   });
   const result = await Effect.runPromise(
@@ -79,7 +80,7 @@ const NOT_FOUND = failed("npm error code E404\nnpm error 404 No match found for 
 const TIMED_OUT = failed("npm error code ETIMEDOUT");
 
 describe("availability", () => {
-  const availability = (answer: ProcessResult) => withNpm(answer, (npm) => npm.availability({ spec: SPEC, registry: Option.none() }));
+  const availability = (answer: ProcessResult) => withNpm(answer, (npm) => npm.availability({ spec: SPEC, registry: Option.none() }, { kind: "platform" }));
 
   test("is not yet while the registry does not list the version", async () => {
     const { result } = await availability(NOT_FOUND);
@@ -99,9 +100,75 @@ describe("availability", () => {
   });
 
   test("asks the registry the package publishes to, or npm's configured one", async () => {
-    const custom = await withNpm(NOT_FOUND, (npm) => npm.availability({ spec: SPEC, registry: Option.some(REGISTRY) }));
+    const custom = await withNpm(NOT_FOUND, (npm) => npm.availability({ spec: SPEC, registry: Option.some(REGISTRY) }, { kind: "platform" }));
     expect(custom.argv.slice(-2)).toEqual(["--registry", REGISTRY]);
     expect((await availability(NOT_FOUND)).argv).not.toContain("--registry");
+  });
+});
+
+describe("base tarball availability", () => {
+  const spec = "@test/demo@1.0.0";
+  const bytes = "complete tarball";
+  const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+  const input = { spec, registry: Option.some(REGISTRY) };
+  const check = async (status: number, body: string, maybeExpectedIntegrity: Option.Option<string> = Option.none()) => {
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: (request) => (request.method === "GET" ? new Response(body, { status }) : new Response("")),
+    });
+    try {
+      const tarball = `${server.url.origin}/base.tgz`;
+      const answer = found(JSON.stringify({ tarball, integrity }));
+      const { result, argv } = await withNpm(answer, (npm) => npm.availability(input, { kind: "base", maybeExpectedIntegrity }));
+      return { result, argv, tarball };
+    } finally {
+      server.stop(true);
+    }
+  };
+
+  test("reads the base tarball and checks both npm's integrity and the packed bytes", async () => {
+    const { result, argv, tarball } = await check(200, bytes, Option.some(integrity));
+    expect(argv.slice(-6)).toEqual(["view", spec, "dist", "--json", "--registry", REGISTRY]);
+    expect(result).toEqual(Result.succeed(Availability.Downloadable({ tarballUrl: tarball })));
+  });
+
+  test("checks the download against the published integrity on a retry without a local pack", async () => {
+    const { result, tarball } = await check(200, bytes);
+    expect(result).toEqual(Result.succeed(Availability.Downloadable({ tarballUrl: tarball })));
+  });
+
+  test("keeps waiting if HEAD succeeds but GET is missing, empty or partial", async () => {
+    for (const { status, body } of [
+      { status: 404, body: "" },
+      { status: 200, body: "" },
+      { status: 206, body: bytes },
+    ]) {
+      const { result } = await check(status, body);
+      expect(Result.isSuccess(result) && result.success._tag).toBe("NotYet");
+    }
+  });
+
+  test("keeps waiting while the registry has no integrity or the lookup times out", async () => {
+    for (const answer of [found(JSON.stringify({ tarball: served.url.origin })), NOT_FOUND, TIMED_OUT]) {
+      const { result } = await withNpm(answer, (npm) => npm.availability(input, { kind: "base", maybeExpectedIntegrity: Option.none() }));
+      expect(Result.isSuccess(result) && result.success._tag).toBe("NotYet");
+    }
+  });
+
+  test("a refused lookup fails immediately", async () => {
+    const { result } = await withNpm(failed("npm error code E403"), (npm) => npm.waitForBase({ ...input, maybeExpectedIntegrity: Option.none() }));
+    expect(result).toEqual(Result.fail(`The registry refused access to ${spec}.`));
+  });
+
+  test("fails when a complete response has different bytes", async () => {
+    const { result } = await check(200, "another tarball");
+    expect(Result.isFailure(result) && result.failure).toContain("does not match its registry integrity");
+  });
+
+  test("fails when the registry lists a different build", async () => {
+    const { result } = await check(200, bytes, Option.some("sha512-other"));
+    expect(Result.isFailure(result) && result.failure).toContain("different bytes");
   });
 });
 
@@ -146,8 +213,26 @@ describe("planRelease", () => {
     expect(argv).toEqual([]);
   });
 
-  test("plans nothing when the registry already lists the version", async () => {
-    expect(await planRelease(found('"1.0.0"'))).toEqual(Result.succeed({ deploy: false }));
+  test("a listed version with a missing distribution times out without turning the no-op into a publish", async () => {
+    const { result, argv } = await withNpm(
+      (args) => (args.includes("version") ? found('"1.0.0"') : NOT_FOUND),
+      function* (npm) {
+        return yield* Effect.scoped(
+          Effect.gen(function* () {
+            const clock = yield* TestClock.make();
+            return yield* pipe(
+              effunct(npm.planRelease.bind(npm))({ ...release, isPrivate: false }),
+              Effect.provideService(Clock.Clock, { ...clock, sleep: clock.adjust }),
+              Effect.provide(Logger.layer([])),
+            );
+          }),
+        );
+      },
+    );
+    expect(Result.isFailure(result) && result.failure).toContain("Could not verify the base tarball");
+    expect(argv.filter((arg) => arg === "version")).toHaveLength(1);
+    expect(argv.filter((arg) => arg === "dist")).toHaveLength(91);
+    expect(argv).not.toContain("publish");
   });
 
   test("plans a deploy to the version's npm page when the registry does not list it", async () => {

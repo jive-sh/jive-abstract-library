@@ -84,7 +84,7 @@ const runCompletionTests = Effect.gen(function* () {
     try: () =>
       Bun.spawnSync([process.execPath, "test", "./src/internal/modules/shell-completion/scripts.test.ts", "--test-name-pattern", pattern], {
         cwd: ROOT,
-        env: { ...Record.remove(checkEnvironment(), BUILD_TARGET_ENV_VAR_NAME), NO_COLOR: "1" },
+        env: { ...Record.remove(checkEnvironment(), BUILD_TARGET_ENV_VAR_NAME), NO_COLOR: "1", JIVE_REQUIRE_SHELL_TESTS: "1" },
       }),
     catch: (cause) => `${id}: could not run shell completion tests: ${String(cause)}`,
   });

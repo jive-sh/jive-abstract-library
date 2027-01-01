@@ -20,7 +20,10 @@ import { startupBlock, withStartupBlock, withoutStartupBlock } from "./scripts";
 setDefaultTimeout(30_000);
 
 const FIXTURE = join(import.meta.dir, "fixture-cli.ts");
-const missing = (shell: string) => Option.isNone(Option.fromNullOr(Bun.which(shell)));
+// Bun reports describe.skipIf even for suites outside --test-name-pattern. The platform audit selects only required
+// suites and checks their executables itself, so leave the selection there entirely to the name filter.
+const allowMissingShells = Option.isNone(environmentVariable("JIVE_REQUIRE_SHELL_TESTS"));
+const skipMissing = (shell: string) => allowMissingShells && Option.isNone(Option.fromNullOr(Bun.which(shell)));
 
 const root = mkdtempSync(join(tmpdir(), "shell-completion-"));
 afterAll(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
@@ -69,7 +72,7 @@ async function shellOutput(argv: ReadonlyArray<string>, environment: Record<stri
   return stdout.split(/\r?\n/).filter((line) => line !== "");
 }
 
-describe.skipIf(missing("bash"))("bash", () => {
+describe.skipIf(skipMissing("bash"))("bash", () => {
   /** Sets COMP_WORDS/COMP_CWORD as bash does on Tab, runs the completion function, prints COMPREPLY. */
   const tab = (environment: Record<string, string>, words: ReadonlyArray<string>) =>
     shellOutput(
@@ -104,7 +107,7 @@ describe.skipIf(missing("bash"))("bash", () => {
   });
 });
 
-describe.skipIf(missing("zsh"))("zsh", () => {
+describe.skipIf(skipMissing("zsh"))("zsh", () => {
   /** Loads .zshrc, replaces `_describe` with one that prints what it was given, and runs the function. */
   const tab = (environment: Record<string, string>, words: ReadonlyArray<string>) =>
     shellOutput(
@@ -161,7 +164,7 @@ describe.skipIf(missing("zsh"))("zsh", () => {
   });
 });
 
-describe.skipIf(missing("fish"))("fish", () => {
+describe.skipIf(skipMissing("fish"))("fish", () => {
   /** fish's own `complete -C` completes a command line without a terminal. */
   const tab = (environment: Record<string, string>, line: string) =>
     shellOutput(["fish", "--no-config", "-c", `source "$XDG_CONFIG_HOME/fish/completions/fixturecli.fish"; complete -C '${line}'`], environment);
@@ -173,7 +176,7 @@ describe.skipIf(missing("fish"))("fish", () => {
   });
 });
 
-describe.skipIf(missing("pwsh"))("PowerShell", () => {
+describe.skipIf(skipMissing("pwsh"))("PowerShell", () => {
   const windows = process.platform === "win32";
   const profile = windows ? "$env:FIXTURE_PROFILE" : "$PROFILE.CurrentUserAllHosts";
 

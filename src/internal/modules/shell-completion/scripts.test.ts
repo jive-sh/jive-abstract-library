@@ -1,10 +1,10 @@
 import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { Option } from "effect";
+import { delimiter, join } from "node:path";
+import { Option, Record } from "effect";
 import { environmentVariable } from "../../common/environment";
-import { withStartupBlock, withoutStartupBlock } from "./scripts";
+import { startupBlock, withStartupBlock, withoutStartupBlock } from "./scripts";
 
 /**
  * Each shell's real completion, end to end: `--setup-completion` writes the startup line into a temporary home,
@@ -12,19 +12,24 @@ import { withStartupBlock, withoutStartupBlock } from "./scripts";
  * that prints), and pressing Tab is simulated by calling what the shell itself would call. The CLI on the other
  * end is `fixture-cli.ts`, run as a separate process by its name on PATH.
  *
- * A shell that is not installed is skipped, by name, so the run says which shells it covered.
+ * The base suite skips absent shells by name. The package audit separately requires the suites assigned to each runner.
+ * On Windows the real profile can point outside the temporary home, so load the same startup block from a private file.
  */
 
 // Each Tab starts a shell that starts the fixture through bun, more than once; a cold runner takes seconds.
 setDefaultTimeout(30_000);
 
 const FIXTURE = join(import.meta.dir, "fixture-cli.ts");
-const missing = (shell: string) => Option.isNone(Option.fromNullOr(Bun.which(shell)));
+// Bun reports describe.skipIf even for suites outside --test-name-pattern. The platform audit selects only required
+// suites and checks their executables itself, so leave the selection there entirely to the name filter.
+const allowMissingShells = Option.isNone(environmentVariable("JIVE_REQUIRE_SHELL_TESTS"));
+const skipMissing = (shell: string) => allowMissingShells && Option.isNone(Option.fromNullOr(Bun.which(shell)));
 
 const root = mkdtempSync(join(tmpdir(), "shell-completion-"));
-afterAll(() => rmSync(root, { recursive: true, force: true }));
+afterAll(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
 for (const dir of [join(root, "bin"), join(root, "project", "node_modules", ".bin")]) {
   mkdirSync(dir, { recursive: true });
+  if (process.platform === "win32") continue;
   writeFileSync(join(dir, "fixturecli"), `#!/bin/sh\nexec "${process.execPath}" "${FIXTURE}" "$@"\n`);
   chmodSync(join(dir, "fixturecli"), 0o755);
 }
@@ -41,7 +46,7 @@ interface ShellEnvironment extends Record<string, string> {
 function homeFor(name: string, shell: string, binDir = join(root, "bin")): ShellEnvironment {
   const home = join(root, name);
   mkdirSync(home, { recursive: true });
-  return { PATH: `${binDir}:${PATH}`, HOME: home, ZDOTDIR: home, XDG_CONFIG_HOME: join(home, ".config"), SHELL: shell };
+  return { PATH: `${binDir}${delimiter}${PATH}`, HOME: home, ZDOTDIR: home, XDG_CONFIG_HOME: join(home, ".config"), SHELL: shell };
 }
 
 async function fixture(args: ReadonlyArray<string>, env: Record<string, string>) {
@@ -52,6 +57,10 @@ async function fixture(args: ReadonlyArray<string>, env: Record<string, string>)
 
 async function setUpFor(shell: string): Promise<ShellEnvironment> {
   const env = homeFor(shell, `/bin/${shell}`);
+  if (shell === "pwsh") {
+    const profiles = await shellOutput(["pwsh", "-NoProfile", "-NonInteractive", "-Command", "$PROFILE.CurrentUserAllHosts"], env);
+    expect(profiles).toEqual([join(env.HOME, ".config", "powershell", "profile.ps1")]);
+  }
   expect((await fixture(["--setup-completion"], env)).exitCode).toBe(0);
   return env;
 }
@@ -63,7 +72,7 @@ async function shellOutput(argv: ReadonlyArray<string>, environment: Record<stri
   return stdout.split(/\r?\n/).filter((line) => line !== "");
 }
 
-describe.skipIf(missing("bash"))("bash", () => {
+describe.skipIf(skipMissing("bash"))("bash", () => {
   /** Sets COMP_WORDS/COMP_CWORD as bash does on Tab, runs the completion function, prints COMPREPLY. */
   const tab = (environment: Record<string, string>, words: ReadonlyArray<string>) =>
     shellOutput(
@@ -98,7 +107,7 @@ describe.skipIf(missing("bash"))("bash", () => {
   });
 });
 
-describe.skipIf(missing("zsh"))("zsh", () => {
+describe.skipIf(skipMissing("zsh"))("zsh", () => {
   /** Loads .zshrc, replaces `_describe` with one that prints what it was given, and runs the function. */
   const tab = (environment: Record<string, string>, words: ReadonlyArray<string>) =>
     shellOutput(
@@ -155,10 +164,12 @@ describe.skipIf(missing("zsh"))("zsh", () => {
   });
 });
 
-describe.skipIf(missing("fish"))("fish", () => {
+describe.skipIf(skipMissing("fish"))("fish", () => {
   /** fish's own `complete -C` completes a command line without a terminal. */
-  const tab = (environment: Record<string, string>, line: string) =>
-    shellOutput(["fish", "--no-config", "-c", `source "$XDG_CONFIG_HOME/fish/completions/fixturecli.fish"; complete -C '${line}'`], environment);
+  const tab = (environment: Record<string, string>, line: string) => {
+    const executable = allowMissingShells ? "fish" : Option.getOrThrow(environmentVariable("JIVE_TEST_FISH"));
+    return shellOutput([executable, "--no-config", "-c", `source "$XDG_CONFIG_HOME/fish/completions/fixturecli.fish"; complete -C '${line}'`], environment);
+  };
 
   test("offers values with descriptions", async () => {
     const environment = await setUpFor("fish");
@@ -167,8 +178,27 @@ describe.skipIf(missing("fish"))("fish", () => {
   });
 });
 
-describe.skipIf(missing("pwsh"))("PowerShell", () => {
-  /** Loads the profile pwsh reports, then asks PowerShell's own TabExpansion2 to complete the line. */
+describe.skipIf(skipMissing("pwsh"))("PowerShell", () => {
+  const windows = process.platform === "win32";
+  const profile = windows ? "$env:FIXTURE_PROFILE" : "$PROFILE.CurrentUserAllHosts";
+
+  function windowsHome() {
+    const env = homeFor("pwsh", "pwsh.exe");
+    const home = env.HOME;
+    const path = join(home, "profile.ps1");
+    writeFileSync(path, startupBlock("powershell", "fixturecli"));
+    const binary = join(root, "bin", "fixturecli.exe");
+    const built = Bun.spawnSync([process.execPath, "build", "--compile", FIXTURE, "--outfile", binary]);
+    expect(built.exitCode, built.stderr.toString()).toBe(0);
+    const system = Record.getSomes({
+      SystemRoot: environmentVariable("SystemRoot"),
+      COMSPEC: environmentVariable("COMSPEC"),
+      PATHEXT: environmentVariable("PATHEXT"),
+    });
+    return { ...env, ...system, CI: "1", FIXTURE_PROFILE: path, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, TEMP: home, TMP: home };
+  }
+
+  /** Load the startup file and ask PowerShell's own TabExpansion2 to complete the line. */
   const tab = (environment: Record<string, string>, line: string) =>
     shellOutput(
       [
@@ -176,18 +206,18 @@ describe.skipIf(missing("pwsh"))("PowerShell", () => {
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        `. $PROFILE.CurrentUserAllHosts; (TabExpansion2 -inputScript '${line}' -cursorColumn ${line.length}).CompletionMatches | ForEach-Object { "$($_.CompletionText)\`t$($_.ToolTip)" }`,
+        `$ErrorActionPreference = 'Stop'; . ${profile}; (TabExpansion2 -inputScript '${line}' -cursorColumn ${line.length}).CompletionMatches | ForEach-Object { "$($_.CompletionText)\`t$($_.ToolTip)" }`,
       ],
       environment,
     );
 
   test("offers values with descriptions, including after a space", async () => {
-    const environment = await setUpFor("pwsh");
+    const environment = windows ? windowsHome() : await setUpFor("pwsh");
     expect(await tab(environment, "fixturecli ")).toEqual(["load\tClone a repo", "provision\tprovision"]);
     expect(await tab(environment, "fixturecli lo")).toEqual(["load\tClone a repo"]);
     expect(await tab(environment, "fixturecli load ")).toEqual(["chaine-dance\tchaine-dance", "jive-sh\tjive-sh"]);
     expect(await tab(environment, "fixturecli load jive-sh --branch j")).toEqual(["jive-sh-main\tjive-sh-main", "jive-sh-next\tjive-sh-next"]);
-  });
+  }, 120_000);
 });
 
 describe("setting up missing completion from a real command", () => {

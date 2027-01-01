@@ -306,7 +306,7 @@ function resolveAuditState(input: {
  * for every `Cli` entrypoint). It runs copies of the binary from a temporary folder. On a GitHub Actions runner the
  * checkout, and every node_modules folder above it or above that folder, are out of reach meanwhile
  * (`withBuildCheckoutOutOfReach`), so a binary that reads a file from its build path fails here instead of on every
- * install. They stay in reach on Windows and outside GitHub Actions (`findWhyCheckoutStaysInReach`). It then removes
+ * install. They stay in reach outside GitHub Actions (`findWhyCheckoutStaysInReach`). It then removes
  * that folder (on Windows after ending what still runs from it), trying again while Windows briefly locks it; a
  * lasting lock fails the audit after any command's own failure (`acquireUseCleanUp`).
  */
@@ -371,10 +371,7 @@ export function* verifyPlatformArtifact(
 }
 
 /** Why the smoke test must not move the checkout out of the compiled commands' reach, when it must not. */
-function findWhyCheckoutStaysInReach(platform: Platform): Option.Option<string> {
-  if (platform.os === "win32") {
-    return Option.some("Windows refuses to move a folder that a running process works in, and the shell that started this audit works in the checkout");
-  }
+function findWhyCheckoutStaysInReach(): Option.Option<string> {
   if (!Option.contains(environmentVariable("GITHUB_ACTIONS"), "true")) {
     return Option.some("it is moved only on a GitHub Actions runner, since other programs may be using it, or a node_modules folder above it, on this machine");
   }
@@ -470,7 +467,7 @@ function* smokeTestNativeBinary(input: {
           return Option.none<{ readonly run: SmokeRun; readonly result: ProcessResult }>();
         });
 
-        const maybeWhyInReach = findWhyCheckoutStaysInReach(input.platform);
+        const maybeWhyInReach = findWhyCheckoutStaysInReach();
         if (Option.isSome(maybeWhyInReach)) {
           yield* Effect.log(`Running the compiled commands with ${input.rootDir} still in their reach: ${maybeWhyInReach.value}`);
           const maybeFailure = yield* findFirstFailure;
@@ -558,7 +555,7 @@ function printedOutput(result: ProcessResult): string {
 function pathsNamedIn(input: { readonly output: string; readonly folders: ReadonlyArray<string> }): ReadonlyArray<string> {
   const pathEnd = `\\s'"\`:,)`;
   const named = input.folders.flatMap((folder) =>
-    Array.from(input.output.matchAll(new RegExp(`${escapeRegExp(folder)}(?:/[^${pathEnd}]*)?(?=[${pathEnd}]|$)`, "g")), (match) => match[0]),
+    Array.from(input.output.matchAll(new RegExp(`${escapeRegExp(folder)}(?:[\\\\/][^${pathEnd}]*)?(?=[${pathEnd}]|$)`, "g")), (match) => match[0]),
   );
   return [...new Set(named)];
 }

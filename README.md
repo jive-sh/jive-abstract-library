@@ -77,10 +77,36 @@ trusted-publisher configuration happen at organization deploy time rather than d
 packs, and publishes the package. `jive-library dev` keeps `package.schema.json` current while `package.json` and `src`
 change.
 
-> **Note:** Automatic CI metric emission (`withCiCommandTelemetry`) from `makeCicdCommandFactory` and
-> `defineAuditCommand` is temporarily commented out pending Convex DB read-budget / catalog caching work
-> (`jive-sh/jive-abstract-organization#59`). The telemetry and timing helpers (`withCiCommandTelemetry`,
-> `emitCiCommandTelemetry`, `withCiStepTiming`, `recordCiStepTiming`) remain exported from `src/index.ts`.
+> **Note:** Automatic CI metric wrapping (`withCiCommandTelemetry`) in `makeCicdCommandFactory` and
+> `defineAuditCommand` remains paused until the re-enablement checklist in `jive-sh/jive-abstract-library#27`
+> completes after `jive-sh/jive-abstract-organization#64` lands. The batched job-scoped spool + flush contract
+> (`jive-sh/jive-abstract-organization#59`) and all telemetry/timing helpers (`withCiCommandTelemetry`,
+> `spoolCiCommandTelemetry`, `flushCiCommandTelemetry`, `resolveCiTelemetrySpoolFile`, `parseCiTelemetrySpool`,
+> `buildCiTelemetryBatchFromSpool`, `emitCiCommandTelemetry`, `withCiStepTiming`, `recordCiStepTiming`) are
+> exported from `src/index.ts`.
+
+### Batched CI telemetry spool and single end-of-job flush
+
+To avoid sending one `jive org <org> on observability.metric ingestBatch` CLI/HTTP request per pipeline step
+(`jive-sh/jive-abstract-organization#59`), CI step telemetry uses a **job-scoped local spool + single end-of-job flush**:
+
+1. **Zero-network per-step spooling:** When a job spool path is resolvable — either from an explicit
+   `JIVE_CI_TELEMETRY_SPOOL_FILE` or automatically derived under `RUNNER_TEMP` as
+   `jive-ci-telemetry-<GITHUB_RUN_ID>[-<GITHUB_RUN_ATTEMPT>]-<GITHUB_JOB>.jsonl` — `withCiCommandTelemetry`
+   (and `spoolCiCommandTelemetry`) atomically appends each metric sample (`ci.step.runs`, `ci.step.duration`)
+   as a single NDJSON line to that `0600` file with **zero CLI or network calls**. Passing and failing steps
+   alike append their samples on exit while keeping stdout completely clean.
+2. **Single end-of-job flush:** Run `jive-library cicd flush-telemetry` (optionally `--spool-file <path>`) or
+   call `flushCiCommandTelemetry` once when the job finishes (for example, in an `if: always()` job post-hook or
+   action `post:` step so failed jobs' timings still arrive, while keeping `reusable-pipeline.yml` free of
+   telemetry instrumentation per `jive-sh/jive#21`). Flush reads all spooled samples for the job, merges them
+   into **one** `observability.metric ingestBatch --id cicd --input -` request with strictly monotonic timestamps
+   per series, and deletes the spool file.
+3. **Fail-open and opt-out guarantees:**
+   - Setting `JIVE_CI_TELEMETRY_DISABLED=1` (or `true`) skips both spooling and flushing with zero CLI calls.
+   - A missing or empty spool file is a silent no-op (zero CLI calls).
+   - If the organization has no observability connector installed, OIDC is unavailable, or the CLI fails/times
+     out, flush logs a redacted single-line notice on stderr, deletes the spool file, and exits `0`.
 
 When `JIVE_CI_STEP_TIMINGS_FILE` is set (managed in CI by `withCiCommandTelemetry` when enabled), `build`, `audit`, and
 `deploy` append per-step wall-clock timings to that file without writing to stdout, failing open on any filesystem error:

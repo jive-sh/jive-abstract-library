@@ -1,23 +1,29 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Option, Record as Rec, Schema } from "effect";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { checkEnvironment, currentEnvironment } from "../common/environment";
 import { CI_STEP_TIMINGS_ENV } from "./ci-step-timing";
 import {
   CI_TELEMETRY_ACTIVE_ENV,
   CI_TELEMETRY_DISABLED_ENV,
+  CI_TELEMETRY_SPOOL_FILE_ENV,
   buildCiCommandTelemetryPayload,
+  buildCiTelemetryBatchFromSpool,
   buildCiTelemetryCliCommand,
   buildCiTelemetryCliEnv,
   classifyCiRefCategory,
   emitCiCommandTelemetry,
+  flushCiCommandTelemetry,
   isCiEnvironment,
   parseCiStepTimings,
+  parseCiTelemetrySpool,
   redactCiTelemetryText,
   resolveCiJob,
   resolveCiOrganization,
   resolveCiRepository,
+  resolveCiTelemetrySpoolFile,
+  spoolCiCommandTelemetry,
   type CiTelemetryCliRequest,
 } from "./ci-telemetry";
 
@@ -25,6 +31,7 @@ setDefaultTimeout(60_000);
 
 const SCRATCH = resolve(import.meta.dir, "../../../.scratch/ci-telemetry-test");
 const INDEX_PATH = resolve(import.meta.dir, "../../index.ts");
+const ENTRYPOINT_PATH = resolve(import.meta.dir, "../../entrypoints/jive-library.ts");
 
 const SentPayload = Schema.fromJsonString(
   Schema.Struct({
@@ -363,6 +370,7 @@ describe("CI command telemetry unit helpers", () => {
       "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
       CI_STEP_TIMINGS_ENV,
       CI_TELEMETRY_ACTIVE_ENV,
+      CI_TELEMETRY_SPOOL_FILE_ENV,
     ] as const;
     const allKeys = [...strippedKeys, CI_TELEMETRY_DISABLED_ENV] as const;
     const saved = new Map<string, Option.Option<string>>();
@@ -389,6 +397,378 @@ describe("CI command telemetry unit helpers", () => {
         }
       }
     }
+  });
+
+  test("resolveCiTelemetrySpoolFile prefers explicit path and derives sanitized path under RUNNER_TEMP", () => {
+    expect(
+      resolveCiTelemetrySpoolFile({
+        [CI_TELEMETRY_SPOOL_FILE_ENV]: "/custom/job-spool.jsonl",
+        RUNNER_TEMP: "/runner/temp",
+        GITHUB_RUN_ID: "12345",
+        GITHUB_JOB: "build",
+      }),
+    ).toEqual(Option.some("/custom/job-spool.jsonl"));
+
+    expect(
+      resolveCiTelemetrySpoolFile({
+        RUNNER_TEMP: "/runner/temp",
+        GITHUB_RUN_ID: "987654",
+        GITHUB_JOB: "build",
+      }),
+    ).toEqual(Option.some(join("/runner/temp", "jive-ci-telemetry-987654-build.jsonl")));
+
+    expect(
+      resolveCiTelemetrySpoolFile({
+        RUNNER_TEMP: "/runner/temp",
+        GITHUB_RUN_ID: "987654",
+        GITHUB_RUN_ATTEMPT: "2",
+        GITHUB_JOB: "deploy",
+      }),
+    ).toEqual(Option.some(join("/runner/temp", "jive-ci-telemetry-987654-2-deploy.jsonl")));
+
+    expect(
+      resolveCiTelemetrySpoolFile({
+        RUNNER_TEMP: "/runner/temp",
+        GITHUB_RUN_ID: "987654",
+        GITHUB_JOB: "../build (linux-x64)",
+      }),
+    ).toEqual(Option.some(join("/runner/temp", "jive-ci-telemetry-987654-build_linux-x64.jsonl")));
+
+    expect(resolveCiTelemetrySpoolFile({ RUNNER_TEMP: "/runner/temp", GITHUB_JOB: "build" })).toEqual(Option.none());
+    expect(resolveCiTelemetrySpoolFile({ RUNNER_TEMP: "/runner/temp", GITHUB_RUN_ID: "987654" })).toEqual(Option.none());
+    expect(resolveCiTelemetrySpoolFile({ GITHUB_RUN_ID: "987654", GITHUB_JOB: "build" })).toEqual(Option.none());
+  });
+
+  test("spoolCiCommandTelemetry appends atomic JSONL samples across multiple steps with 0600 permissions and merges cleanly", () => {
+    const dir = join(SCRATCH, "unit-spool");
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true });
+    const spoolFile = join(dir, "nested", "job.jsonl");
+
+    const baseEnv = {
+      CI: "true",
+      GITHUB_ACTIONS: "true",
+      GITHUB_REPOSITORY: "jive-sh/jive-abstract-library",
+      GITHUB_REPOSITORY_OWNER: "jive-sh",
+      GITHUB_EVENT_NAME: "push",
+      GITHUB_REF: "refs/heads/main",
+      GITHUB_JOB: "build",
+      [CI_TELEMETRY_SPOOL_FILE_ENV]: spoolFile,
+    };
+
+    const buildRes = spoolCiCommandTelemetry(
+      {
+        abstraction: "jive-abstract-library",
+        command: "build",
+        outcome: "success",
+        startedAtMs: 1_735_200_000_000,
+        durationMs: 1_200,
+        maybeEnvironment: Option.none(),
+      },
+      {
+        env: baseEnv,
+        nowMs: 1_735_200_001_200,
+        maybeDefaultBranch: Option.some("main"),
+        maybeSubStepTimingsText: Option.some(JSON.stringify({ step: "build:compile", startedAtMs: 1_735_200_000_100, durationMs: 900, outcome: "success" })),
+        maybeSpoolFile: Option.none(),
+      },
+    );
+    expect(buildRes).toEqual({
+      status: "spooled",
+      spoolFile,
+      sampleCount: 4,
+      message: "jive telemetry: spooled 4 sample(s) for build (success)",
+    });
+
+    const auditRes = spoolCiCommandTelemetry(
+      {
+        abstraction: "jive-abstract-library",
+        command: "audit",
+        outcome: "failure",
+        startedAtMs: 1_735_200_002_000,
+        durationMs: 2_500,
+        maybeEnvironment: Option.none(),
+      },
+      {
+        env: baseEnv,
+        nowMs: 1_735_200_004_500,
+        maybeDefaultBranch: Option.some("main"),
+        maybeSubStepTimingsText: Option.some(
+          [
+            JSON.stringify({ step: "audit:tsc", startedAtMs: 1_735_200_002_100, durationMs: 600, outcome: "success" }),
+            JSON.stringify({ step: "audit:test", startedAtMs: 1_735_200_002_800, durationMs: 1_500, outcome: "failure" }),
+          ].join("\n"),
+        ),
+        maybeSpoolFile: Option.none(),
+      },
+    );
+    expect(auditRes).toEqual({
+      status: "spooled",
+      spoolFile,
+      sampleCount: 6,
+      message: "jive telemetry: spooled 6 sample(s) for audit (failure)",
+    });
+
+    // Repeat same step at identical timestamp to verify monotonic bump during merge.
+    const dupRes = spoolCiCommandTelemetry(
+      {
+        abstraction: "jive-abstract-library",
+        command: "build",
+        outcome: "success",
+        startedAtMs: 1_735_200_000_000,
+        durationMs: 1_200,
+        maybeEnvironment: Option.none(),
+      },
+      {
+        env: baseEnv,
+        nowMs: 1_735_200_001_200,
+        maybeDefaultBranch: Option.some("main"),
+        maybeSubStepTimingsText: Option.none(),
+        maybeSpoolFile: Option.none(),
+      },
+    );
+    expect(dupRes.status).toBe("spooled");
+
+    if (process.platform !== "win32") {
+      expect(statSync(spoolFile).mode & 0o777).toBe(0o600);
+    }
+
+    const corruptLine = JSON.stringify({ name: "", unit: "1", timestamp: 1, value: 1, kind: "counter", attributes: {} });
+    const parsed = parseCiTelemetrySpool(`${readFileSync(spoolFile, "utf8")}\nnot-valid-json\n${corruptLine}\n`);
+    expect(parsed).toHaveLength(12);
+
+    const merged = buildCiTelemetryBatchFromSpool(parsed);
+    expect(merged.metrics.map((metric) => ({ name: metric.name, unit: metric.unit, count: metric.samples.length }))).toEqual([
+      { name: "ci.step.runs", unit: "1", count: 6 },
+      { name: "ci.step.duration", unit: "ms", count: 6 },
+    ]);
+
+    const runSamples = Option.getOrThrow(Option.fromUndefinedOr(merged.metrics[0])).samples;
+    expect(runSamples.map((s) => Option.getOrThrow(attr(s, "step")))).toEqual(["build", "build:compile", "audit", "audit:tsc", "audit:test", "build"]);
+    const buildRunTimestamps = runSamples.filter((sample) => Option.contains(attr(sample, "step"), "build")).map((sample) => sample.timestamp);
+    expect(Option.getOrThrow(Option.fromUndefinedOr(buildRunTimestamps[1]))).toBeGreaterThan(Option.getOrThrow(Option.fromUndefinedOr(buildRunTimestamps[0])));
+
+    // Disabled flag and non-CI skip spooling without touching disk.
+    const disabledFile = join(dir, "disabled.jsonl");
+    const disabledRes = spoolCiCommandTelemetry(
+      {
+        abstraction: "jive-abstract-library",
+        command: "build",
+        outcome: "success",
+        startedAtMs: 1_735_200_000_000,
+        durationMs: 100,
+        maybeEnvironment: Option.none(),
+      },
+      {
+        env: { ...baseEnv, [CI_TELEMETRY_DISABLED_ENV]: "1" },
+        nowMs: 1_735_200_000_100,
+        maybeDefaultBranch: Option.some("main"),
+        maybeSubStepTimingsText: Option.none(),
+        maybeSpoolFile: Option.some(disabledFile),
+      },
+    );
+    expect(disabledRes.status).toBe("skipped");
+    expect(existsSync(disabledFile)).toBe(false);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("flushCiCommandTelemetry sends one batch, cleans up spool, and fails open on empty, disabled, or missing connector", async () => {
+    const dir = join(SCRATCH, "unit-flush");
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true });
+
+    const oidcToken = "secret-flush-oidc-token";
+    const oidcUrl = "https://token.actions.githubusercontent.com/?sig=flushsecret";
+    const baseEnv = {
+      CI: "true",
+      GITHUB_ACTIONS: "true",
+      GITHUB_REPOSITORY: "jive-sh/jive-abstract-library",
+      GITHUB_REPOSITORY_OWNER: "jive-sh",
+      GITHUB_EVENT_NAME: "push",
+      GITHUB_REF: "refs/heads/main",
+      GITHUB_JOB: "build",
+      ACTIONS_ID_TOKEN_REQUEST_URL: oidcUrl,
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: oidcToken,
+    };
+
+    const writeTwoSteps = (spoolFile: string) => {
+      spoolCiCommandTelemetry(
+        {
+          abstraction: "jive-abstract-library",
+          command: "build",
+          outcome: "success",
+          startedAtMs: 1_735_200_000_000,
+          durationMs: 500,
+          maybeEnvironment: Option.none(),
+        },
+        {
+          env: baseEnv,
+          nowMs: 1_735_200_000_500,
+          maybeDefaultBranch: Option.some("main"),
+          maybeSubStepTimingsText: Option.none(),
+          maybeSpoolFile: Option.some(spoolFile),
+        },
+      );
+      spoolCiCommandTelemetry(
+        {
+          abstraction: "jive-abstract-library",
+          command: "audit",
+          outcome: "success",
+          startedAtMs: 1_735_200_001_000,
+          durationMs: 900,
+          maybeEnvironment: Option.none(),
+        },
+        {
+          env: baseEnv,
+          nowMs: 1_735_200_001_900,
+          maybeDefaultBranch: Option.some("main"),
+          maybeSubStepTimingsText: Option.none(),
+          maybeSpoolFile: Option.some(spoolFile),
+        },
+      );
+    };
+
+    // 1. Happy path: single batch flush + spool file deletion.
+    const happySpool = join(dir, "happy.jsonl");
+    writeTwoSteps(happySpool);
+    const capturedRequests: Array<CiTelemetryCliRequest> = [];
+    const flushed = await flushCiCommandTelemetry({
+      env: baseEnv,
+      maybeJiveBin: Option.some("/bin/jive"),
+      timeoutMs: 5_000,
+      runner: async (req) => {
+        capturedRequests.push(req);
+        return { exitCode: 0, stderr: "", timedOut: false };
+      },
+      maybeSpoolFile: Option.some(happySpool),
+    });
+    expect(flushed).toEqual({
+      status: "flushed",
+      organization: "jive-sh",
+      sampleCount: 4,
+      spoolFile: happySpool,
+      message: "jive telemetry: flushed 4 sample(s) to jive-sh",
+    });
+    expect(capturedRequests).toHaveLength(1);
+    expect(existsSync(happySpool)).toBe(false);
+    const sentPayload = Schema.decodeSync(SentPayload)(Option.getOrThrow(Option.fromUndefinedOr(capturedRequests[0])).stdin);
+    expect(sentPayload.metrics.map((metric) => metric.samples.length)).toEqual([2, 2]);
+
+    // 2. Missing spool file is a silent no-op with zero CLI calls.
+    let noOpCalls = 0;
+    const missingResult = await flushCiCommandTelemetry({
+      env: baseEnv,
+      maybeJiveBin: Option.some("/bin/jive"),
+      timeoutMs: 5_000,
+      runner: async () => {
+        noOpCalls += 1;
+        return { exitCode: 0, stderr: "", timedOut: false };
+      },
+      maybeSpoolFile: Option.some(happySpool),
+    });
+    expect(missingResult).toEqual({
+      status: "skipped",
+      message: "jive telemetry: skipped flush (no spooled samples)",
+    });
+    expect(noOpCalls).toBe(0);
+
+    // 3. Empty/corrupt spool file skips with zero CLI calls and deletes the spool file.
+    const emptySpool = join(dir, "empty.jsonl");
+    writeFileSync(emptySpool, "\nnot-json\n");
+    const emptyResult = await flushCiCommandTelemetry({
+      env: baseEnv,
+      maybeJiveBin: Option.some("/bin/jive"),
+      timeoutMs: 5_000,
+      runner: async () => {
+        noOpCalls += 1;
+        return { exitCode: 0, stderr: "", timedOut: false };
+      },
+      maybeSpoolFile: Option.some(emptySpool),
+    });
+    expect(emptyResult).toEqual({
+      status: "skipped",
+      message: "jive telemetry: skipped flush (no valid spooled samples)",
+    });
+    expect(noOpCalls).toBe(0);
+    expect(existsSync(emptySpool)).toBe(false);
+
+    // 4. JIVE_CI_TELEMETRY_DISABLED skips with zero CLI calls.
+    const disabledSpool = join(dir, "disabled.jsonl");
+    writeTwoSteps(disabledSpool);
+    const disabledResult = await flushCiCommandTelemetry({
+      env: { ...baseEnv, [CI_TELEMETRY_DISABLED_ENV]: "1" },
+      maybeJiveBin: Option.some("/bin/jive"),
+      timeoutMs: 5_000,
+      runner: async () => {
+        noOpCalls += 1;
+        return { exitCode: 0, stderr: "", timedOut: false };
+      },
+      maybeSpoolFile: Option.some(disabledSpool),
+    });
+    expect(disabledResult).toEqual({
+      status: "skipped",
+      message: `jive telemetry: skipped flush (disabled via ${CI_TELEMETRY_DISABLED_ENV})`,
+    });
+    expect(noOpCalls).toBe(0);
+
+    // 5. No observability connector installed fails open cleanly and deletes spool file.
+    const noConnSpool = join(dir, "no-connector.jsonl");
+    writeTwoSteps(noConnSpool);
+    const noConnResult = await flushCiCommandTelemetry({
+      env: baseEnv,
+      maybeJiveBin: Option.some("/bin/jive"),
+      timeoutMs: 5_000,
+      runner: async () => ({
+        exitCode: 1,
+        stderr: "Error: no observability connector installed for organization jive-sh\n",
+        timedOut: false,
+      }),
+      maybeSpoolFile: Option.some(noConnSpool),
+    });
+    expect(noConnResult).toEqual({
+      status: "skipped",
+      message: "jive telemetry: skipped flush for jive-sh (no observability connector installed)",
+    });
+    expect(existsSync(noConnSpool)).toBe(false);
+
+    // 6. Generic CLI failure redacts secrets and still deletes spool file.
+    const errSpool = join(dir, "error.jsonl");
+    writeTwoSteps(errSpool);
+    const errResult = await flushCiCommandTelemetry({
+      env: baseEnv,
+      maybeJiveBin: Option.some("/bin/jive"),
+      timeoutMs: 5_000,
+      runner: async () => ({
+        exitCode: 1,
+        stderr: `denied for ${oidcToken} at ${oidcUrl}`,
+        timedOut: false,
+      }),
+      maybeSpoolFile: Option.some(errSpool),
+    });
+    expect(errResult.status).toBe("skipped");
+    expect(errResult.message).not.toContain(oidcToken);
+    expect(errResult.message).not.toContain(oidcUrl);
+    expect(errResult.message).toContain("[redacted]");
+    expect(existsSync(errSpool)).toBe(false);
+
+    // 7. Missing OIDC fails open with zero CLI calls and cleans up spool file.
+    const noOidcSpool = join(dir, "no-oidc.jsonl");
+    writeTwoSteps(noOidcSpool);
+    const noOidcResult = await flushCiCommandTelemetry({
+      env: { CI: "true", GITHUB_REPOSITORY: "jive-sh/jive-abstract-library", GITHUB_REPOSITORY_OWNER: "jive-sh" },
+      maybeJiveBin: Option.some("/bin/jive"),
+      timeoutMs: 5_000,
+      runner: async () => {
+        noOpCalls += 1;
+        return { exitCode: 0, stderr: "", timedOut: false };
+      },
+      maybeSpoolFile: Option.some(noOidcSpool),
+    });
+    expect(noOidcResult.status).toBe("skipped");
+    expect(noOpCalls).toBe(0);
+    expect(existsSync(noOidcSpool)).toBe(false);
+
+    rmSync(dir, { recursive: true, force: true });
   });
 });
 
@@ -428,9 +808,14 @@ describe("CI command telemetry subprocess integration", () => {
     const base: Record<string, string> = { ...currentEnvironment() };
     Reflect.deleteProperty(base, CI_TELEMETRY_ACTIVE_ENV);
     Reflect.deleteProperty(base, CI_TELEMETRY_DISABLED_ENV);
+    Reflect.deleteProperty(base, CI_TELEMETRY_SPOOL_FILE_ENV);
     Reflect.deleteProperty(base, CI_STEP_TIMINGS_ENV);
     Reflect.deleteProperty(base, "CI");
     Reflect.deleteProperty(base, "GITHUB_ACTIONS");
+    Reflect.deleteProperty(base, "GITHUB_JOB");
+    Reflect.deleteProperty(base, "GITHUB_RUN_ID");
+    Reflect.deleteProperty(base, "GITHUB_RUN_ATTEMPT");
+    Reflect.deleteProperty(base, "RUNNER_TEMP");
     Reflect.deleteProperty(base, "JIVE_DEPLOY_ENVIRONMENT");
     Reflect.deleteProperty(base, "JIVE_ORGANIZATION");
     return {
@@ -881,5 +1266,194 @@ describe("CI command telemetry subprocess integration", () => {
     expect(auditStdout).toBe("");
     expect(auditStderr).toBe("");
     expect(existsSync(logFile)).toBe(false);
+  });
+
+  test("spools multiple CI steps with zero per-step CLI calls and flushes once via jive-library cicd flush-telemetry", async () => {
+    const dir = join(SCRATCH, "spool-and-flush-cli");
+    mkdirSync(dir, { recursive: true });
+    const runnerTemp = join(dir, "runner-temp");
+    mkdirSync(runnerTemp, { recursive: true });
+    const { binDir, logFile } = setupFakeJive(dir, 0, "");
+
+    const script = join(dir, "step.ts");
+    writeFileSync(
+      script,
+      [
+        'import { Effect, Layer, Option } from "effect";',
+        'import { BunRuntime } from "@effect/platform-bun";',
+        `import { makeCicdCommandFactory, withCiCommandTelemetry, withCiStepTiming } from ${JSON.stringify(INDEX_PATH)};`,
+        'const { makeCicdCommand, makeDeployPlanCommand } = makeCicdCommandFactory(Layer.empty, { abstraction: "jive-abstract-library" });',
+        'const buildHook = makeCicdCommand("build", "build", function* () { yield* withCiStepTiming("build:compile", Effect.void); });',
+        'const auditHook = makeCicdCommand("audit", "failing audit", function* () { return yield* Effect.fail("audit broke"); });',
+        'const deployPlanHook = makeDeployPlanCommand("deploy-plan", "plan", function* () { return { deploy: false }; });',
+        'const commandName = process.argv[2] ?? "build";',
+        'const target = commandName === "audit" ? auditHook : commandName === "deploy-plan" ? deployPlanHook : buildHook;',
+        'const maybeEnvironment = Option.filter(Option.fromUndefinedOr(process.env["JIVE_DEPLOY_ENVIRONMENT"]), (v) => v !== "");',
+        "BunRuntime.runMain(",
+        "  withCiCommandTelemetry(",
+        '    { abstraction: "jive-abstract-library", command: commandName, maybeEnvironment },',
+        "    Effect.gen(() => target.run({ flags: {}, args: [] })),",
+        "  ),",
+        ");",
+      ].join("\n"),
+    );
+
+    const jobEnv = {
+      CI: "true",
+      GITHUB_ACTIONS: "true",
+      GITHUB_REPOSITORY: "jive-sh/jive-abstract-library",
+      GITHUB_REPOSITORY_OWNER: "jive-sh",
+      GITHUB_EVENT_NAME: "push",
+      GITHUB_REF: "refs/heads/main",
+      GITHUB_JOB: "build",
+      GITHUB_RUN_ID: "530500001",
+      RUNNER_TEMP: runnerTemp,
+      ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.actions.githubusercontent.com/id",
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-req-token-batched",
+      NPM_TOKEN: "npm-must-not-leak",
+      GITHUB_TOKEN: "gh-must-not-leak",
+    };
+
+    const expectedSpoolFile = join(runnerTemp, "jive-ci-telemetry-530500001-build.jsonl");
+
+    // Step 1: build (success + 1 sub-step) -> spooled locally, ZERO jive CLI calls.
+    const buildRun = Bun.spawn([process.execPath, script, "build"], {
+      env: cleanCiBaseEnv(binDir, jobEnv),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [buildOut, buildErr, buildExit] = await Promise.all([new Response(buildRun.stdout).text(), new Response(buildRun.stderr).text(), buildRun.exited]);
+    expect(buildExit).toBe(0);
+    expect(buildOut).toBe("");
+    expect(buildErr).toContain("jive telemetry: spooled 4 sample(s) for build (success)");
+    expect(existsSync(logFile)).toBe(false);
+
+    // Step 2: audit (failure) -> still spooled locally, ZERO jive CLI calls.
+    const auditRun = Bun.spawn([process.execPath, script, "audit"], {
+      env: cleanCiBaseEnv(binDir, jobEnv),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [, auditErr, auditExit] = await Promise.all([new Response(auditRun.stdout).text(), new Response(auditRun.stderr).text(), auditRun.exited]);
+    expect(auditExit).toBe(1);
+    expect(auditErr).toContain("jive telemetry: spooled 2 sample(s) for audit (failure)");
+    expect(existsSync(logFile)).toBe(false);
+
+    // Step 3: deploy-plan (stdout JSON must stay pure) -> spooled locally, ZERO jive CLI calls.
+    const planRun = Bun.spawn([process.execPath, script, "deploy-plan"], {
+      env: cleanCiBaseEnv(binDir, {
+        ...jobEnv,
+        JIVE_DEPLOY_ENVIRONMENT: "latest",
+        JIVE_PIPELINE_CONTEXT: JSON.stringify({
+          provider: "Github",
+          repository: { owner: "jive-sh", name: "jive-abstract-library" },
+          sourceBranch: "main",
+          sourceCommitSha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+          event: { type: "COMMIT" },
+        }),
+      }),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [planOut, planErr, planExit] = await Promise.all([new Response(planRun.stdout).text(), new Response(planRun.stderr).text(), planRun.exited]);
+    expect(planExit).toBe(0);
+    expect(planOut).toBe('{"deploy":false}\n');
+    expect(planErr).toContain("jive telemetry: spooled 2 sample(s) for deploy-plan (success)");
+    expect(existsSync(logFile)).toBe(false);
+    expect(existsSync(expectedSpoolFile)).toBe(true);
+    if (process.platform !== "win32") {
+      expect(statSync(expectedSpoolFile).mode & 0o777).toBe(0o600);
+    }
+
+    // End-of-job flush via `jive-library cicd flush-telemetry`: sends EXACTLY ONE batch and deletes spool file.
+    const flushRun = Bun.spawn([process.execPath, ENTRYPOINT_PATH, "cicd", "flush-telemetry"], {
+      env: cleanCiBaseEnv(binDir, jobEnv),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [flushOut, flushErr, flushExit] = await Promise.all([new Response(flushRun.stdout).text(), new Response(flushRun.stderr).text(), flushRun.exited]);
+    expect(flushExit).toBe(0);
+    expect(flushOut).toBe("");
+    expect(flushErr).toContain("jive telemetry: flushed 8 sample(s) to jive-sh");
+    expect(existsSync(expectedSpoolFile)).toBe(false);
+
+    const invocations = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => Schema.decodeSync(InvocationRecord)(line));
+    expect(invocations).toHaveLength(1);
+
+    const single = Option.getOrThrow(Option.fromUndefinedOr(invocations[0]));
+    expect(single.args).toEqual(["org", "jive-sh", "on", "observability.metric", "ingestBatch", "--id", "cicd", "--input", "-"]);
+    expect(single.hasNpmToken).toBe(false);
+    expect(single.hasGithubToken).toBe(false);
+    expect(single.ci).toBe("true");
+
+    const payload = Schema.decodeSync(SentPayload)(single.stdin);
+    expect(payload.metrics.map((metric) => metric.name)).toEqual(["ci.step.runs", "ci.step.duration"]);
+    const runSamples = Option.getOrThrow(Option.fromUndefinedOr(payload.metrics[0])).samples;
+    expect(runSamples.map((sample) => ({ step: Option.getOrThrow(attr(sample, "step")), outcome: Option.getOrThrow(attr(sample, "outcome")) }))).toEqual([
+      { step: "build", outcome: "success" },
+      { step: "build:compile", outcome: "success" },
+      { step: "audit", outcome: "failure" },
+      { step: "deploy-plan", outcome: "success" },
+    ]);
+    const deployPlanSample = Option.getOrThrow(Option.fromUndefinedOr(runSamples[3]));
+    expect(attr(deployPlanSample, "environment")).toEqual(Option.some("latest"));
+
+    // Second flush is a clean no-op with zero additional CLI calls.
+    const secondFlush = Bun.spawn([process.execPath, ENTRYPOINT_PATH, "cicd", "flush-telemetry"], {
+      env: cleanCiBaseEnv(binDir, jobEnv),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [secondOut, secondErr, secondExit] = await Promise.all([
+      new Response(secondFlush.stdout).text(),
+      new Response(secondFlush.stderr).text(),
+      secondFlush.exited,
+    ]);
+    expect(secondExit).toBe(0);
+    expect(secondOut).toBe("");
+    expect(secondErr).toContain("jive telemetry: skipped flush (no spooled samples)");
+    expect(readFileSync(logFile, "utf8").trim().split("\n")).toHaveLength(1);
+
+    // Explicit --spool-file fails open when org has no observability connector installed and deletes spool file.
+    const noConnDir = join(dir, "no-conn");
+    mkdirSync(noConnDir, { recursive: true });
+    const { binDir: noConnBin } = setupFakeJive(noConnDir, 1, "connector not found for observability.metric\n");
+    const explicitSpool = join(noConnDir, "explicit.jsonl");
+    spoolCiCommandTelemetry(
+      {
+        abstraction: "jive-abstract-library",
+        command: "build",
+        outcome: "success",
+        startedAtMs: 1_735_200_000_000,
+        durationMs: 250,
+        maybeEnvironment: Option.none(),
+      },
+      {
+        env: jobEnv,
+        nowMs: 1_735_200_000_250,
+        maybeDefaultBranch: Option.some("main"),
+        maybeSubStepTimingsText: Option.none(),
+        maybeSpoolFile: Option.some(explicitSpool),
+      },
+    );
+    expect(existsSync(explicitSpool)).toBe(true);
+
+    const noConnFlush = Bun.spawn([process.execPath, ENTRYPOINT_PATH, "cicd", "flush-telemetry", "--spool-file", explicitSpool], {
+      env: cleanCiBaseEnv(noConnBin, jobEnv),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [noConnOut, noConnErr, noConnExit] = await Promise.all([
+      new Response(noConnFlush.stdout).text(),
+      new Response(noConnFlush.stderr).text(),
+      noConnFlush.exited,
+    ]);
+    expect(noConnExit).toBe(0);
+    expect(noConnOut).toBe("");
+    expect(noConnErr).toContain("jive telemetry: skipped flush for jive-sh (no observability connector installed)");
+    expect(existsSync(explicitSpool)).toBe(false);
   });
 });

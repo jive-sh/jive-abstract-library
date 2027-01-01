@@ -1,24 +1,30 @@
 /**
- * Emits low-cardinality CI command and sub-step telemetry metrics from Jive abstraction `cicd`
- * commands to an organization's bound observability connector via the vendor-agnostic CLI v2 command:
+ * Collects and emits low-cardinality CI command and sub-step telemetry metrics from Jive abstraction
+ * `cicd` commands to an organization's bound observability connector via the vendor-agnostic CLI v2 command:
  *
  *   jive org <org> on observability.metric ingestBatch --id cicd --input -
  *
+ * Within a CI job, individual steps spool their metric samples locally as atomic NDJSON lines to a
+ * job-scoped spool file (`JIVE_CI_TELEMETRY_SPOOL_FILE`, or derived from `RUNNER_TEMP`, `GITHUB_RUN_ID`,
+ * and `GITHUB_JOB` with `0600` permissions) with zero per-step CLI or network calls. A single end-of-job
+ * flush (`flushCiCommandTelemetry` / `jive-library cicd flush-telemetry`) merges all spooled samples into
+ * one `observability.metric ingestBatch` call and deletes the spool file.
+ *
  * Relies solely on GitHub Actions CI OIDC (`id-token: write`) with zero GitHub Actions secrets,
- * zero direct HTTP calls, and zero vendor-specific names or endpoints. Telemetry emission runs only
- * in CI and is strictly fail-open so missing OIDC tokens, missing connectors, missing grants, or
+ * zero direct HTTP calls, and zero vendor-specific names or endpoints. Telemetry runs only in CI and
+ * is strictly fail-open so missing OIDC tokens, missing observability connectors, missing grants, or
  * transient CLI/network errors never pollute stdout or fail a hook.
  */
 
 import { Array as Arr, Cause, Effect, Exit, Option, Record as Rec, Schema, pipe } from "effect";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { CI_TELEMETRY_ACTIVE_ENV, CI_TELEMETRY_DISABLED_ENV } from "../common/constants";
+import { dirname, join } from "node:path";
+import { CI_TELEMETRY_ACTIVE_ENV, CI_TELEMETRY_DISABLED_ENV, CI_TELEMETRY_SPOOL_FILE_ENV } from "../common/constants";
 import { currentEnvironment } from "../common/environment";
 import { CI_STEP_TIMINGS_ENV, type CiStepOutcome } from "./ci-step-timing";
 
-export { CI_TELEMETRY_ACTIVE_ENV, CI_TELEMETRY_DISABLED_ENV };
+export { CI_TELEMETRY_ACTIVE_ENV, CI_TELEMETRY_DISABLED_ENV, CI_TELEMETRY_SPOOL_FILE_ENV };
 export const TELEMETRY_NAMESPACE = "cicd";
 export const TELEMETRY_RESOURCE_TARGET = "observability.metric";
 export const TELEMETRY_ACTION = "ingestBatch";
@@ -32,7 +38,8 @@ const ExecutedCiOutcome = Schema.Literals(["success", "failure", "cancelled"]);
 const NamedCiEvent = Schema.Literals(["push", "pull_request", "workflow_dispatch"]);
 export type CiEventCategory = typeof NamedCiEvent.Type | "other";
 export type CiRefCategory = "default_branch" | "branch" | "pull_request" | "tag" | "other";
-export type CiMetricKind = "gauge" | "counter" | "histogram";
+const MetricKind = Schema.Literals(["gauge", "counter", "histogram"]);
+export type CiMetricKind = typeof MetricKind.Type;
 
 /** Mirrors `MetricSample` in `jive-resource-provider-observability`. */
 export interface CiMetricSample {
@@ -52,6 +59,16 @@ export interface CiMetricBatchItem {
 /** Stdin `--input -` payload for `observability.metric ingestBatch` (paired with `--id <namespace>`). */
 export interface CiIngestBatchInput {
   readonly metrics: ReadonlyArray<CiMetricBatchItem>;
+}
+
+/** One spooled NDJSON line persisted locally per sample by `spoolCiCommandTelemetry`. */
+export interface CiSpooledMetricSample {
+  readonly name: string;
+  readonly unit: string;
+  readonly timestamp: number;
+  readonly value: number;
+  readonly kind: CiMetricKind;
+  readonly attributes: Readonly<Record<string, string>>;
 }
 
 export interface CiStepTimingEntry {
@@ -105,12 +122,38 @@ export type EmitCiCommandTelemetryResult =
   | { readonly status: "emitted"; readonly organization: string; readonly sampleCount: number; readonly message: string }
   | { readonly status: "skipped"; readonly message: string };
 
+export interface CiCommandTelemetrySpoolOptions {
+  readonly env: Readonly<Record<string, string>>;
+  readonly nowMs: number;
+  readonly maybeDefaultBranch: Option.Option<string>;
+  readonly maybeSubStepTimingsText: Option.Option<string>;
+  readonly maybeSpoolFile: Option.Option<string>;
+}
+
+export type SpoolCiCommandTelemetryResult =
+  | { readonly status: "spooled"; readonly spoolFile: string; readonly sampleCount: number; readonly message: string }
+  | { readonly status: "skipped"; readonly message: string };
+
+export interface CiCommandTelemetryFlushOptions {
+  readonly env: Readonly<Record<string, string>>;
+  readonly maybeJiveBin: Option.Option<string>;
+  readonly timeoutMs: number;
+  readonly runner: CiTelemetryCliRunner;
+  readonly maybeSpoolFile: Option.Option<string>;
+}
+
+export type FlushCiCommandTelemetryResult =
+  | { readonly status: "flushed"; readonly organization: string; readonly sampleCount: number; readonly spoolFile: string; readonly message: string }
+  | { readonly status: "skipped"; readonly message: string };
+
 const ORGANIZATION_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const STEP_NAME_PATTERN = /^[a-z0-9][a-z0-9_:-]{0,63}$/;
 const ENVIRONMENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
 const ABSTRACTION_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]{0,63}\/)?[a-z0-9][a-z0-9._-]{0,127}$/;
 const JWT_PATTERN = /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
 const BEARER_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi;
+const NO_OBSERVABILITY_CONNECTOR_PATTERN =
+  /\b(?:no\s+(?:observability\s+)?connector|connector\s+(?:is\s+)?not\s+(?:installed|found|configured)|does\s+not\s+have\s+an?\s+observability\s+connector|unknown\s+resource\s+target)\b/i;
 
 const RawStepTiming = Schema.fromJsonString(
   Schema.Struct({
@@ -118,6 +161,17 @@ const RawStepTiming = Schema.fromJsonString(
     durationMs: Schema.Number,
     outcome: Schema.String,
     startedAtMs: Schema.OptionFromOptionalKey(Schema.Number),
+  }),
+);
+
+const RawSpooledMetricSample = Schema.fromJsonString(
+  Schema.Struct({
+    name: Schema.NonEmptyString,
+    unit: Schema.NonEmptyString,
+    timestamp: Schema.Number,
+    value: Schema.Number,
+    kind: MetricKind,
+    attributes: Schema.Record(Schema.String, Schema.String),
   }),
 );
 
@@ -667,6 +721,350 @@ export async function emitCiCommandTelemetry(record: CiCommandTelemetryRecord, o
   }
 }
 
+const sanitizeSpoolSegment = (raw: string): string =>
+  raw
+    .trim()
+    .replace(/[^A-Za-z0-9_-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 64);
+
+/**
+ * Resolves the job-scoped NDJSON spool path from `JIVE_CI_TELEMETRY_SPOOL_FILE`, or derives one under
+ * `RUNNER_TEMP` keyed by `GITHUB_RUN_ID` (plus optional `GITHUB_RUN_ATTEMPT`) and `GITHUB_JOB`.
+ */
+export function resolveCiTelemetrySpoolFile(env: Readonly<Record<string, string>>): Option.Option<string> {
+  const maybeExplicit = trimmed(Rec.get(env, CI_TELEMETRY_SPOOL_FILE_ENV));
+  if (Option.isSome(maybeExplicit)) return maybeExplicit;
+
+  const maybeRunnerTemp = trimmed(Rec.get(env, "RUNNER_TEMP"));
+  const maybeRunId = Option.filter(Option.map(trimmed(Rec.get(env, "GITHUB_RUN_ID")), sanitizeSpoolSegment), (segment) => segment !== "");
+  const maybeJob = Option.filter(Option.map(trimmed(Rec.get(env, "GITHUB_JOB")), sanitizeSpoolSegment), (segment) => segment !== "");
+  if (Option.isNone(maybeRunnerTemp) || Option.isNone(maybeRunId) || Option.isNone(maybeJob)) {
+    return Option.none();
+  }
+
+  const maybeAttempt = Option.filter(Option.map(trimmed(Rec.get(env, "GITHUB_RUN_ATTEMPT")), sanitizeSpoolSegment), (segment) => segment !== "");
+  const attemptSuffix = Option.match(maybeAttempt, { onNone: () => "", onSome: (attempt) => `-${attempt}` });
+  return Option.some(join(maybeRunnerTemp.value, `jive-ci-telemetry-${maybeRunId.value}${attemptSuffix}-${maybeJob.value}.jsonl`));
+}
+
+/**
+ * Parses NDJSON metric samples written by `spoolCiCommandTelemetry`, ignoring blank or malformed
+ * lines so a partial or corrupted spool line never blocks end-of-job telemetry flush.
+ */
+export function parseCiTelemetrySpool(rawText: string): ReadonlyArray<CiSpooledMetricSample> {
+  const samples: Array<CiSpooledMetricSample> = [];
+  for (const line of rawText.split(/\r?\n/)) {
+    const text = line.trim();
+    if (text === "") continue;
+    const maybeDecoded = Schema.decodeUnknownOption(RawSpooledMetricSample)(text);
+    if (Option.isNone(maybeDecoded)) continue;
+    const raw = maybeDecoded.value;
+    const name = raw.name.trim();
+    const unit = raw.unit.trim();
+    if (name === "" || unit === "") continue;
+    const timestamp = Math.round(raw.timestamp);
+    if (!Number.isSafeInteger(timestamp) || timestamp <= 0) continue;
+    if (!Number.isFinite(raw.value)) continue;
+    samples.push({
+      name,
+      unit,
+      timestamp,
+      value: raw.value,
+      kind: raw.kind,
+      attributes: raw.attributes,
+    });
+  }
+  return samples;
+}
+
+function canonicalSeriesKey(sample: CiSpooledMetricSample): string {
+  const sortedEntries = Object.entries(sample.attributes)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([key, value]) => `${key}=${value}`)
+    .join("\0");
+  return `${sample.name}\0${sample.unit}\0${sample.kind}\0${sortedEntries}`;
+}
+
+/**
+ * Merges job-spooled metric samples into a single `observability.metric` `ingestBatch` payload,
+ * grouping by metric `(name, unit)` and guaranteeing strictly increasing timestamps per unique series.
+ */
+export function buildCiTelemetryBatchFromSpool(samples: ReadonlyArray<CiSpooledMetricSample>): CiIngestBatchInput {
+  if (samples.length === 0) return { metrics: [] };
+  const lastTsBySeries = new Map<string, number>();
+  const grouped = new Map<string, { readonly name: string; readonly unit: string; readonly samples: Array<CiMetricSample> }>();
+  for (const sample of samples) {
+    const seriesKey = canonicalSeriesKey(sample);
+    const timestamp = Option.match(Option.fromUndefinedOr(lastTsBySeries.get(seriesKey)), {
+      onNone: () => sample.timestamp,
+      onSome: (prev) => (sample.timestamp <= prev ? prev + 1 : sample.timestamp),
+    });
+    lastTsBySeries.set(seriesKey, timestamp);
+
+    const metricKey = `${sample.name}\0${sample.unit}`;
+    const maybeGroup = Option.fromUndefinedOr(grouped.get(metricKey));
+    const metricSample: CiMetricSample = {
+      timestamp,
+      value: sample.value,
+      kind: sample.kind,
+      attributes: sample.attributes,
+    };
+    if (Option.isSome(maybeGroup)) {
+      maybeGroup.value.samples.push(metricSample);
+    } else {
+      grouped.set(metricKey, {
+        name: sample.name,
+        unit: sample.unit,
+        samples: [metricSample],
+      });
+    }
+  }
+  return { metrics: Array.from(grouped.values()) };
+}
+
+function flattenBatchToSpooledSamples(payload: CiIngestBatchInput): ReadonlyArray<CiSpooledMetricSample> {
+  const flattened: Array<CiSpooledMetricSample> = [];
+  for (const metric of payload.metrics) {
+    for (const sample of metric.samples) {
+      flattened.push({
+        name: metric.name,
+        unit: metric.unit,
+        timestamp: sample.timestamp,
+        value: sample.value,
+        kind: sample.kind,
+        attributes: sample.attributes,
+      });
+    }
+  }
+  return flattened;
+}
+
+function appendSpooledSamples(spoolFile: string, samples: ReadonlyArray<CiSpooledMetricSample>): void {
+  mkdirSync(dirname(spoolFile), { recursive: true, mode: 0o700 });
+  for (const sample of samples) {
+    // Each JSONL line is well below POSIX PIPE_BUF so per-sample O_APPEND writes stay atomic.
+    appendFileSync(spoolFile, `${JSON.stringify(sample)}\n`, { encoding: "utf8", mode: 0o600 });
+  }
+  if (process.platform !== "win32") {
+    chmodSync(spoolFile, 0o600);
+  }
+}
+
+function removeFileQuietly(filePath: string): void {
+  try {
+    rmSync(filePath, { force: true });
+  } catch {
+    // Ignore cleanup errors.
+  }
+}
+
+/**
+ * Appends one CI command's timing metrics (and any sub-step timings) as atomic JSONL sample lines
+ * to the job's local spool file (0600 permissions) with zero CLI or network calls. Strictly fail-open.
+ */
+export function spoolCiCommandTelemetry(record: CiCommandTelemetryRecord, options: CiCommandTelemetrySpoolOptions): SpoolCiCommandTelemetryResult {
+  const maybeSet = (name: string) => Rec.get(options.env, name);
+  const label = Option.getOrElse(normalizeCiStepName(Option.some(record.command)), () => "unknown");
+
+  if (isTruthyFlag(maybeSet(CI_TELEMETRY_DISABLED_ENV))) {
+    return {
+      status: "skipped",
+      message: `jive telemetry: skipped spool for ${label} (disabled via ${CI_TELEMETRY_DISABLED_ENV})`,
+    };
+  }
+
+  if (!isCiEnvironment(options.env)) {
+    return {
+      status: "skipped",
+      message: `jive telemetry: skipped spool for ${label} (not running in CI)`,
+    };
+  }
+
+  const maybeSpoolFile = Option.orElse(trimmed(options.maybeSpoolFile), () => resolveCiTelemetrySpoolFile(options.env));
+  if (Option.isNone(maybeSpoolFile)) {
+    return {
+      status: "skipped",
+      message: `jive telemetry: skipped spool for ${label} (no job spool file configured)`,
+    };
+  }
+  const spoolFile = maybeSpoolFile.value;
+
+  const maybePipelineContext = maybeSet("JIVE_PIPELINE_CONTEXT");
+  const subStepTimings = Option.match(options.maybeSubStepTimingsText, {
+    onNone: () => [],
+    onSome: parseCiStepTimings,
+  });
+
+  const payload = buildCiCommandTelemetryPayload({
+    repository: resolveCiRepository({
+      maybeGithubRepository: maybeSet("GITHUB_REPOSITORY"),
+      maybePipelineContext,
+    }),
+    abstraction: record.abstraction,
+    job: resolveCiJob({
+      command: record.command,
+      maybeGithubJob: maybeSet("GITHUB_JOB"),
+    }),
+    command: record.command,
+    outcome: record.outcome,
+    startedAtMs: record.startedAtMs,
+    durationMs: record.durationMs,
+    maybeEventName: maybeSet("GITHUB_EVENT_NAME"),
+    maybeRef: maybeSet("GITHUB_REF"),
+    maybeDefaultBranch: options.maybeDefaultBranch,
+    maybeEnvironment: record.maybeEnvironment,
+    nowMs: options.nowMs,
+    subStepTimings,
+  });
+
+  const samples = flattenBatchToSpooledSamples(payload);
+  if (samples.length === 0) {
+    return {
+      status: "skipped",
+      message: `jive telemetry: skipped spool for ${label} (no valid metrics to spool)`,
+    };
+  }
+
+  try {
+    appendSpooledSamples(spoolFile, samples);
+    return {
+      status: "spooled",
+      spoolFile,
+      sampleCount: samples.length,
+      message: `jive telemetry: spooled ${samples.length} sample(s) for ${label} (${record.outcome})`,
+    };
+  } catch (error) {
+    const secretValues = Arr.getSomes([maybeSet("ACTIONS_ID_TOKEN_REQUEST_TOKEN"), maybeSet("ACTIONS_ID_TOKEN_REQUEST_URL")]);
+    const detail = redactCiTelemetryText(error instanceof Error ? error.message : String(error), secretValues).slice(0, 300);
+    return {
+      status: "skipped",
+      message: `jive telemetry: skipped spool for ${label} (${detail || "spool write failed"})`,
+    };
+  }
+}
+
+/**
+ * Reads all metric samples spooled during the current CI job, sends them in a single
+ * `observability.metric ingestBatch` CLI call, and deletes the spool file. Strictly fail-open:
+ * honors `JIVE_CI_TELEMETRY_DISABLED`, skips cleanly when the spool is missing/empty or when
+ * the organization has no observability connector installed, and never leaks OIDC credentials.
+ */
+export async function flushCiCommandTelemetry(options: CiCommandTelemetryFlushOptions): Promise<FlushCiCommandTelemetryResult> {
+  const maybeSet = (name: string) => Rec.get(options.env, name);
+  const secretValues = Arr.getSomes([maybeSet("ACTIONS_ID_TOKEN_REQUEST_TOKEN"), maybeSet("ACTIONS_ID_TOKEN_REQUEST_URL")]);
+
+  if (isTruthyFlag(maybeSet(CI_TELEMETRY_DISABLED_ENV))) {
+    return {
+      status: "skipped",
+      message: `jive telemetry: skipped flush (disabled via ${CI_TELEMETRY_DISABLED_ENV})`,
+    };
+  }
+
+  if (!isCiEnvironment(options.env)) {
+    return {
+      status: "skipped",
+      message: "jive telemetry: skipped flush (not running in CI)",
+    };
+  }
+
+  const maybeSpoolFile = Option.orElse(trimmed(options.maybeSpoolFile), () => resolveCiTelemetrySpoolFile(options.env));
+  if (Option.isNone(maybeSpoolFile)) {
+    return {
+      status: "skipped",
+      message: "jive telemetry: skipped flush (no job spool file configured)",
+    };
+  }
+  const spoolFile = maybeSpoolFile.value;
+
+  const maybeRawText = readTextIfPresent(spoolFile);
+  if (Option.isNone(maybeRawText)) {
+    return {
+      status: "skipped",
+      message: "jive telemetry: skipped flush (no spooled samples)",
+    };
+  }
+
+  try {
+    const spooledSamples = parseCiTelemetrySpool(maybeRawText.value);
+    const payload = buildCiTelemetryBatchFromSpool(spooledSamples);
+    const sampleCount = payload.metrics.reduce((sum, metric) => sum + metric.samples.length, 0);
+    if (sampleCount === 0) {
+      return {
+        status: "skipped",
+        message: "jive telemetry: skipped flush (no valid spooled samples)",
+      };
+    }
+
+    if (Option.isNone(trimmed(maybeSet("ACTIONS_ID_TOKEN_REQUEST_URL"))) || Option.isNone(trimmed(maybeSet("ACTIONS_ID_TOKEN_REQUEST_TOKEN")))) {
+      return {
+        status: "skipped",
+        message: "jive telemetry: skipped flush (GitHub OIDC token endpoint is unavailable for this job)",
+      };
+    }
+
+    const maybeOrganization = resolveCiOrganization({
+      maybeExplicitOrganization: maybeSet("JIVE_ORGANIZATION"),
+      maybeRepositoryOwner: maybeSet("GITHUB_REPOSITORY_OWNER"),
+      maybePipelineContext: maybeSet("JIVE_PIPELINE_CONTEXT"),
+    });
+    if (Option.isNone(maybeOrganization)) {
+      return {
+        status: "skipped",
+        message: "jive telemetry: skipped flush (could not derive a valid Jive organization name)",
+      };
+    }
+    const organization = maybeOrganization.value;
+    const command = buildCiTelemetryCliCommand({ organization, maybeJiveBin: options.maybeJiveBin });
+
+    try {
+      const response = await options.runner({
+        command,
+        stdin: JSON.stringify(payload),
+        env: options.env,
+        timeoutMs: options.timeoutMs,
+      });
+      if (response.timedOut) {
+        return {
+          status: "skipped",
+          message: `jive telemetry: skipped flush for ${organization} (CLI timed out after ${options.timeoutMs}ms)`,
+        };
+      }
+      if (response.exitCode !== 0) {
+        const detail = redactCiTelemetryText(response.stderr, secretValues).slice(0, 300);
+        if (NO_OBSERVABILITY_CONNECTOR_PATTERN.test(detail)) {
+          return {
+            status: "skipped",
+            message: `jive telemetry: skipped flush for ${organization} (no observability connector installed)`,
+          };
+        }
+        return {
+          status: "skipped",
+          message:
+            detail !== ""
+              ? `jive telemetry: skipped flush for ${organization} (${detail})`
+              : `jive telemetry: skipped flush for ${organization} (CLI exited with status ${response.exitCode})`,
+        };
+      }
+      return {
+        status: "flushed",
+        organization,
+        sampleCount,
+        spoolFile,
+        message: `jive telemetry: flushed ${sampleCount} sample(s) to ${organization}`,
+      };
+    } catch (error) {
+      const detail = redactCiTelemetryText(error instanceof Error ? error.message : String(error), secretValues).slice(0, 300);
+      return {
+        status: "skipped",
+        message: `jive telemetry: skipped flush for ${organization} (${detail || "CLI invocation failed"})`,
+      };
+    }
+  } finally {
+    removeFileQuietly(spoolFile);
+  }
+}
+
 function readTextIfPresent(filePath: string): Option.Option<string> {
   if (filePath === "" || !existsSync(filePath)) return Option.none();
   try {
@@ -715,8 +1113,11 @@ function restoreEnvVar(name: string, maybePreviousValue: Option.Option<string>):
  * 1. Creates a temporary `JIVE_CI_STEP_TIMINGS_FILE` and sets `JIVE_CI_TELEMETRY_ACTIVE=1` so in-process
  *    `withCiStepTiming` calls and delegated `runLibraryHook` child processes record sub-step timings into one batch.
  * 2. Measures the command's wall-clock duration and outcome (`success`, `failure`, `cancelled`).
- * 3. Emits `ci.step.runs` and `ci.step.duration` via `jive org <org> on observability.metric ingestBatch --id cicd --input -`
- *    strictly fail-open, writing zero bytes to stdout and preserving the wrapped effect's exact result or failure.
+ * 3. When a job spool path is available (`JIVE_CI_TELEMETRY_SPOOL_FILE`, or derived from `RUNNER_TEMP` +
+ *    `GITHUB_RUN_ID` + `GITHUB_JOB`), appends the samples locally as atomic JSONL (`0600`) with zero CLI or
+ *    network calls for a single end-of-job flush via `flushCiCommandTelemetry` / `jive-library cicd flush-telemetry`.
+ *    Otherwise emits directly via `emitCiCommandTelemetry`, strictly fail-open, writing zero bytes to stdout and
+ *    preserving the wrapped effect's exact result or failure.
  *
  * Outside CI, or when already nested inside an outer `withCiCommandTelemetry` invocation, runs `effect` unchanged.
  */
@@ -757,25 +1158,35 @@ export function withCiCommandTelemetry<A, E, R>(input: CiCommandTelemetryInput, 
           const envAtExit = currentEnvironment();
           const maybeEventDefaultBranch = Option.flatMap(trimmed(Rec.get(envAtExit, "GITHUB_EVENT_PATH")), readDefaultBranchFromEventFile);
           const maybeDefaultBranch = Option.orElse(trimmed(Rec.get(envAtExit, "GITHUB_DEFAULT_BRANCH")), () => maybeEventDefaultBranch);
-          const result = await emitCiCommandTelemetry(
-            {
-              abstraction: input.abstraction,
-              command: input.command,
-              outcome,
-              startedAtMs,
-              durationMs,
-              maybeEnvironment: input.maybeEnvironment,
-            },
-            {
+          const record: CiCommandTelemetryRecord = {
+            abstraction: input.abstraction,
+            command: input.command,
+            outcome,
+            startedAtMs,
+            durationMs,
+            maybeEnvironment: input.maybeEnvironment,
+          };
+          const maybeSpoolFile = resolveCiTelemetrySpoolFile(envAtExit);
+          if (Option.isSome(maybeSpoolFile)) {
+            const result = spoolCiCommandTelemetry(record, {
               env: envAtExit,
               nowMs: endedAtMs,
-              maybeJiveBin: Option.fromNullOr(Bun.which("jive")),
-              timeoutMs: DEFAULT_CI_TELEMETRY_TIMEOUT_MS,
-              runner: runCiTelemetryCli,
               maybeDefaultBranch,
               maybeSubStepTimingsText,
-            },
-          );
+              maybeSpoolFile,
+            });
+            process.stderr.write(`${result.message}\n`);
+            return;
+          }
+          const result = await emitCiCommandTelemetry(record, {
+            env: envAtExit,
+            nowMs: endedAtMs,
+            maybeJiveBin: Option.fromNullOr(Bun.which("jive")),
+            timeoutMs: DEFAULT_CI_TELEMETRY_TIMEOUT_MS,
+            runner: runCiTelemetryCli,
+            maybeDefaultBranch,
+            maybeSubStepTimingsText,
+          });
           process.stderr.write(`${result.message}\n`);
         } catch {
           // Fail open: telemetry emission must never fail a CI hook.

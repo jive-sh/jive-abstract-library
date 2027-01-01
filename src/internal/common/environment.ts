@@ -1,6 +1,6 @@
 import { Option, Record, pipe } from "effect";
 import { CI_STEP_TIMINGS_ENV } from "../public/ci-step-timing";
-import { CI_TELEMETRY_ACTIVE_ENV, CI_TELEMETRY_DISABLED_ENV, DELEGATED_AUDIT_ENV } from "./constants";
+import { CI_TELEMETRY_ACTIVE_ENV, CI_TELEMETRY_DISABLED_ENV, CI_TELEMETRY_SPOOL_FILE_ENV, DELEGATED_AUDIT_ENV } from "./constants";
 
 /** This process's environment as it is now: the variables that are set. */
 export const currentEnvironment = (): Record<string, string> => Record.getSomes(Record.map(process.env, Option.fromUndefinedOr));
@@ -18,6 +18,7 @@ export const checkEnvironment = (): Record<string, string> => ({
     Record.remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
     Record.remove(CI_STEP_TIMINGS_ENV),
     Record.remove(CI_TELEMETRY_ACTIVE_ENV),
+    Record.remove(CI_TELEMETRY_SPOOL_FILE_ENV),
     Record.remove(DELEGATED_AUDIT_ENV),
   ),
   [CI_TELEMETRY_DISABLED_ENV]: "1",

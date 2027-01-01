@@ -222,6 +222,22 @@ install leaves a running daemon alone, and starts it only if the service manager
 install registers nothing. Everything the install step prints goes to stderr: when the package manager skips it
 (`bun x`), a command's first run does it, and that command's stdout stays the command's own.
 
+When you run a command from a checkout's own `dist/base` directory, even through a symlink, the launcher can repair
+command links and set up shell completion. It leaves daemon registrations and logs untouched. If you explicitly install
+that folder with `bun add -g --trust ./dist/base`, the install script still registers the daemons.
+
+- **Bounded daemon log rotation**: each daemon logs to `~/.jive/logs/<daemon-id>.log` in append mode across macOS,
+  Linux and Windows. Once that file reaches 10 MiB, copy-truncate rotation moves at most the last 10 MiB into
+  `<daemon-id>.log.1`, shifts existing backups up to 3 rotated generations (`.log.1` through `.log.3`, capping each
+  daemon at ~40 MiB total), preserves file permissions, and truncates `<daemon-id>.log` in place so a long-running
+  daemon's open descriptor resumes at offset 0 without restarting. Rotation runs on startup and periodically inside
+  `exitWhenUninstalled()`, as well as during install/upgrade in `postinstall.cjs`, and rotation errors are non-fatal.
+- **Stale daemon log cleanup**: when a daemon registration is removed, replaced, or uninstalled (in `postinstall.cjs`
+  or `exitWhenUninstalled()`), its `<daemon-id>.log` and rotated `<daemon-id>.log.*` files are deleted. Running
+  `repairDaemonRecords` (as `jive daemons` does) and reinstalling a package also prune orphaned daemon log files
+  under `~/.jive/logs/` whose daemon ID is no longer registered, leaving active daemon logs and unrelated files (such
+  as `upgrades/`) untouched.
+
 A command in a shared global installation can call `ensureGlobalDaemon({ packageName, daemonName })`
 to register a declared daemon for the current user. The command needs only read and execute access to the
 installation. On Windows, each user gets a separate scheduled task for the same executable.
@@ -238,18 +254,6 @@ On Windows, `autoUpgradeGlobal` returns without checking for updates, starting a
 the daemon to exit. Automatic replacement must wait until a failed install can recover the daemon at
 its registered path. This restriction applies only to `autoUpgradeGlobal`. Existing calls to
 `autoUpgrade` and manual `upgrade` keep their current behavior.
-
-- **Bounded daemon log rotation**: each daemon logs to `~/.jive/logs/<daemon-id>.log` in append mode across macOS,
-  Linux and Windows. Once that file reaches 10 MiB, copy-truncate rotation moves at most the last 10 MiB into
-  `<daemon-id>.log.1`, shifts existing backups up to 3 rotated generations (`.log.1` through `.log.3`, capping each
-  daemon at ~40 MiB total), preserves file permissions, and truncates `<daemon-id>.log` in place so a long-running
-  daemon's open descriptor resumes at offset 0 without restarting. Rotation runs on startup and periodically inside
-  `exitWhenUninstalled()`, as well as during install/upgrade in `postinstall.cjs`, and rotation errors are non-fatal.
-- **Stale daemon log cleanup**: when a daemon registration is removed, replaced, or uninstalled (in `postinstall.cjs`
-  or `exitWhenUninstalled()`), its `<daemon-id>.log` and rotated `<daemon-id>.log.*` files are deleted. Running
-  `repairDaemonRecords` (as `jive daemons` does) and reinstalling a package also prune orphaned daemon log files
-  under `~/.jive/logs/` whose daemon ID is no longer registered, leaving active daemon logs and unrelated files (such
-  as `upgrades/`) untouched.
 
 `files`, `exports` and `repository` are refused in a source `package.json`: the build writes them.
 

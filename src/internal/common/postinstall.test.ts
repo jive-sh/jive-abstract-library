@@ -85,10 +85,10 @@ const PLAIN: PackageContents = { platforms: [reported], commands: ["demo"], comp
 
 const PublishedManifest = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
 /** Makes a package's platform package a folder on disk, as a build installed from its own checkout names it. */
-function dependOnFolder(input: { readonly base: string; readonly platformFolder: string }) {
+function dependOnFolder(input: { readonly base: string; readonly platformFolder: string }, platform: PlatformId = reported) {
   const manifestPath = join(input.base, "package.json");
   const manifest = Schema.decodeUnknownSync(PublishedManifest)(readFileSync(manifestPath, "utf8"));
-  writeFileSync(manifestPath, JSON.stringify({ ...manifest, optionalDependencies: { [`${PKG}-${reported}`]: `file:${input.platformFolder}` } }));
+  writeFileSync(manifestPath, JSON.stringify({ ...manifest, optionalDependencies: { [`${PKG}-${platform}`]: `file:${input.platformFolder}` } }));
 }
 
 /** A daemon's record, every field the installer writes. */
@@ -638,7 +638,7 @@ describe.skipIf(Option.isNone(maybeServiceManager))("a bun global install from a
  * `node` on its PATH is the real node made to report `platform`, so the launchd and the systemd registrar each run on
  * any macOS or Linux machine, CI's included.
  */
-function serviceManagerHome(input: { readonly platform: "darwin" | "linux" }) {
+function serviceManagerHome(input: { readonly platform: "darwin" | "linux" | "win32" }) {
   const home = mkdtempSync(join(scratch, "service-manager-"));
   const fakeBin = join(home, "fake-bin");
   mkdirSync(fakeBin);
@@ -664,6 +664,7 @@ function serviceManagerHome(input: { readonly platform: "darwin" | "linux" }) {
       "esac",
     ],
     loginctl: [],
+    schtasks: [],
   };
   for (const [command, body] of Object.entries(scripts)) {
     writeFileSync(
@@ -699,22 +700,26 @@ function serviceManagerHome(input: { readonly platform: "darwin" | "linux" }) {
 }
 
 /** A local build leaves the launcher in dist/base and its platform dependency linked from the checkout's node_modules. */
-function runCheckout(machine: ReturnType<typeof serviceManagerHome>) {
-  const pkg = install({ ...PLAIN, completionCommands: ["demo"], daemons: ["demo-daemon"] }, `1.0.0-${LOCAL_ENVIRONMENT}`);
+function checkout(platform: PlatformId) {
+  const pkg = install({ ...PLAIN, platforms: [platform], completionCommands: ["demo"], daemons: ["demo-daemon"] }, `1.0.0-${LOCAL_ENVIRONMENT}`);
   const dist = join(pkg.prefix, OUTDIR);
   const base = join(dist, BASE_PACKAGE_DIR);
-  const platformFolder = join(dist, reported);
-  const platformLink = dirname(pkg.binary(reported));
+  const platformFolder = join(dist, platform);
+  const platformLink = dirname(pkg.binary(platform));
   mkdirSync(dist);
   writeFileSync(join(pkg.prefix, "package.json"), JSON.stringify({ name: PKG, version: "1.0.0", jive: { library: {} } }));
   renameSync(pkg.base, base);
   renameSync(platformLink, platformFolder);
   const manifestPath = join(platformFolder, "package.json");
   const manifest = Schema.decodeUnknownSync(PublishedManifest)(readFileSync(manifestPath, "utf8"));
-  writeFileSync(manifestPath, JSON.stringify({ ...manifest, name: `${PKG}-${reported}` }));
+  writeFileSync(manifestPath, JSON.stringify({ ...manifest, name: `${PKG}-${platform}` }));
   symlinkSync(platformFolder, platformLink);
-  dependOnFolder({ base, platformFolder });
+  dependOnFolder({ base, platformFolder }, platform);
+  return { base, platformFolder, root: pkg.prefix };
+}
 
+function runCheckout(machine: ReturnType<typeof serviceManagerHome>) {
+  const { base, platformFolder } = checkout(reported);
   const link = join(machine.home, "demo");
   symlinkSync(join(base, COMMANDS_DIR, "demo"), link);
   const calls = join(machine.home, "calls");
@@ -723,6 +728,81 @@ function runCheckout(machine: ReturnType<typeof serviceManagerHome>) {
   expect(readFileSync(calls, "utf8")).toBe(`demo ${SET_UP_MISSING_COMPLETION_FLAG}\ndemo hello\n`);
   expect(sameFile(join(base, BIN_DIR, "demo"), join(platformFolder, MULTI_CALL_BINARY))).toBe(true);
 }
+
+describe.skipIf(process.platform === "win32")("dist/base launchers", () => {
+  test("a matching directory under another package still registers on first run", () => {
+    const { root, base } = checkout(reported);
+    writeFileSync(join(root, "package.json"), JSON.stringify({ name: "@test/other", jive: { library: {} } }));
+    const machine = serviceManagerHome({ platform: "linux" });
+    const result = run({ cmd: [machine.node, join(base, COMMANDS_DIR, "demo")], cwd: machine.home, env: machine.env });
+    expect(result.status).toBe(0);
+    expect(machine.record().packageDir).toBe(base);
+  });
+
+  test("an unreadable source manifest leaves daemon files alone while the command still runs", () => {
+    const { root, base } = checkout(reported);
+    writeFileSync(join(root, "package.json"), "{");
+    const machine = serviceManagerHome({ platform: "linux" });
+    const result = run({ cmd: [machine.node, join(base, COMMANDS_DIR, "demo"), "hello"], cwd: machine.home, env: machine.env });
+    expect(result.stdout).toBe(`${reported} hello\n`);
+    expect(result.status).toBe(0);
+    expect(result.stderr).toContain("leaving daemons unchanged");
+    expect(machine.serviceManagerCalls()).toEqual([]);
+    expect(existsSync(join(machine.home, DAEMON_HOME_DIR))).toBe(false);
+  });
+
+  test("explicit postinstall registers a checkout and explicit repair removes that registration", () => {
+    const { base } = checkout(reported);
+    const machine = serviceManagerHome({ platform: "linux" });
+    const installScript = join(base, POSTINSTALL_SCRIPT);
+    const invoke = (...args: ReadonlyArray<string>) => run({ cmd: [machine.node, installScript, ...args], cwd: base, env: machine.env });
+    expect(invoke().status).toBe(0);
+    const record = machine.record();
+    expect(record.packageDir).toBe(base);
+    expect(invoke(REPAIR_ONLY_FLAG).status).toBe(0);
+    expect(machine.events()).toEqual([`start ${record.unit}`, `stop ${record.unit}`]);
+    expect(recordsIn(machine.home)).toEqual([]);
+  });
+
+  test("Windows repairs stale checkout commands without changing the installed task or pruning logs", () => {
+    const machine = serviceManagerHome({ platform: "win32" });
+    const calls = join(machine.home, "calls");
+    const env = { ...machine.env, USERPROFILE: machine.home, CALLS: calls };
+    const launch = (path: string) => run({ cmd: [machine.node, path, "hello"], cwd: machine.home, env });
+    const installed = install({ ...PLAIN, platforms: ["windows-x64"], daemons: ["demo-daemon"] });
+    expect(launch(installed.launcher("demo")).status).toBe(0);
+    const record = machine.record();
+    expect(record.kind).toBe("scheduled-task");
+    const before = machine.serviceManagerCalls();
+    expect(before).toContain(`schtasks /Run /TN ${record.unit}`);
+    const orphan = join(dirname(record.logPath), `${DAEMON_ID_PREFIX}.test.demo.demo-daemon.aaaaaaaaaa.log`);
+    writeFileSync(orphan, "orphaned\n");
+
+    const { base, platformFolder } = checkout("windows-x64");
+    const link = join(machine.home, "demo");
+    symlinkSync(join(base, COMMANDS_DIR, "demo"), link);
+    const program = join(base, BIN_DIR, "demo.exe");
+    const binary = join(platformFolder, `${MULTI_CALL_BINARY}${WINDOWS_EXECUTABLE_SUFFIX}`);
+    const runCommand = () => expect(launch(link)).toEqual({ status: 0, stdout: "windows-x64 hello\n", stderr: "" });
+    runCommand();
+    expect(sameFile(program, binary)).toBe(true);
+    rmSync(program);
+    runCommand();
+    expect(sameFile(program, binary)).toBe(true);
+    runCommand();
+    expect(readFileSync(calls, "utf8").trim().split("\n")).toEqual([
+      "demo.exe hello",
+      `demo.exe ${SET_UP_MISSING_COMPLETION_FLAG}`,
+      "demo.exe hello",
+      `demo.exe ${SET_UP_MISSING_COMPLETION_FLAG}`,
+      "demo.exe hello",
+      "demo.exe hello",
+    ]);
+    expect(machine.record()).toEqual(record);
+    expect(machine.serviceManagerCalls()).toEqual(before);
+    expect(readFileSync(orphan, "utf8")).toBe("orphaned\n");
+  });
+});
 
 /** Replaces a file the way a package manager's upgrade does: new content at a new inode, renamed over the old path. */
 function replaceFile(input: { readonly path: string; readonly contents: string }) {

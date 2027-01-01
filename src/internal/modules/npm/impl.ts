@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
-import { Array as Arr, Clock, Effect, FileSystem, Option, Result, Schema, Stream, String as Str, pipe } from "effect";
+import { Array as Arr, Clock, Data, Effect, FileSystem, Option, Result, Schema, Stream, String as Str, pipe } from "effect";
 import { HttpClient } from "effect/http";
 import { effunct, implementing, type EffectGen } from "effective-modules";
 import { resolve } from "node:path";
@@ -28,6 +28,8 @@ import {
   redactPackageRegistrySetupText,
   resolvePackageRegistrySetupContext,
 } from "./package-registry-setup";
+
+class RegistryRefusal extends Data.TaggedError("RegistryRefusal")<{ readonly status: number }> {}
 
 const TARBALL_REQUEST_TIMEOUT = "30 seconds";
 const BASE_TIMEOUT_MS = 900_000;
@@ -268,6 +270,7 @@ export class NpmImpl extends implementing(libraryModules.Npm).uses(libraryModule
     const client = this.getDependency(HttpClient.HttpClient);
     const download = Effect.gen(function* () {
       const response = yield* client.get(tarball);
+      if (response.status === 401 || response.status === 403) return yield* Effect.fail(new RegistryRefusal({ status: response.status }));
       if (response.status !== 200) return Option.none<string>();
       const hash = createHash("sha512");
       let received = false;
@@ -280,6 +283,9 @@ export class NpmImpl extends implementing(libraryModules.Npm).uses(libraryModule
       return received ? Option.some(`sha512-${hash.digest("base64")}`) : Option.none<string>();
     });
     const result = yield* Effect.result(pipe(download, Effect.timeout(TARBALL_REQUEST_TIMEOUT)));
+    if (Result.isFailure(result) && result.failure instanceof RegistryRefusal) {
+      return yield* Effect.fail(`The registry refused the download of ${spec} (HTTP ${result.failure.status}).`);
+    }
     if (Result.isFailure(result) || Option.isNone(result.success)) {
       return Availability.NotYet({ reason: "the registry has not served the complete base tarball yet" });
     }

@@ -161,6 +161,11 @@ describe("base tarball availability", () => {
     expect(result).toEqual(Result.fail(`The registry refused access to ${spec}.`));
   });
 
+  test("a refused tarball request fails instead of waiting for propagation", async () => {
+    const { result } = await check(403, "");
+    expect(result).toEqual(Result.fail(`The registry refused the download of ${spec} (HTTP 403).`));
+  });
+
   test("fails when a complete response has different bytes", async () => {
     const { result } = await check(200, "another tarball");
     expect(Result.isFailure(result) && result.failure).toContain("does not match its registry integrity");

@@ -240,7 +240,7 @@ describe("publishing a release", () => {
     const { result } = await deploy(fixture);
     expect(Result.isSuccess(result)).toBe(true);
     expect(fixture.events).not.toContain("publish base");
-    expect(fixture.events.at(-1)).toBe(`check ${PKG}@1.0.0`);
+    expect(Arr.last(fixture.events)).toEqual(Option.some(`check ${PKG}@1.0.0`));
   });
 
   test("a delayed base prevents success and a retry only checks the listed upload", async () => {

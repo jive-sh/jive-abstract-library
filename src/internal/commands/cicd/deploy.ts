@@ -1,4 +1,3 @@
-import { Option } from "effect";
 import { libraryModules } from "../../modules";
 import { makeDeployCommand } from "../../common/command";
 
@@ -13,7 +12,6 @@ export const deploy = makeDeployCommand(
       environment,
       sourceCommitSha: context.sourceCommitSha,
       maybeJobSummaryPath: yield* (yield* libraryModules.OSPlatform).readEnv(GITHUB_JOB_SUMMARY_ENV_VAR_NAME),
-      maybeRepository: Option.some(context.repository),
     });
   },
 );

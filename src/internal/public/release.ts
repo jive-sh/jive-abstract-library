@@ -4,15 +4,12 @@ import { FetchHttpClient } from "effect/http";
 import { effunct, type EffectGen } from "effective-modules";
 import type { DeployPlan } from "./deploy-plan";
 import { resolve } from "node:path";
-import { environmentVariable } from "../common/environment";
 import { isPrivateManifest, privatePackageLine, readManifestFile, updateManifestFile } from "../common/manifest-file";
-import { DEPLOY_ENVIRONMENT_ENV_VAR_NAME } from "../common/pipeline-context";
 import { libraryModules, type LibraryModules } from "../modules";
 import { NpmImpl } from "../modules/npm/impl";
 import { type PlanReleaseInput, PublishConfig } from "../modules/npm/interface";
 import { OSPlatformImpl } from "../modules/os-platform/impl";
 import { baseDistTag, baseVersion, prereleaseOf } from "../modules/deployer/versions";
-import { isEnvironment, LOCAL_ENVIRONMENT } from "./manifest";
 
 const PackageManifest = Schema.Struct({ name: Schema.NonEmptyString, ...PublishConfig.fields });
 
@@ -102,10 +99,6 @@ export function* packAndPublish(target: ReleaseTarget): EffectGen<void, string, 
     maybeExpectedIntegrity: Option.some(tarball.integrity),
   };
   if (!(yield* npm.versionExists(base))) {
-    const maybeEnvironment = yield* Effect.sync(() =>
-      Option.filter(environmentVariable(DEPLOY_ENVIRONMENT_ENV_VAR_NAME), (env) => !isEnvironment(env, LOCAL_ENVIRONMENT)),
-    );
-    yield* npm.setupPackageRegistry({ packageName: name, maybeEnvironment, maybeRepository: Option.none() });
     yield* Effect.log(`Publishing ${target.version} under ${target.distTag}`);
     yield* npm.publish({ tarballPath: tarball.path, tag: target.distTag });
   }

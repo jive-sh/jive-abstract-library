@@ -21,7 +21,7 @@ import { Array as Arr, Effect, Layer, Logger, Option, Record, Schema, Struct, pi
 import { BunFileSystem } from "@effect/platform-bun";
 import { effunct } from "effective-modules";
 import { libraryModules } from "../modules";
-import { PLATFORMS } from "../modules/builder/interface";
+import { BASE_PACKAGE_DIR, PLATFORMS } from "../modules/builder/interface";
 import { DaemonImpl } from "../modules/daemon/impl";
 import { OSPlatformImpl } from "../modules/os-platform/impl";
 import type { SpawnProcessInput } from "../modules/os-platform/interface";
@@ -35,12 +35,15 @@ import {
   DAEMON_LOG_SUBDIR,
   DAEMON_REGISTRY_SUBDIR,
   MULTI_CALL_BINARY,
+  NODE_MODULES_DIR,
+  OUTDIR,
   POSTINSTALL_SCRIPT,
   REPAIR_ONLY_FLAG,
   WINDOWS_EXECUTABLE_SUFFIX,
 } from "./constants";
 import { currentEnvironment } from "./environment";
 import { COMMAND_LAUNCHER_SOURCE, POSTINSTALL_SOURCE } from "./postinstall-script";
+import { LOCAL_ENVIRONMENT } from "../public/manifest";
 import { COMPGEN_FLAG, COMPLETION_SCRIPT_FLAG, SET_UP_COMPLETION_FLAG, SET_UP_MISSING_COMPLETION_FLAG } from "../public/cli/parse";
 
 // Tests here start several processes, which on a busy machine wait for a core longer than Bun's default 5 seconds.
@@ -125,8 +128,9 @@ function only<A>(items: ReadonlyArray<A>): A {
  * manager chose to install. Each platform's program is a shell script that says which platform package it came from and
  * which command it was run as, and records each call when CALLS names a file.
  */
-function install(contents: PackageContents) {
-  const root = join(mkdtempSync(join(scratch, "package-")), "node_modules");
+function install(contents: PackageContents, version = "1.0.0") {
+  const prefix = mkdtempSync(join(scratch, "package-"));
+  const root = join(prefix, NODE_MODULES_DIR);
   const base = join(root, PKG);
   const { daemons, completionCommands } = contents;
   const commands = [...contents.commands, ...daemons];
@@ -135,11 +139,11 @@ function install(contents: PackageContents) {
     join(base, "package.json"),
     JSON.stringify({
       name: PKG,
-      version: "1.0.0",
+      version,
       type: "module",
       scripts: { postinstall: `node ./${POSTINSTALL_SCRIPT}` },
       bin: Object.fromEntries(commands.map((command) => [command, `./${COMMANDS_DIR}/${command}`])),
-      optionalDependencies: Object.fromEntries(PLATFORMS.map((platform) => [`${PKG}-${platform.id}`, `1.0.0-${platform.id}`])),
+      optionalDependencies: Object.fromEntries(PLATFORMS.map((platform) => [`${PKG}-${platform.id}`, `${version}-${platform.id}`])),
       jive: { daemons, completionCommands },
     }),
   );
@@ -157,11 +161,12 @@ function install(contents: PackageContents) {
   const binary = (id: PlatformId) => join(root, `${PKG}-${id}`, id === "windows-x64" ? `${MULTI_CALL_BINARY}${WINDOWS_EXECUTABLE_SUFFIX}` : MULTI_CALL_BINARY);
   for (const { id, os, cpu } of PLATFORMS.filter((platform) => contents.platforms.includes(platform.id))) {
     mkdirSync(dirname(binary(id)), { recursive: true });
-    writeFileSync(join(dirname(binary(id)), "package.json"), JSON.stringify({ name: PKG, version: `1.0.0-${id}`, os: [os], cpu: [cpu] }));
+    writeFileSync(join(dirname(binary(id)), "package.json"), JSON.stringify({ name: PKG, version: `${version}-${id}`, os: [os], cpu: [cpu] }));
     writeFileSync(binary(id), `#!/bin/sh\n[ -n "$CALLS" ] && echo "$(basename "$0") $@" >> "$CALLS"\necho "${id} $@"\n`);
     chmodSync(binary(id), 0o755);
   }
   return {
+    prefix,
     base,
     installScript,
     binary,
@@ -675,10 +680,15 @@ function serviceManagerHome(input: { readonly platform: "darwin" | "linux" }) {
     );
     chmodSync(join(fakeBin, command), 0o755);
   }
+  const env = { HOME: home, PATH: [fakeBin, dirname(process.execPath), "/usr/bin", "/bin"].join(":") };
+  for (const command of Object.keys(scripts)) {
+    const maybeExecutable = Option.fromNullishOr(Bun.which(command, { PATH: env.PATH }));
+    expect(maybeExecutable).toEqual(Option.some(join(fakeBin, command)));
+  }
   const lines = (file: string) => (existsSync(join(home, file)) ? readFileSync(join(home, file), "utf-8").trim().split("\n") : []);
   return {
     home,
-    env: { HOME: home, PATH: [fakeBin, dirname(process.execPath), "/usr/bin", "/bin"].join(":") },
+    env,
     node: join(fakeBin, "node"),
     events: () => lines("daemon-events"),
     serviceManagerCalls: () => lines("service-manager-calls"),
@@ -686,6 +696,32 @@ function serviceManagerHome(input: { readonly platform: "darwin" | "linux" }) {
     /** The service manager forgets the unit, as after `launchctl bootout` or `systemctl --user stop` by hand. */
     unload: (unit: string) => rmSync(join(home, "service-manager-state", unit), { force: true }),
   };
+}
+
+/** A local build leaves the launcher in dist/base and its platform dependency linked from the checkout's node_modules. */
+function runCheckout(machine: ReturnType<typeof serviceManagerHome>) {
+  const pkg = install({ ...PLAIN, completionCommands: ["demo"], daemons: ["demo-daemon"] }, `1.0.0-${LOCAL_ENVIRONMENT}`);
+  const dist = join(pkg.prefix, OUTDIR);
+  const base = join(dist, BASE_PACKAGE_DIR);
+  const platformFolder = join(dist, reported);
+  const platformLink = dirname(pkg.binary(reported));
+  mkdirSync(dist);
+  writeFileSync(join(pkg.prefix, "package.json"), JSON.stringify({ name: PKG, version: "1.0.0", jive: { library: {} } }));
+  renameSync(pkg.base, base);
+  renameSync(platformLink, platformFolder);
+  const manifestPath = join(platformFolder, "package.json");
+  const manifest = Schema.decodeUnknownSync(PublishedManifest)(readFileSync(manifestPath, "utf8"));
+  writeFileSync(manifestPath, JSON.stringify({ ...manifest, name: `${PKG}-${reported}` }));
+  symlinkSync(platformFolder, platformLink);
+  dependOnFolder({ base, platformFolder });
+
+  const link = join(machine.home, "demo");
+  symlinkSync(join(base, COMMANDS_DIR, "demo"), link);
+  const calls = join(machine.home, "calls");
+  const result = run({ cmd: [link, "hello"], cwd: machine.home, env: { ...machine.env, CALLS: calls } });
+  expect({ status: result.status, stdout: result.stdout }).toEqual({ status: 0, stdout: `${reported} hello\n` });
+  expect(readFileSync(calls, "utf8")).toBe(`demo ${SET_UP_MISSING_COMPLETION_FLAG}\ndemo hello\n`);
+  expect(sameFile(join(base, BIN_DIR, "demo"), join(platformFolder, MULTI_CALL_BINARY))).toBe(true);
 }
 
 /** Replaces a file the way a package manager's upgrade does: new content at a new inode, renamed over the old path. */
@@ -709,6 +745,43 @@ describe.skipIf(process.platform === "win32").each([
     expect(machine.events()).toEqual([`start ${record.unit}`]);
     return { pkg, machine, runInstall, record };
   };
+
+  test("a fresh checkout command through a symlink creates no daemon registry or logs", () => {
+    const machine = serviceManagerHome({ platform });
+    const state = () => ({
+      registry: existsSync(join(machine.home, DAEMON_HOME_DIR, DAEMON_REGISTRY_SUBDIR)),
+      logs: existsSync(join(machine.home, DAEMON_HOME_DIR, DAEMON_LOG_SUBDIR)),
+      calls: machine.serviceManagerCalls(),
+      events: machine.events(),
+    });
+    const before = state();
+    expect(before).toEqual({ registry: false, logs: false, calls: [], events: [] });
+    runCheckout(machine);
+    expect(state()).toEqual(before);
+  });
+
+  test("a fresh checkout command through a symlink leaves the installed daemon and logs untouched", () => {
+    const { machine, record } = installed();
+    const logs = dirname(record.logPath);
+    const registry = join(machine.home, DAEMON_HOME_DIR, DAEMON_REGISTRY_SUBDIR);
+    writeFileSync(record.logPath, "active\n");
+    writeFileSync(`${record.logPath}.1`, "rotated\n");
+    // Repair-only setup would prune this log even without registering another daemon.
+    writeFileSync(join(logs, `${DAEMON_ID_PREFIX}.test.demo.demo-daemon.aaaaaaaaaa.log`), "orphaned\n");
+    const state = () => {
+      const logFiles = readdirSync(logs).sort();
+      return {
+        registry: readdirSync(registry).sort(),
+        registration: record.files.map((file) => readFileSync(file, "utf8")),
+        logs: logFiles.map((name) => ({ name, contents: readFileSync(join(logs, name), "utf8") })),
+        calls: machine.serviceManagerCalls(),
+        events: machine.events(),
+      };
+    };
+    const before = state();
+    runCheckout(machine);
+    expect(state()).toEqual(before);
+  });
 
   /** Puts a program in place of a fake service manager's command. */
   const replaceCommand = (input: { readonly home: string; readonly command: string; readonly script: string }) =>

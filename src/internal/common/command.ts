@@ -82,8 +82,10 @@ export function runWithLayer<R, E>(layer: Layer.Layer<R, E, never>, program: () 
 
 /**
  * Builds an abstract's hook commands against its own module graph. Each command runs its action with `runWithLayer`
- * (automatic CI command telemetry tagged with `_options.abstraction` is temporarily commented out pending
- * `jive-sh/jive-abstract-organization#59`): two hooks' stdout is parsed by the pipeline, so all of them log to stderr,
+ * (automatic CI command telemetry tagged with `_options.abstraction` remains commented out until the re-enablement
+ * checklist in `jive-sh/jive-abstract-library#27` completes after `jive-sh/jive-abstract-organization#64`; once
+ * re-enabled, `withCiCommandTelemetry` spools samples locally per job per `jive-sh/jive-abstract-organization#59`
+ * for a single end-of-job flush): two hooks' stdout is parsed by the pipeline, so all of them log to stderr,
  * and a failing hook fails its pipeline step.
  */
 export function makeCicdCommandFactory<R, E>(
@@ -96,7 +98,8 @@ export function makeCicdCommandFactory<R, E>(
       description,
       flags: {},
       *run(): Effect.fn.Return<void, CliError> {
-        // Temporarily disabled pending Convex DB read-budget / catalog caching work (jive-sh/jive-abstract-organization#59).
+        // Kept disabled until jive-sh/jive-abstract-library#27 re-enablement after jive-sh/jive-abstract-organization#64 lands
+        // (withCiCommandTelemetry now spools per-job JSONL for a single end-of-job flush per jive-sh/jive-abstract-organization#59).
         // yield* withCiCommandTelemetry(
         //   {
         //     abstraction: _options.abstraction,

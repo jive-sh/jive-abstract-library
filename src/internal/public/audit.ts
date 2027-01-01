@@ -823,8 +823,9 @@ export function runAuditSuite<A, I, R = never>(input: RunAuditInput<A, I, R>): E
 /**
  * Builds an abstract's `cicd audit` CLI command on top of `jive-abstract-library`'s shared audit engine,
  * automatically wiring `--all`, `JIVE_AUDIT_FULL=1`, change detection, manifest validation, core checks,
- * and the abstract's own lint extensions and audit phases (automatic CI command telemetry is temporarily
- * commented out pending `jive-sh/jive-abstract-organization#59`).
+ * and the abstract's own lint extensions and audit phases (automatic CI command telemetry remains commented
+ * out until `jive-sh/jive-abstract-library#27` re-enablement after `jive-sh/jive-abstract-organization#64`;
+ * once re-enabled, `withCiCommandTelemetry` spools per job per `jive-sh/jive-abstract-organization#59`).
  */
 export function defineAuditCommand<A, I, R = never, E = never>(input: DefineAuditCommandInput<A, I, R, E>): AuditCommand {
   const combinedLayer = Layer.mergeAll(layerLive, BunFileSystem.layer, input.layer);
@@ -847,7 +848,8 @@ export function defineAuditCommand<A, I, R = never, E = never>(input: DefineAudi
           forceFullAudit: flags.all,
         });
       });
-      // Temporarily disabled pending Convex DB read-budget / catalog caching work (jive-sh/jive-abstract-organization#59).
+      // Kept disabled until jive-sh/jive-abstract-library#27 re-enablement after jive-sh/jive-abstract-organization#64 lands
+      // (withCiCommandTelemetry now spools per-job JSONL for a single end-of-job flush per jive-sh/jive-abstract-organization#59).
       // yield* withCiCommandTelemetry(
       //   {
       //     abstraction: input.abstraction,

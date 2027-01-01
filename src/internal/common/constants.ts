@@ -3,8 +3,10 @@ export const BIN_DIR = "bin";
 export const BUNFIG_FILE = "bunfig.toml";
 /** Set by the outermost abstraction hook so delegated `runLibraryHook` child processes do not double-emit. */
 export const CI_TELEMETRY_ACTIVE_ENV = "JIVE_CI_TELEMETRY_ACTIVE";
-/** Set to `"1"` or `"true"` to opt out of CI command telemetry emission. */
+/** Set to `"1"` or `"true"` to opt out of CI command telemetry emission and flushing. */
 export const CI_TELEMETRY_DISABLED_ENV = "JIVE_CI_TELEMETRY_DISABLED";
+/** Explicit path to the job-scoped NDJSON telemetry spool file (overrides the path derived from `RUNNER_TEMP`, `GITHUB_RUN_ID`, and `GITHUB_JOB`). */
+export const CI_TELEMETRY_SPOOL_FILE_ENV = "JIVE_CI_TELEMETRY_SPOOL_FILE";
 /**
  * Set by `runLibraryHook("audit")` when another abstract delegates source checks (typecheck, tests, renovate,
  * lint, format) to `jive-library cicd audit`, so `jive-library` skips its own library-specific manifest and

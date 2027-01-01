@@ -2,6 +2,7 @@ import { build } from "./build";
 import { buildPlan } from "./build-plan";
 import { deploy } from "./deploy";
 import { deployPlan } from "./deploy-plan";
+import { flushTelemetry } from "./flush-telemetry";
 import { getConfig } from "./get-config";
 import { libraryAudit } from "./library-audit";
 import { uploadArtifacts } from "./upload-artifacts";
@@ -15,4 +16,5 @@ export const cicd = {
   "deploy-plan": deployPlan,
   "upload-artifacts": uploadArtifacts,
   deploy,
+  "flush-telemetry": flushTelemetry,
 };

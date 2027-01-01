@@ -116,7 +116,7 @@ change.
 
 ### Batched CI telemetry spool and single end-of-job flush
 
-To avoid sending one `jive org <org> on observability.metric ingestBatch` CLI/HTTP request per pipeline step
+To avoid sending one `jive org <org> on observability.metric ingest-batch` CLI/HTTP request per pipeline step
 (`jive-sh/jive-abstract-organization#59`), CI step telemetry uses a **job-scoped local spool + single end-of-job flush**:
 
 1. **Zero-network per-step spooling:** When a job spool path is resolvable — either from an explicit
@@ -129,7 +129,7 @@ To avoid sending one `jive org <org> on observability.metric ingestBatch` CLI/HT
    call `flushCiCommandTelemetry` once when the job finishes (for example, in an `if: always()` job post-hook or
    action `post:` step so failed jobs' timings still arrive, while keeping `reusable-pipeline.yml` free of
    telemetry instrumentation per `jive-sh/jive#21`). Flush reads all spooled samples for the job, merges them
-   into **one** `observability.metric ingestBatch --id cicd --input -` request with strictly monotonic timestamps
+   into **one** `observability.metric ingest-batch --id cicd --input -` request with strictly monotonic timestamps
    per series, and deletes the spool file.
 3. **Fail-open and opt-out guarantees:**
    - Setting `JIVE_CI_TELEMETRY_DISABLED=1` (or `true`) skips both spooling and flushing with zero CLI calls.

@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { BunFileSystem } from "@effect/platform-bun";
 import { Array as Arr, Effect, Option, Record, Schema, pipe } from "effect";
 import {

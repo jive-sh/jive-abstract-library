@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { BunFileSystem } from "@effect/platform-bun";
@@ -21,6 +21,7 @@ import { jsonFileText } from "../../common/json";
 import { BUILD_TARGET_ENV_VAR_NAME } from "../../common/pipeline-context";
 import { platformBinaryFile } from "../../modules/builder/impl";
 import { BASE_PACKAGE_DIR, PLATFORMS } from "../../modules/builder/interface";
+import { OUT_OF_REACH_SUFFIX } from "../../public/build-checkout";
 import { listCopyablePaths } from "../../public/copy";
 import { makePackageJsonSchema } from "../../public/manifest";
 import { renderPackageSchema } from "../../public/package-schema";
@@ -709,6 +710,244 @@ test("on platform JIVE_BUILD_TARGET legs, audit verifies the compiled platform a
   expect(unknown.exitCode).toBe(1);
   expect(unknown.output).toContain('Unknown JIVE_BUILD_TARGET "plan9-mips"');
 }, 60_000);
+
+const maybeHostPlatform = Arr.findFirst(PLATFORMS, (platform) => platform.os === process.platform && platform.cpu === process.arch);
+const DISPATCHER_NOTICE = 'Unknown acme-cli command "multi-call-binary". Expected one of: demo';
+
+/**
+ * A package whose host platform leg holds `binary` as its compiled program, and whose one command, demo, is built with
+ * `Cli`, so the audit runs `demo --version` and `demo --help`. Returns its folder with links followed, which is the path
+ * the audit sees as its working directory and so the path a binary built there would read.
+ */
+function makeNativeLeg(input: { readonly binary: (dir: string) => string; readonly files: Readonly<Record<string, string>> }): string {
+  const platform = Option.getOrThrow(maybeHostPlatform);
+  const binaryFile = platformBinaryFile(platform);
+  const dir = realpathSync(
+    makeRawPackageOf({
+      // Answers the probe that finds the commands built with Cli.
+      [`src/entrypoints/demo.ts`]: 'if (process.argv[2] === "--completion-protocol") console.log("1");\n',
+      [`dist/${platform.id}/package.json`]: JSON.stringify({
+        name: "acme-cli",
+        version: `1.0.0-local-${platform.id}`,
+        os: [platform.os],
+        cpu: [platform.cpu],
+        files: [binaryFile],
+      }),
+      ...input.files,
+    }),
+  );
+  writeFileSync(join(dir, "dist", platform.id, binaryFile), input.binary(dir));
+  chmodSync(join(dir, "dist", platform.id, binaryFile), 0o755);
+  return dir;
+}
+
+/** A program that answers as the multi-call binary does, and first runs `beforeCommand` for every command it runs. */
+const scriptBinary = (beforeCommand: string) =>
+  `#!/bin/sh\ncase "$0" in */multi-call-binary) echo '${DISPATCHER_NOTICE}' >&2; exit 1 ;; esac\n${beforeCommand}\necho "demo 1.0.0"\n`;
+
+function expectCheckoutBack(dir: string): void {
+  expect(existsSync(join(dir, ".gitignore"))).toBe(true);
+  expect(existsSync(`${dir}${OUT_OF_REACH_SUFFIX}`)).toBe(false);
+}
+
+test.skipIf(Option.isNone(maybeHostPlatform) || process.platform === "win32")(
+  "runs each compiled command with the checkout out of its reach, passes one that reads nothing from it, and moves the checkout back",
+  async () => {
+    const dir = makeNativeLeg({ binary: () => scriptBinary(":"), files: {} });
+    const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: Option.getOrThrow(maybeHostPlatform).id });
+    expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+    expect(output).toContain(`Moved ${dir} out of reach while the compiled commands run`);
+    expect(output).toContain(`Moved ${dir} back`);
+    expect(output).toContain(`Native binary smoke-test passed for dist/${Option.getOrThrow(maybeHostPlatform).id}/multi-call-binary (demo)`);
+    expectCheckoutBack(dir);
+  },
+  60_000,
+);
+
+test.skipIf(Option.isNone(maybeHostPlatform) || process.platform === "win32")(
+  "leaves the checkout where it is outside GitHub Actions, where other programs may be using it",
+  async () => {
+    const dir = makeNativeLeg({ binary: (built) => scriptBinary(`cat '${built}/build-data.txt' || exit 70`), files: { "build-data.txt": "data\n" } });
+    const { output, exitCode } = await audit(
+      { dir, launch: FROM_SOURCE },
+      { JIVE_BUILD_TARGET: Option.getOrThrow(maybeHostPlatform).id, GITHUB_ACTIONS: "false" },
+    );
+    expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+    expect(output).toContain(`Running the compiled commands with ${dir} still in their reach: it is moved only on a GitHub Actions runner`);
+    expect(output).not.toContain("out of reach while the compiled commands run");
+  },
+  60_000,
+);
+
+test.skipIf(Option.isNone(maybeHostPlatform) || process.platform === "win32")(
+  "fails a compiled command that reads a file from where it was built, naming the command, the file and what to do, and moves the checkout back",
+  async () => {
+    const dir = makeNativeLeg({ binary: (built) => scriptBinary(`cat '${built}/build-data.txt' || exit 70`), files: { "build-data.txt": "data\n" } });
+    const platform = Option.getOrThrow(maybeHostPlatform);
+    const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: platform.id });
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    expect(output).toContain(
+      `"demo --version" (dist/${platform.id}/multi-call-binary) fails when ${dir} and the node_modules folders above it are out of its reach,` +
+        ` and passes when they are back: it reads a file from where it was built, which no install has. It looked for ${dir}/build-data.txt.` +
+        " Find the code that reads it",
+    );
+    expect(output).toContain(`Moved ${dir} back`);
+    expectCheckoutBack(dir);
+  },
+  60_000,
+);
+
+test.skipIf(Option.isNone(maybeHostPlatform) || process.platform === "win32")(
+  "fails a binary compiled from a dependency that reads its own package.json through __dirname, as Bun fixes __dirname to the build path",
+  async () => {
+    const platform = Option.getOrThrow(maybeHostPlatform);
+    const dir = makeNativeLeg({
+      binary: () => "",
+      files: {
+        "vendor/node_modules/reads-own-files/package.json": JSON.stringify({ name: "reads-own-files", version: "9.9.9", main: "index.js" }),
+        "vendor/node_modules/reads-own-files/index.js": 'module.exports = require(require("path").join(__dirname, "package.json")).version;\n',
+        "vendor/entry.ts": `import version from "reads-own-files";\nconsole.error(${JSON.stringify(DISPATCHER_NOTICE)}, version);\nprocess.exit(1);\n`,
+      },
+    });
+    const compiled = Bun.spawnSync(["bun", "build", "--compile", "vendor/entry.ts", "--outfile", join("dist", platform.id, "multi-call-binary")], { cwd: dir });
+    expect({ exitCode: compiled.exitCode, stderr: compiled.stderr.toString() }).toMatchObject({ exitCode: 0 });
+    const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: platform.id });
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    expect(output).toContain(
+      `"multi-call-binary" (dist/${platform.id}/multi-call-binary) fails when ${dir} and the node_modules folders above it are out of its reach,` +
+        ` and passes when they are back: it reads a file from where it was built, which no install has.` +
+        ` It looked for ${dir}/vendor/node_modules/reads-own-files/package.json.`,
+    );
+    expectCheckoutBack(dir);
+  },
+  60_000,
+);
+
+test.skipIf(Option.isNone(maybeHostPlatform) || process.platform === "win32")(
+  "moves the checkout back when the audit is stopped while a compiled command runs",
+  async () => {
+    const started = join(mkdtempSync(join(tmpdir(), "audit-test-started-")), "started");
+    packageDirs.push(dirname(started));
+    const dir = makeNativeLeg({ binary: () => scriptBinary(`touch '${started}'\nexec sleep 30`), files: {} });
+    const child = Bun.spawn([...FROM_SOURCE.cmd], {
+      argv0: FROM_SOURCE.argv0,
+      cwd: dir,
+      env: {
+        ...pipe(currentEnvironment(), Record.remove(DELEGATED_AUDIT_ENV)),
+        GITHUB_ACTIONS: "true",
+        JIVE_BUILD_TARGET: Option.getOrThrow(maybeHostPlatform).id,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const output = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]).then((texts) => texts.join("\n"));
+    const deadline = Date.now() + 30_000;
+    while (!existsSync(started) && Date.now() < deadline) await Bun.sleep(50);
+    expect(existsSync(started)).toBe(true);
+    expect(existsSync(`${dir}${OUT_OF_REACH_SUFFIX}`)).toBe(true);
+    child.kill("SIGTERM");
+    const exitCode = await child.exited;
+    expect(exitCode).not.toBe(0);
+    expect(await output).toContain(`Moved ${dir} back`);
+    expectCheckoutBack(dir);
+  },
+  60_000,
+);
+
+/** What `demo --help` leaves running that keeps the folder it ran from from being removed. */
+type Holder = "a copy of itself" | "another program";
+
+/**
+ * A windows-x64 leg whose one command, demo, is built with `Cli` and is a real compiled program: `demo --help` leaves
+ * `holder` running for `holdSeconds`, and `maybeFailingFlag` makes that run exit 3. Windows deletes neither a program
+ * a process runs nor a folder a process works in, which is how the other program holds the folder; `demo --help` waits
+ * until it does.
+ */
+function makeWindowsLeg(input: { readonly holder: Holder; readonly holdSeconds: number; readonly maybeFailingFlag: Option.Option<string> }): string {
+  const holdFolder = `require("node:fs").writeFileSync("held", ""); setTimeout(() => {}, ${input.holdSeconds * 1000});`;
+  const starts: Record<Holder, string> = {
+    "a copy of itself": 'spawn(process.execPath, ["--hold"], { detached: true, stdio: "ignore", windowsHide: true }).unref();',
+    "another program": [
+      "const folder = dirname(process.execPath);",
+      `spawn("bun", ["-e", ${JSON.stringify(holdFolder)}], { cwd: folder, detached: true, stdio: "ignore", windowsHide: true }).unref();`,
+      "const deadline = Date.now() + 20_000;",
+      'while (!existsSync(join(folder, "held"))) { if (Date.now() > deadline) { console.error("nothing holds the folder"); process.exit(4); } Bun.sleepSync(50); }',
+    ].join(" "),
+  };
+  const dir = makeNativeLeg({
+    binary: () => "",
+    files: {
+      "vendor/entry.ts": [
+        'import { spawn } from "node:child_process";',
+        'import { existsSync } from "node:fs";',
+        'import { basename, dirname, join } from "node:path";',
+        'const flag = process.argv.length > 2 ? process.argv[2] : "";',
+        `if (basename(process.execPath).toLowerCase() === "multi-call-binary.exe") { console.error(${JSON.stringify(DISPATCHER_NOTICE)}); process.exit(1); }`,
+        `if (flag === "--hold") setTimeout(() => {}, ${input.holdSeconds * 1000});`,
+        "else {",
+        `  if (flag === "--help") { ${starts[input.holder]} }`,
+        `  if (flag === ${JSON.stringify(Option.getOrElse(input.maybeFailingFlag, () => ""))}) { console.error("demo broke"); process.exit(3); }`,
+        '  console.log("demo 1.0.0");',
+        "}",
+      ].join("\n"),
+    },
+  });
+  const compiled = Bun.spawnSync(["bun", "build", "--compile", "vendor/entry.ts", "--outfile", join("dist", "windows-x64", "multi-call-binary.exe")], {
+    cwd: dir,
+  });
+  if (compiled.exitCode !== 0) throw new Error(`bun build --compile exited ${compiled.exitCode}: ${compiled.stderr.toString()}`);
+  return dir;
+}
+
+test.skipIf(process.platform !== "win32")(
+  "on Windows, ends what a compiled command left running from its folder, then removes the folder",
+  async () => {
+    const dir = makeWindowsLeg({ holder: "a copy of itself", holdSeconds: 60, maybeFailingFlag: Option.none() });
+    const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "windows-x64" });
+    expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+    expect(output).toContain("still in their reach: Windows refuses to move a folder that a running process works in");
+    expect(output).toContain("Ended the processes still running from");
+    expect(output).toContain("Native binary smoke-test passed for dist/windows-x64/multi-call-binary.exe (demo)");
+  },
+  90_000,
+);
+
+test.skipIf(process.platform !== "win32")(
+  "on Windows, removes the folder the compiled commands ran from once a short lock on it lets go",
+  async () => {
+    const dir = makeWindowsLeg({ holder: "another program", holdSeconds: 7, maybeFailingFlag: Option.none() });
+    const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "windows-x64" });
+    expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+    expect(output).toContain("Native binary smoke-test passed for dist/windows-x64/multi-call-binary.exe (demo)");
+  },
+  90_000,
+);
+
+test.skipIf(process.platform !== "win32")(
+  "on Windows, fails when a lock on the folder the compiled commands ran from lasts, naming the folder",
+  async () => {
+    const dir = makeWindowsLeg({ holder: "another program", holdSeconds: 60, maybeFailingFlag: Option.none() });
+    const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "windows-x64" });
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    expect(output).toMatch(
+      /Cannot remove \S*jive-smoke-\w+, the folder the compiled commands ran from: .*, still so after trying for 10s: another process probably holds it, or a file in it/,
+    );
+  },
+  90_000,
+);
+
+test.skipIf(process.platform !== "win32")(
+  "on Windows, reports a compiled command's failure and then the failure to remove its folder",
+  async () => {
+    const dir = makeWindowsLeg({ holder: "another program", holdSeconds: 60, maybeFailingFlag: Option.some("--help") });
+    const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "windows-x64" });
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    expect(output).toMatch(
+      /Native binary smoke-test failed for "demo --help" \(dist\/windows-x64\/multi-call-binary\.exe\): exit 3:\r?\ndemo broke\r?\n✗ Cannot remove \S*jive-smoke-\w+, the folder the compiled commands ran from: /,
+    );
+  },
+  90_000,
+);
 
 test.skipIf(Option.isNone(maybeCompiled))(
   "the binary the build compiled, which a consumer runs, runs only the tests a change affects",

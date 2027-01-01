@@ -1,7 +1,9 @@
 import { BunFileSystem } from "@effect/platform-bun";
-import { Array as Arr, Data, Effect, FileSystem, Layer, Option, Record, Schema, pipe } from "effect";
+import { Array as Arr, Data, Effect, FileSystem, Layer, Option, Record, Result, Schema, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
+import { LOCK_RETRY_BUDGET, retryWhileBrieflyLocked } from "../common/briefly-locked";
+import { acquireUseCleanUp } from "../common/clean-up";
 import { DELEGATED_AUDIT_ENV, MULTI_CALL_BINARY, OUTDIR, PACKAGE_JSON_FILE, PACKAGE_SCHEMA_FILE, WINDOWS_EXECUTABLE_SUFFIX } from "../common/constants";
 import { runWithLayer } from "../common/command";
 import { checkEnvironment, environmentVariable } from "../common/environment";
@@ -16,7 +18,7 @@ import { checkRenovateConfig } from "../commands/cicd/renovate-config";
 import { libraryModules, type LibraryModules } from "../modules";
 import { platformBinaryFile } from "../modules/builder/impl";
 import { BASE_PACKAGE_DIR, PLATFORMS, findPlatformById, type Platform } from "../modules/builder/interface";
-import { SPAWN_PROCESS_DEFAULTS } from "../modules/os-platform/interface";
+import { SPAWN_PROCESS_DEFAULTS, type ProcessResult } from "../modules/os-platform/interface";
 import {
   AffectedFiles,
   listExistingPackageFiles,
@@ -27,6 +29,7 @@ import {
 } from "../modules/test-selection/affected-files";
 import { ChangeImpact, TestSelection } from "../modules/test-selection/interface";
 import { TEST_FILE, hasTestFile } from "../modules/test-selection/test-files";
+import { withBuildCheckoutOutOfReach } from "./build-checkout";
 import { withCiStepTiming } from "./ci-step-timing";
 // import { withCiCommandTelemetry } from "./ci-telemetry";
 import type { CliError } from "./cli/run";
@@ -39,6 +42,8 @@ import { AUDIT_BASE_ENV, AUDIT_FULL_ENV, ChangedFiles, findChangedFiles, isFullA
 const NON_TYPECHECK_FILE = /^(?:renovate\.json|.*\.md)$/i;
 
 const SMOKE_TEST_TIMEOUT_MS = 30_000;
+/** The start of the name of the folder the smoke test runs the compiled commands from; the rest is random. */
+const SMOKE_FOLDER_PREFIX = "jive-smoke-";
 
 const PlatformManifest = Schema.Struct({
   name: Schema.NonEmptyString,
@@ -298,7 +303,12 @@ function resolveAuditState(input: {
 /**
  * Verifies a platform leg's compiled package under `dist/<platform.id>/`, and when running on that platform's
  * native OS/arch, executes the compiled AOT binary to confirm it boots cleanly (plus `--version` and `--help`
- * for every `Cli` entrypoint).
+ * for every `Cli` entrypoint). It runs copies of the binary from a temporary folder. On a GitHub Actions runner the
+ * checkout, and every node_modules folder above it or above that folder, are out of reach meanwhile
+ * (`withBuildCheckoutOutOfReach`), so a binary that reads a file from its build path fails here instead of on every
+ * install. They stay in reach on Windows and outside GitHub Actions (`findWhyCheckoutStaysInReach`). It then removes
+ * that folder (on Windows after ending what still runs from it), trying again while Windows briefly locks it; a
+ * lasting lock fails the audit after any command's own failure (`acquireUseCleanUp`).
  */
 export function* verifyPlatformArtifact(
   platform: Platform,
@@ -360,6 +370,28 @@ export function* verifyPlatformArtifact(
   yield* Effect.log(`Verified compiled platform package ${OUTDIR}/${platform.id} (${binaryFile}, ${Number(stat.size)} bytes)`);
 }
 
+/** Why the smoke test must not move the checkout out of the compiled commands' reach, when it must not. */
+function findWhyCheckoutStaysInReach(platform: Platform): Option.Option<string> {
+  if (platform.os === "win32") {
+    return Option.some("Windows refuses to move a folder that a running process works in, and the shell that started this audit works in the checkout");
+  }
+  if (!Option.contains(environmentVariable("GITHUB_ACTIONS"), "true")) {
+    return Option.some("it is moved only on a GitHub Actions runner, since other programs may be using it, or a node_modules folder above it, on this machine");
+  }
+  return Option.none();
+}
+
+/** One run of a compiled binary in the smoke test, and what it must do to pass. */
+interface SmokeRun {
+  /** The run as typed: the command and its flag, or the binary's own name for the dispatcher. */
+  readonly label: string;
+  readonly executable: string;
+  readonly args: ReadonlyArray<string>;
+  readonly passes: (result: ProcessResult) => boolean;
+  /** Why a run that fails with the checkout in reach as well failed. */
+  readonly describeFailure: (result: ProcessResult) => string;
+}
+
 function* smokeTestNativeBinary(input: {
   readonly platform: Platform;
   readonly packageName: string;
@@ -371,69 +403,168 @@ function* smokeTestNativeBinary(input: {
   const builder = yield* libraryModules.Builder;
   const fs = yield* FileSystem.FileSystem;
   const env = yield* Effect.sync(auditSubprocessEnvironment);
-
-  const direct = yield* osPlatform.spawnProcess({
-    ...SPAWN_PROCESS_DEFAULTS,
-    command: input.binaryPath,
-    args: [],
-    maybeEnv: Option.some(env),
-    maybeTimeoutMs: Option.some(SMOKE_TEST_TIMEOUT_MS),
-  });
-  const directOutput = [direct.stdout, direct.stderr].join("\n").trim();
-  const expectedNotice = `Unknown ${input.packageName} command "${MULTI_CALL_BINARY}"`;
-  if (direct.exitCode !== 1 || !directOutput.includes(expectedNotice)) {
-    return yield* Effect.fail(
-      `Native binary smoke-test failed for ${OUTDIR}/${input.platform.id}/${input.binaryFile}:` +
-        ` expected exit 1 with "${expectedNotice}", got exit ${direct.exitCode}${directOutput.length > 0 ? `:\n${directOutput}` : " (no output)"}`,
-    );
-  }
-
+  const artifact = `${OUTDIR}/${input.platform.id}/${input.binaryFile}`;
+  // Read from the checkout, so before it is moved out of reach.
   const cliCommands = yield* builder.listCompletionCommands(input.rootDir);
-  if (cliCommands.length === 0) {
-    yield* Effect.log(`Native binary smoke-test passed for ${OUTDIR}/${input.platform.id}/${input.binaryFile} (dispatcher verified)`);
-    return;
-  }
 
   const fsOp = <A>(effect: Effect.Effect<A, { readonly message: string }>): Effect.Effect<A, string> =>
     pipe(
       effect,
       Effect.mapError((e) => e.message),
     );
+  const copyBinary = (path: string) =>
+    Effect.gen(function* () {
+      yield* fsOp(fs.copyFile(input.binaryPath, path));
+      if (input.platform.os !== "win32") yield* fsOp(fs.chmod(path, 0o755));
+    });
 
-  yield* Effect.acquireUseRelease(
-    fsOp(fs.makeTempDirectory({ prefix: "jive-smoke-" })),
+  yield* acquireUseCleanUp(
+    fsOp(fs.makeTempDirectory({ prefix: SMOKE_FOLDER_PREFIX })),
     (smokeDir) =>
       Effect.gen(function* () {
+        // Every run is of a copy outside the checkout: an install has the binary and nothing beside it.
+        const dispatcherPath = resolve(smokeDir, input.binaryFile);
+        yield* copyBinary(dispatcherPath);
+        const expectedNotice = `Unknown ${input.packageName} command "${MULTI_CALL_BINARY}"`;
+        const runs: Array<SmokeRun> = [
+          {
+            label: input.binaryFile,
+            executable: dispatcherPath,
+            args: [],
+            passes: (result) => result.exitCode === 1 && outputOf(result).includes(expectedNotice),
+            describeFailure: (result) =>
+              `Native binary smoke-test failed for ${artifact}: expected exit 1 with "${expectedNotice}", got exit ${result.exitCode}${printedOutput(result)}`,
+          },
+        ];
         for (const cmd of cliCommands) {
-          const executableName = input.platform.os === "win32" ? `${cmd}${WINDOWS_EXECUTABLE_SUFFIX}` : cmd;
-          const cmdPath = resolve(smokeDir, executableName);
-          yield* fsOp(fs.copyFile(input.binaryPath, cmdPath));
-          if (input.platform.os !== "win32") {
-            yield* fsOp(fs.chmod(cmdPath, 0o755));
-          }
+          const cmdPath = resolve(smokeDir, input.platform.os === "win32" ? `${cmd}${WINDOWS_EXECUTABLE_SUFFIX}` : cmd);
+          yield* copyBinary(cmdPath);
           for (const flagName of ["--version", "--help"] as const) {
-            const ran = yield* osPlatform.spawnProcess({
-              ...SPAWN_PROCESS_DEFAULTS,
-              command: cmdPath,
+            runs.push({
+              label: `${cmd} ${flagName}`,
+              executable: cmdPath,
               args: [flagName],
+              passes: (result) => result.exitCode === 0 && result.stdout.trim().length > 0,
+              describeFailure: (result) =>
+                `Native binary smoke-test failed for "${cmd} ${flagName}" (${artifact}): exit ${result.exitCode}${printedOutput(result)}`,
+            });
+          }
+        }
+
+        const runOnce = (run: SmokeRun) =>
+          Effect.gen(() =>
+            osPlatform.spawnProcess({
+              ...SPAWN_PROCESS_DEFAULTS,
+              command: run.executable,
+              args: run.args,
               maybeCwd: Option.some(smokeDir),
               maybeEnv: Option.some(env),
               maybeTimeoutMs: Option.some(SMOKE_TEST_TIMEOUT_MS),
-            });
-            const output = [ran.stdout, ran.stderr].join("\n").trim();
-            if (ran.exitCode !== 0 || ran.stdout.trim().length === 0) {
-              return yield* Effect.fail(
-                `Native binary smoke-test failed for "${cmd} ${flagName}" (${OUTDIR}/${input.platform.id}/${input.binaryFile}):` +
-                  ` exit ${ran.exitCode}${output.length > 0 ? `:\n${output}` : " (no output)"}`,
-              );
-            }
+            }),
+          );
+        const findFirstFailure = Effect.gen(function* () {
+          for (const run of runs) {
+            const result = yield* runOnce(run);
+            if (!run.passes(result)) return Option.some({ run, result });
           }
+          return Option.none<{ readonly run: SmokeRun; readonly result: ProcessResult }>();
+        });
+
+        const maybeWhyInReach = findWhyCheckoutStaysInReach(input.platform);
+        if (Option.isSome(maybeWhyInReach)) {
+          yield* Effect.log(`Running the compiled commands with ${input.rootDir} still in their reach: ${maybeWhyInReach.value}`);
+          const maybeFailure = yield* findFirstFailure;
+          if (Option.isSome(maybeFailure)) return yield* Effect.fail(maybeFailure.value.run.describeFailure(maybeFailure.value.result));
+          return;
         }
+
+        const { maybeFailure, outOfReach } = yield* withBuildCheckoutOutOfReach({ checkout: input.rootDir, commandDir: smokeDir }, (outOfReach) =>
+          Effect.map(findFirstFailure, (maybeFailure) => ({ maybeFailure, outOfReach })),
+        );
+        if (Option.isNone(maybeFailure)) return;
+        const { run, result } = maybeFailure.value;
+        // The checkout is back: a run that passes now failed only because it reads from the checkout.
+        if (!run.passes(yield* runOnce(run))) return yield* Effect.fail(run.describeFailure(result));
+        const looked = pathsNamedIn({ output: outputOf(result), folders: outOfReach.paths });
+        return yield* Effect.fail(
+          `"${run.label}" (${artifact}) fails when ${input.rootDir} and the node_modules folders above it are out of its reach, and passes` +
+            ` when they are back: it reads a file from where it was built, which no install has.` +
+            (looked.length > 0 ? ` It looked for ${looked.join(", ")}.` : " Its output doesn't say what it looked for.") +
+            ` Find the code that reads it (often a dependency reading its own files through __dirname, which the compile fixes to the` +
+            ` build machine's path), and import the file so the compile embeds it, or load that code only when a command needs it.` +
+            printedOutput(result),
+        );
       }),
-    (smokeDir) => fsOp(fs.remove(smokeDir, { recursive: true, force: true })),
+    (smokeDir) =>
+      Effect.gen(function* () {
+        if (input.platform.os === "win32") yield* endProcessesRunningFrom(smokeDir);
+        yield* retryWhileBrieflyLocked({
+          operation: fs.remove(smokeDir, { recursive: true, force: true }),
+          describe: (reason) => `Cannot remove ${smokeDir}, the folder the compiled commands ran from: ${reason}`,
+          budget: LOCK_RETRY_BUDGET,
+        });
+      }),
   );
 
-  yield* Effect.log(`Native binary smoke-test passed for ${OUTDIR}/${input.platform.id}/${input.binaryFile} (${cliCommands.join(", ")})`);
+  yield* Effect.log(`Native binary smoke-test passed for ${artifact} (${cliCommands.length === 0 ? "dispatcher verified" : cliCommands.join(", ")})`);
+}
+
+/**
+ * Ends every process still running a program from `folder`, the copies the smoke test ran and whatever they started
+ * from themselves, and waits for each to exit: Windows deletes no program a process runs. Windows only, through
+ * PowerShell, which every Windows has; a process running another program with `folder` as its working directory is not
+ * found, and the removal after this names the folder if it stays locked.
+ */
+function* endProcessesRunningFrom(folder: string): EffectGen<void, never, LibraryModules.OSPlatform> {
+  const osPlatform = yield* libraryModules.OSPlatform;
+  // Matched by the folder's own name, which is random: the temporary folder's path may be written in short 8.3 form,
+  // where a process's program path never is.
+  const script = [
+    "$running = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath -like ('*\\' + $env:JIVE_SMOKE_FOLDER + '\\*') })",
+    "$running | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+    "$running | ForEach-Object { Wait-Process -Id $_.ProcessId -Timeout 10 -ErrorAction SilentlyContinue }",
+    "$running | ForEach-Object { '' + $_.ProcessId + ' ' + $_.ExecutablePath }",
+  ].join("\n");
+  const ended = yield* Effect.result(
+    Effect.gen(() =>
+      osPlatform.spawnProcess({
+        ...SPAWN_PROCESS_DEFAULTS,
+        command: "powershell",
+        args: ["-NoProfile", "-NonInteractive", "-Command", script],
+        maybeEnv: Option.some({ ...auditSubprocessEnvironment(), JIVE_SMOKE_FOLDER: basename(folder) }),
+        maybeTimeoutMs: Option.some(SMOKE_TEST_TIMEOUT_MS),
+      }),
+    ),
+  );
+  if (Result.isFailure(ended) || ended.success.exitCode !== 0) {
+    const why = Result.isFailure(ended) ? ended.failure : `exit ${ended.success.exitCode}${printedOutput(ended.success)}`;
+    yield* Effect.logWarning(`Cannot end the processes still running from ${folder}: ${why}`);
+    return;
+  }
+  const lines = ended.success.stdout.trim();
+  if (lines.length > 0) yield* Effect.log(`Ended the processes still running from ${folder}:\n${lines}`);
+}
+
+function outputOf(result: ProcessResult): string {
+  return [result.stdout, result.stderr].join("\n").trim();
+}
+
+function printedOutput(result: ProcessResult): string {
+  const output = outputOf(result);
+  return output.length > 0 ? `:\n${output}` : " (no output)";
+}
+
+/** The paths at or under one of `folders` that `output` names, each once. */
+function pathsNamedIn(input: { readonly output: string; readonly folders: ReadonlyArray<string> }): ReadonlyArray<string> {
+  const pathEnd = `\\s'"\`:,)`;
+  const named = input.folders.flatMap((folder) =>
+    Array.from(input.output.matchAll(new RegExp(`${escapeRegExp(folder)}(?:/[^${pathEnd}]*)?(?=[${pathEnd}]|$)`, "g")), (match) => match[0]),
+  );
+  return [...new Set(named)];
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /** Strips audit scope overrides alongside CI tokens so nested test subprocesses start clean. */

@@ -1,5 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { BunFileSystem } from "@effect/platform-bun";
@@ -854,6 +856,90 @@ test.skipIf(Option.isNone(maybeHostPlatform) || process.platform === "win32")(
   60_000,
 );
 
+function compileWindowsLeg(dir: string): void {
+  const compiled = Bun.spawnSync(["bun", "build", "--compile", "vendor/entry.ts", "--outfile", join("dist", "windows-x64", "multi-call-binary.exe")], {
+    cwd: dir,
+  });
+  if (compiled.exitCode !== 0) throw new Error(`bun build --compile exited ${compiled.exitCode}: ${compiled.stderr.toString()}`);
+}
+
+/** A real Windows command with the build path embedded at compile time, as in a bundled dependency. */
+function makeWindowsReader(): string {
+  const dir = makeNativeLeg({ binary: () => "", files: { "build-data.txt": "demo 1.0.0", "vendor/entry.ts": "" } });
+  writeFileSync(
+    join(dir, "vendor", "entry.ts"),
+    [
+      'import { readFileSync } from "node:fs";',
+      'import { basename } from "node:path";',
+      `if (basename(process.execPath).toLowerCase() === "multi-call-binary.exe") { console.error(${JSON.stringify(DISPATCHER_NOTICE)}); process.exit(1); }`,
+      `console.log(readFileSync(${JSON.stringify(join(dir, "build-data.txt"))}, "utf8"));`,
+    ].join("\n"),
+  );
+  compileWindowsLeg(dir);
+  return dir;
+}
+
+function expectWindowsCheckoutBack(dir: string, entries: ReadonlyArray<string>): void {
+  expectCheckoutBack(dir);
+  expect(readdirSync(dir).sort()).toEqual(entries);
+  expect(realpathSync(join(dir, NODE_MODULES_DIR))).toBe(realpathSync(NODE_MODULES));
+  expect(existsSync(join(dir, "dist", "windows-x64", "multi-call-binary.exe"))).toBe(true);
+}
+
+test.skipIf(process.platform !== "win32")(
+  "on Windows, rejects a compiled command that reads its build path, then restores the checkout",
+  async () => {
+    const dir = makeWindowsReader();
+    const entries = readdirSync(dir).sort();
+    const data = join(dir, "build-data.txt");
+    const local = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "windows-x64", GITHUB_ACTIONS: "false" });
+    expect(local).toMatchObject({ exitCode: 0 });
+    expectWindowsCheckoutBack(dir, entries);
+
+    const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "windows-x64" });
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    expect(output).toContain('"demo --version" (dist/windows-x64/multi-call-binary.exe) fails when');
+    expect(output).toContain(`and passes when they are back: it reads a file from where it was built, which no install has. It looked for ${data}.`);
+    expect(readFileSync(data, "utf8")).toBe("demo 1.0.0");
+    expectWindowsCheckoutBack(dir, entries);
+  },
+  90_000,
+);
+
+test.skipIf(process.platform !== "win32")(
+  "on Windows, restores earlier moves and refuses to run the binary when a checkout directory stays locked",
+  async () => {
+    const dir = makeWindowsReader();
+    const locked = join(dir, "zz-held");
+    mkdirSync(locked);
+    const entries = readdirSync(dir).sort();
+    const holder = spawn("bun", ["-e", 'require("node:fs").writeFileSync("ready", ""); setTimeout(() => {}, 60_000);'], {
+      cwd: locked,
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    const exited = once(holder, "exit");
+    try {
+      const ready = join(locked, "ready");
+      const deadline = Date.now() + 20_000;
+      while (!existsSync(ready) && Date.now() < deadline) await Bun.sleep(50);
+      expect(existsSync(ready)).toBe(true);
+      const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "windows-x64" });
+      expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+      expect(output).toContain(`Cannot move ${locked} out of the compiled commands' reach`);
+      expect(output).toContain("still so after trying for 10s");
+      expect(output).not.toContain("out of reach while the compiled commands run");
+      expect(readFileSync(join(dir, "build-data.txt"), "utf8")).toBe("demo 1.0.0");
+      expectWindowsCheckoutBack(dir, entries);
+    } finally {
+      holder.kill();
+      await exited;
+    }
+  },
+  90_000,
+);
+
 /** What `demo --help` leaves running that keeps the folder it ran from from being removed. */
 type Holder = "a copy of itself" | "another program";
 
@@ -892,10 +978,7 @@ function makeWindowsLeg(input: { readonly holder: Holder; readonly holdSeconds: 
       ].join("\n"),
     },
   });
-  const compiled = Bun.spawnSync(["bun", "build", "--compile", "vendor/entry.ts", "--outfile", join("dist", "windows-x64", "multi-call-binary.exe")], {
-    cwd: dir,
-  });
-  if (compiled.exitCode !== 0) throw new Error(`bun build --compile exited ${compiled.exitCode}: ${compiled.stderr.toString()}`);
+  compileWindowsLeg(dir);
   return dir;
 }
 
@@ -903,9 +986,11 @@ test.skipIf(process.platform !== "win32")(
   "on Windows, ends what a compiled command left running from its folder, then removes the folder",
   async () => {
     const dir = makeWindowsLeg({ holder: "a copy of itself", holdSeconds: 60, maybeFailingFlag: Option.none() });
+    const entries = readdirSync(dir).sort();
     const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE }, { JIVE_BUILD_TARGET: "windows-x64" });
     expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
-    expect(output).toContain("still in their reach: Windows refuses to move a folder that a running process works in");
+    expect(output).toContain("out of reach while the compiled commands run");
+    expectWindowsCheckoutBack(dir, entries);
     expect(output).toContain("Ended the processes still running from");
     expect(output).toContain("Native binary smoke-test passed for dist/windows-x64/multi-call-binary.exe (demo)");
   },

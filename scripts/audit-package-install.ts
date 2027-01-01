@@ -181,7 +181,10 @@ function checkInstall(input: { readonly manager: string; readonly tarball: strin
         ["launchctl", "print", target],
         ["launchctl", "kickstart", target],
       ];
-  assert.deepEqual(initial.map((call) => call.argv), start);
+  assert.deepEqual(
+    initial.map((call) => call.argv),
+    start,
+  );
   const registeredAt = Schema.decodeUnknownSync(Schema.String)(fields["registeredAt"]);
   assert.equal(new Date(registeredAt).toISOString(), registeredAt);
   const searchPath = [...new Set(first.searchPath.split(delimiter).filter((dir) => dir !== ""))].join(delimiter);
@@ -211,11 +214,17 @@ function checkInstall(input: { readonly manager: string; readonly tarball: strin
       assert.equal(run({ cmd: [...invoke, "one", "two"], cwd, env }), `${command} one,two`);
     }
     const calls = callsIn(home);
-    assert.deepEqual(calls.map((call) => call.argv), phase === "install" ? start : [...start, ...keep]);
+    assert.deepEqual(
+      calls.map((call) => call.argv),
+      phase === "install" ? start : [...start, ...keep],
+    );
     for (const call of calls) assert.equal(call.record, first.record);
     assert.equal(read(recordPath), first.record);
     assert.equal(read(unit), contents);
-    assert.deepEqual(readdirSync(registry).filter((file) => file.endsWith(".json")), [`${id}.json`]);
+    assert.deepEqual(
+      readdirSync(registry).filter((file) => file.endsWith(".json")),
+      [`${id}.json`],
+    );
   }
   console.log(`PASS ${platform.id} ${manager}: widget, watcher and complete ${id} registration before and after postinstall rerun`);
 }

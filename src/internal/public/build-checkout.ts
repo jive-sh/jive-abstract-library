@@ -78,7 +78,7 @@ function moveOutOfReach(input: {
       if (isThere) folders.push(candidate);
     }
 
-    const executable = process.platform === "win32" ? (yield* realPathOf(process.execPath)) : process.execPath;
+    const executable = process.platform === "win32" ? yield* realPathOf(process.execPath) : process.execPath;
     function* move(entry: CheckoutEntry): EffectGen<void, string> {
       const { path, movedTo } = entry;
       const cannotMove = (reason: string) => `Cannot move ${path} out of the compiled commands' reach: ${reason}`;

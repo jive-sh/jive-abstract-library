@@ -49,12 +49,31 @@ export function* detectInstall(input: {
   return Option.some({ packageManager, scope: "local", cwd: root, packageDir, env: withPath(input.environment, input.searchPath) });
 }
 
-/** A global update must replace the package that launched the daemon, never a nested dependency of another tool. */
+// Manual upgrades use the broader manager hints below. Unattended installs require an actual global root.
+const globalRoots = {
+  bun: [/\/\.bun\/install\/global$/i],
+  pnpm: [/\/pnpm\/global\/\d+$/i, /\/\.pnpm-global(?:\/(?:global\/)?\d+)?$/i],
+  yarn: [/\/(?:\.config|appdata\/local)\/yarn\/global$/i],
+  npm: [
+    /^(?:\/usr(?:\/local)?|\/opt\/homebrew)\/lib$/i,
+    /\/(?:\.nvm\/versions\/node|\.nodenv\/versions|\.asdf\/installs\/nodejs)\/[^/]+\/lib$/i,
+    /\/(?:appdata\/roaming\/npm|program files\/nodejs)$/i,
+  ],
+} satisfies Record<PackageManagerName, ReadonlyArray<RegExp>>;
+const decodeGlobalManifest = Schema.decodeUnknownOption(Schema.Struct({ dependencies: Schema.Record(Schema.String, Schema.NonEmptyString) }));
+
+/** A global update must replace the package that launched the daemon, never a nested or hoisted dependency of another tool. */
 export function* isDirectGlobalInstall(install: Install, packageName: string): EffectGen<boolean, string> {
-  if (install.scope !== "global") return false;
+  if (install.scope !== "global" || !globalRoots[install.packageManager].some((pattern) => pattern.test(install.cwd))) return false;
   // pnpm links the top-level package to a versioned directory under node_modules/.pnpm.
   const direct = path.join(install.cwd, "node_modules", packageName);
-  return normalize(yield* resolveLinks(direct)) === install.packageDir;
+  if (normalize(yield* resolveLinks(direct)) !== install.packageDir) return false;
+  // npm installs directly into its prefix. The other managers record explicit requests in a global manifest.
+  if (install.packageManager === "npm") return true;
+  const manifest = path.join(install.cwd, "package.json");
+  if (!existsSync(manifest)) return false;
+  const maybeGlobal = decodeGlobalManifest(yield* readManifest(manifest));
+  return Option.exists(maybeGlobal, ({ dependencies }) => Object.hasOwn(dependencies, packageName));
 }
 
 /** What comes before the first `segment` in a path, whatever case either is in; none when it isn't in the path. */
@@ -147,11 +166,16 @@ const decodeDevEngines = Schema.decodeUnknownOption(Schema.Struct({ devEngines: 
 const decodeDevEngine = Schema.decodeUnknownOption(Schema.Struct({ name: Schema.String }));
 const decodeManagerName = Schema.decodeUnknownOption(PackageManagerName);
 
-/** The manager a package.json declares; none when it declares none of the four, and a failure when it can't be read. */
-const declaredManager = (manifest: string): Effect.Effect<Option.Option<PackageManagerName>, string> =>
+const readManifest = (manifest: string) =>
   pipe(
     Effect.try({ try: () => readFileSync(manifest, "utf8"), catch: errorMessage }),
     Effect.flatMap((text) => parseJson({ subject: manifest, text })),
+  );
+
+/** The manager a package.json declares; none when it declares none of the four, and a failure when it can't be read. */
+const declaredManager = (manifest: string): Effect.Effect<Option.Option<PackageManagerName>, string> =>
+  pipe(
+    readManifest(manifest),
     Effect.map((json) => {
       const devEngines = Option.match(decodeDevEngines(json), { onNone: () => [], onSome: (found) => Arr.ensure(found.devEngines.packageManager) });
       const names = Arr.getSomes([

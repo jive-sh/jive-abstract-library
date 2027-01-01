@@ -56,7 +56,7 @@ function fakeInstall(tags: Record<string, string>, scope: "local" | "global" = "
   const commandPath = join(packageDir, "bin", "demo");
   mkdirSync(join(packageDir, "bin"), { recursive: true });
   mkdirSync(platformDir, { recursive: true });
-  const manifest = scope === "global" ? {} : { dependencies: { [PKG]: "1.0.0" } };
+  const manifest = { dependencies: { [PKG]: "1.0.0" } };
   writeFileSync(join(global, "package.json"), JSON.stringify(manifest));
   if (scope === "local") writeFileSync(join(global, "bun.lock"), "{}");
   writeFileSync(join(packageDir, "postinstall.cjs"), "");
@@ -481,6 +481,15 @@ describe.skipIf(process.platform === "win32")("autoUpgrade, in its own process",
     expect(output).toContain(`${install.commandPath} is not inside an install of it`);
     expect(existsSync(join(install.root, "calls"))).toBe(false);
     expect(realpathSync(install.packageDir)).toBe(checkout);
+  }, 30_000);
+
+  test("autoUpgradeGlobal skips a hoisted dependency of another global package", async () => {
+    const install = fakeInstall(published("1.0.1"));
+    writeFileSync(join(install.global, "package.json"), JSON.stringify({ dependencies: { other: "1.0.0" } }));
+    const { output } = await runAutoUpgrade(install, () => existsSync(join(install.root, "calls")), "autoUpgradeGlobal");
+    expect(output).toContain(`${install.packageDir} is not a direct global installation`);
+    expect(existsSync(join(install.root, "calls"))).toBe(false);
+    expect(existsSync(join(install.root, "install-script-ran"))).toBe(false);
   }, 30_000);
 
   test("autoUpgradeGlobal skips a nested dependency of another global package", async () => {

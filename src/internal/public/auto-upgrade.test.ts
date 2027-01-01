@@ -155,7 +155,7 @@ interface Seen {
  */
 async function checkInProcess(input: {
   readonly install: FakeInstall;
-  readonly policy?: Parameters<typeof keepUpgraded>[1];
+  readonly policy: NonNullable<Parameters<typeof keepUpgraded>[1]>;
   readonly stages: ReadonlyArray<{ readonly until: (seen: Seen) => boolean; readonly change: () => void }>;
 }) {
   const logs: string[] = [];
@@ -219,7 +219,7 @@ test("on Windows only autoUpgradeGlobal skips the update query, installer and ex
       return install.root;
     },
     *spawnProcess({ command, args }: SpawnProcessInput) {
-      calls.push(`${command} ${args[0]}`);
+      calls.push(`${command} ${Option.getOrThrow(Option.fromUndefinedOr(args[0]))}`);
       return { exitCode: 0, stdout: JSON.stringify(tags), stderr: "" };
     },
     *startDetached({ command }: DetachedProcessInput) {
@@ -233,12 +233,12 @@ test("on Windows only autoUpgradeGlobal skips the update query, installer and ex
     },
   });
   const layer = pipe(InstalledPackageImpl.Layer, Layer.provideMerge(daemon), Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer));
-  const globalExit = await Effect.runPromise(pipe(effunct(keepUpgraded)(options, "global"), Effect.provide(layer)));
-  expect(globalExit).toEqual(Option.none());
+  const maybeGlobalExit = await Effect.runPromise(pipe(effunct(keepUpgraded)(options, "global"), Effect.provide(layer)));
+  expect(maybeGlobalExit).toEqual(Option.none());
   expect(calls).toEqual([]);
 
-  const legacyExit = await Effect.runPromise(pipe(effunct(keepUpgraded)(options), Effect.provide(layer)));
-  expect(legacyExit).toEqual(Option.some(0));
+  const maybeLegacyExit = await Effect.runPromise(pipe(effunct(keepUpgraded)(options), Effect.provide(layer)));
+  expect(maybeLegacyExit).toEqual(Option.some(0));
   expect(calls).toEqual(["registration", "bun info", "powershell.exe"]);
 });
 
@@ -277,6 +277,7 @@ describe.skipIf(process.platform === "win32")("autoUpgrade, in this process with
     const install = fakeInstall(published("1.0.0"));
     const { logs, exit } = await checkInProcess({
       install,
+      policy: "any",
       stages: [
         { until: logged(`Keeping ${PKG} 1.0.0 up to date`), change: () => installAsAnotherProcess({ install, version: "1.0.1" }) },
         { until: logged(`${install.commandPath} is being replaced by an install of ${PKG}; waiting for it to finish`), change: () => finishInstall(install) },
@@ -295,6 +296,7 @@ describe.skipIf(process.platform === "win32")("autoUpgrade, in this process with
       chmodSync(install.global, 0o555);
       const { logs, exit } = await checkInProcess({
         install,
+        policy: "any",
         stages: [
           {
             until: () => callsOf(install, "info") >= 3,
@@ -324,6 +326,7 @@ describe.skipIf(process.platform === "win32")("autoUpgrade, in this process with
       const couldNotTell = `Could not tell whether an install replaced ${install.commandPath}: Cannot look at ${install.commandPath}: PermissionDenied`;
       const { logs, exit } = await checkInProcess({
         install,
+        policy: "any",
         stages: [
           { until: () => callsOf(install, "info") >= 1, change: () => chmodSync(bin, 0o000) },
           {
@@ -389,6 +392,7 @@ describe.skipIf(process.platform === "win32")("autoUpgrade, in this process with
       let checksWhileBroken = 0;
       const { logs, exit } = await checkInProcess({
         install,
+        policy: "any",
         stages: [
           {
             until: (seen) => {
@@ -417,6 +421,7 @@ describe.skipIf(process.platform === "win32")("autoUpgrade, in this process with
     writeFileSync(join(install.packageDir, "package.json"), "{}");
     const { logs, exit } = await checkInProcess({
       install,
+      policy: "any",
       stages: [
         {
           until: logged("has no version"),
@@ -436,6 +441,7 @@ describe.skipIf(process.platform === "win32")("autoUpgrade, in this process with
     const install = fakeInstall(published("1.0.0"));
     const { logs, exit } = await checkInProcess({
       install,
+      policy: "any",
       stages: [
         {
           until: logged(`Keeping ${PKG} 1.0.0 up to date`),
@@ -459,6 +465,7 @@ describe.skipIf(process.platform === "win32")("autoUpgrade, in this process with
     writeFileSync(join(install.root, "add-fails"), "");
     const { logs } = await checkInProcess({
       install,
+      policy: "any",
       stages: [{ until: ({ logs }) => logs.filter((line) => line.includes("failed:")).length >= 6, change: () => {} }],
     });
     const directory = onlyUpgradeLogDirectory(install);

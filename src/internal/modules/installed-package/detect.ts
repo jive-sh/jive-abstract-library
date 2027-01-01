@@ -49,6 +49,20 @@ export function* detectInstall(input: {
   return Option.some({ packageManager, scope: "local", cwd: root, packageDir, env: withPath(input.environment, input.searchPath) });
 }
 
+/** The Linux image uses this shared Bun directory. Recognition here never enables global upgrades. */
+export function sharedDaemonPackage(commandPath: string, packageName: string): Option.Option<string> {
+  const packageDir = `/opt/bun-global/node_modules/${packageName}`;
+  return path.posix.dirname(commandPath) === `${packageDir}/bin` ? Option.some(packageDir) : Option.none();
+}
+
+/** A global update must replace the package that launched the daemon, never a nested dependency of another tool. */
+export function* isDirectGlobalInstall(install: Install, packageName: string): EffectGen<boolean, string> {
+  if (install.scope !== "global") return false;
+  // pnpm links the top-level package to a versioned directory under node_modules/.pnpm.
+  const direct = path.join(install.cwd, "node_modules", packageName);
+  return normalize(yield* resolveLinks(direct)) === install.packageDir;
+}
+
 /** What comes before the first `segment` in a path, whatever case either is in; none when it isn't in the path. */
 const upTo = (file: string, segment: string): Option.Option<string> =>
   Option.map(Str.indexOf(segment.toLowerCase())(file.toLowerCase()), (at) => file.slice(0, at));

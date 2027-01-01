@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Logger, Option, Result, pipe } from "effect";
 import { effunct } from "effective-modules";
-import { detectInstall } from "./detect";
+import { detectInstall, sharedDaemonPackage } from "./detect";
 import type { Install } from "./interface";
 
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "detect-install-test-")));
@@ -12,6 +12,17 @@ afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 const PKG = "@jive-sh/skill-sync";
 const SEARCH_PATH = "/from/the/registration:/usr/bin";
+
+test("only direct commands in the shared Linux image qualify for daemon startup", () => {
+  const dir = "/opt/bun-global/node_modules/@jive-sh/jive";
+  const name = "@jive-sh/jive";
+  const command = `${dir}/bin/jive-ssh-sign`;
+  expect(sharedDaemonPackage(command, name)).toEqual(Option.some(dir));
+  expect(sharedDaemonPackage(`/workspace${command}`, name)).toEqual(Option.none());
+  expect(sharedDaemonPackage(`${dir}/node_modules/${name}/bin/jive`, name)).toEqual(Option.none());
+  expect(sharedDaemonPackage(`${dir}/dist/base/bin/jive`, name)).toEqual(Option.none());
+  expect(sharedDaemonPackage(command, "@jive-sh/another")).toEqual(Option.none());
+});
 
 /** A real directory tree, so detection sees the same realpaths and lockfiles it would on a machine. */
 function tree(files: Record<string, string>): string {

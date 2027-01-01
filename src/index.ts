@@ -121,6 +121,7 @@ export {
 } from "./internal/public/ci-telemetry";
 
 export { discoverDaemonNames, packageRootDir } from "./internal/public/daemons";
+export { ensureGlobalDaemon } from "./internal/public/ensure-global-daemon";
 
 export {
   RESERVED_COPY_PATHS,

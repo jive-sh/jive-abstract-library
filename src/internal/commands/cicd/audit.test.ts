@@ -181,7 +181,7 @@ test("runs only the tests that import a file changed since the last passed run",
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
   expect(output).toContain(`1 file(s) changed since ${firstCommit}, which the last passed run https://github.com/o/r/actions/runs/1 tested:\n  src/a.ts`);
-  expect(output).toContain("Running the 1 of 2 test files that depend on a changed file:\n  src/a.test.ts");
+  expect(output).toContain("Running 1 of 2 test files:\n  src/a.test.ts: reaches src/a.ts › a (body changed)");
   expect(output).toContain("Ran 1 test across 1 file.");
 }, 60_000);
 
@@ -199,7 +199,7 @@ test("on a pull request, compares against the base branch's last passed push run
   );
   expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
   expect(output).toContain(`1 file(s) changed since ${firstCommit}, which the last passed run https://github.com/o/r/actions/runs/1 tested:\n  src/a.ts`);
-  expect(output).toContain("Running the 1 of 2 test files that depend on a changed file:\n  src/a.test.ts");
+  expect(output).toContain("Running 1 of 2 test files:\n  src/a.test.ts: reaches src/a.ts › a (body changed)");
   expect(output).toContain("Ran 1 test across 1 file.");
 }, 60_000);
 
@@ -694,7 +694,7 @@ test("runs only the test importing an upgraded dependency in package.json and bu
   maybeLastPassedCommit = Option.some(baseCommit);
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
-  expect(output).toContain("Running the 1 of 2 test files that depend on a changed file:\n  src/a.test.ts");
+  expect(output).toContain("Running 1 of 2 test files:\n  src/a.test.ts: uses changed package(s): effect");
   expect(output).toContain("Ran 1 test across 1 file.");
 }, 60_000);
 
@@ -1236,7 +1236,7 @@ test.skipIf(Option.isNone(maybeCompiled))(
     // The multi-call binary runs the command it is invoked as.
     const { output, exitCode } = await audit({ dir, launch: { cmd: [command, "cicd", "audit"], argv0: CLI_CMD_NAME } });
     expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
-    expect(output).toContain("Running the 1 of 2 test files that depend on a changed file:\n  src/a.test.ts");
+    expect(output).toContain("Running 1 of 2 test files:\n  src/a.test.ts: reaches src/a.ts › a (body changed)");
     expect(output).toContain("Ran 1 test across 1 file.");
   },
   60_000,

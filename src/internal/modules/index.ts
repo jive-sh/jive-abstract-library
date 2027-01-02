@@ -12,6 +12,7 @@ import type { IShellCompletion } from "./shell-completion/interface";
 import type { IPipelineHistory } from "./pipeline-history/interface";
 import type { ITestSelection } from "./test-selection/interface";
 import type { ISourceChecks } from "./source-checks/interface";
+import type { ISelectionPlan } from "./selection-plan/interface";
 
 export enum LibraryModules {
   OSPlatform = "OSPlatform",
@@ -27,6 +28,7 @@ export enum LibraryModules {
   PipelineHistory = "PipelineHistory",
   TestSelection = "TestSelection",
   SourceChecks = "SourceChecks",
+  SelectionPlan = "SelectionPlan",
 }
 
 export const libraryModules = interfaces<
@@ -45,5 +47,6 @@ export const libraryModules = interfaces<
     PipelineHistory: IPipelineHistory;
     TestSelection: ITestSelection;
     SourceChecks: ISourceChecks;
+    SelectionPlan: ISelectionPlan;
   }
 >(LibraryModules);

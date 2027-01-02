@@ -42,7 +42,7 @@ interface DependencyGraph {
 }
 
 /** Toolchain/preload packages and local preload files configured by `tsconfig.json` and `bunfig.toml`. */
-interface GlobalToolingConfig {
+export interface GlobalToolingConfig {
   readonly packages: ReadonlySet<string>;
   readonly localPreloadFiles: ReadonlySet<string>;
 }
@@ -112,7 +112,10 @@ export class TestSelectionImpl
       }
     }
 
-    const tooling = yield* this.readGlobalToolingConfig(rootDir);
+    const tooling = yield* pipe(
+      Effect.gen(() => readGlobalToolingConfig(rootDir)),
+      Effect.provideService(FileSystem.FileSystem, fs),
+    );
     const maybeChangedPreload = Arr.findFirst(dirtyFiles, (file) => tooling.localPreloadFiles.has(file));
     if (Option.isSome(maybeChangedPreload)) {
       return ChangeImpact.Everything({ reason: `bunfig.toml preload file ${maybeChangedPreload.value} changed` });
@@ -202,80 +205,6 @@ export class TestSelectionImpl
     return TestSelection.Affected({ testFiles: candidateFiles.filter((file) => affected.has(file)), total: candidateFiles.length });
   }
 
-  /**
-   * Discovers packages and local files that `tsconfig.json` (`extends`, `types`, `jsxImportSource`, `plugins`)
-   * or `bunfig.toml` (`preload`, `[test].preload`) inject globally without explicit file imports.
-   */
-  private *readGlobalToolingConfig(rootDir: string): EffectGen<GlobalToolingConfig, string> {
-    const fs = this.getDependency(FileSystem.FileSystem);
-    const packages = new Set<string>();
-    const localPreloadFiles = new Set<string>();
-
-    const tsconfigPath = resolve(rootDir, TSCONFIG_FILE);
-    for (const { specifier } of packageConfigsOf(tsconfigPath)) {
-      const maybePkg = barePackageName(specifier);
-      if (Option.isSome(maybePkg)) packages.add(maybePkg.value);
-    }
-
-    const maybeTsconfig = yield* readTsconfig(rootDir);
-    if (Option.isSome(maybeTsconfig)) {
-      const { options } = maybeTsconfig.value;
-      const maybeTypes = Option.fromUndefinedOr(options.types);
-      if (Option.isSome(maybeTypes)) {
-        for (const entry of maybeTypes.value) {
-          const maybeBare = barePackageName(entry);
-          if (Option.isSome(maybeBare)) {
-            packages.add(maybeBare.value);
-            if (!maybeBare.value.startsWith("@types/")) packages.add(`@types/${maybeBare.value}`);
-          }
-        }
-      }
-      const maybeJsxImportSource = Option.fromUndefinedOr(options.jsxImportSource);
-      if (Option.isSome(maybeJsxImportSource)) {
-        const maybePkg = barePackageName(maybeJsxImportSource.value);
-        if (Option.isSome(maybePkg)) packages.add(maybePkg.value);
-      }
-      const maybePlugins = Option.flatMap(Option.fromNullishOr(options["plugins"]), Schema.decodeUnknownOption(Schema.Array(TsconfigPlugin)));
-      if (Option.isSome(maybePlugins)) {
-        for (const plugin of maybePlugins.value) {
-          const maybePkg = barePackageName(plugin.name);
-          if (Option.isSome(maybePkg)) packages.add(maybePkg.value);
-        }
-      }
-    }
-
-    const bunfigPath = resolve(rootDir, BUNFIG_FILE);
-    const maybeBunfigText = yield* pipe(
-      ifPresent(fs.readFileString(bunfigPath)),
-      Effect.mapError((e) => `Cannot read ${BUNFIG_FILE}: ${e.message}`),
-    );
-    if (Option.isSome(maybeBunfigText)) {
-      const parsed = yield* Effect.result(Effect.try((): unknown => Bun.TOML.parse(maybeBunfigText.value)));
-      if (parsed._tag === "Success") {
-        const maybeDecoded = Schema.decodeUnknownOption(BunfigPreload)(parsed.success);
-        if (Option.isSome(maybeDecoded)) {
-          const preloadEntries = [
-            ...Option.match(maybeDecoded.value.preload, { onNone: () => [], onSome: Arr.ensure }),
-            ...Option.match(
-              Option.flatMap(maybeDecoded.value.test, ({ preload }) => preload),
-              { onNone: () => [], onSome: Arr.ensure },
-            ),
-          ];
-          for (const entry of preloadEntries) {
-            const maybePkg = barePackageName(entry);
-            if (Option.isSome(maybePkg)) {
-              packages.add(maybePkg.value);
-            } else {
-              localPreloadFiles.add(posix.normalize(entry));
-            }
-          }
-        }
-      }
-    }
-
-    return { packages, localPreloadFiles };
-  }
-
   private *readDependencyGraph(trackedFiles: ReadonlyArray<string>): EffectGen<DependencyGraph, string> {
     const fs = this.getDependency(FileSystem.FileSystem);
     const rootDir = yield* this.dependencies.OSPlatform.getCurrentDirectory();
@@ -363,6 +292,80 @@ export class TestSelectionImpl
     }
     return { dependents, packageImporters, unfollowableImports };
   }
+}
+
+/**
+ * Discovers packages and local files that `tsconfig.json` (`extends`, `types`, `jsxImportSource`, `plugins`)
+ * or `bunfig.toml` (`preload`, `[test].preload`) inject globally without explicit file imports.
+ */
+export function* readGlobalToolingConfig(rootDir: string): EffectGen<GlobalToolingConfig, string, FileSystem.FileSystem> {
+  const fs = yield* FileSystem.FileSystem;
+  const packages = new Set<string>();
+  const localPreloadFiles = new Set<string>();
+
+  const tsconfigPath = resolve(rootDir, TSCONFIG_FILE);
+  for (const { specifier } of packageConfigsOf(tsconfigPath)) {
+    const maybePkg = barePackageName(specifier);
+    if (Option.isSome(maybePkg)) packages.add(maybePkg.value);
+  }
+
+  const maybeTsconfig = yield* readTsconfig(rootDir);
+  if (Option.isSome(maybeTsconfig)) {
+    const { options } = maybeTsconfig.value;
+    const maybeTypes = Option.fromUndefinedOr(options.types);
+    if (Option.isSome(maybeTypes)) {
+      for (const entry of maybeTypes.value) {
+        const maybeBare = barePackageName(entry);
+        if (Option.isSome(maybeBare)) {
+          packages.add(maybeBare.value);
+          if (!maybeBare.value.startsWith("@types/")) packages.add(`@types/${maybeBare.value}`);
+        }
+      }
+    }
+    const maybeJsxImportSource = Option.fromUndefinedOr(options.jsxImportSource);
+    if (Option.isSome(maybeJsxImportSource)) {
+      const maybePkg = barePackageName(maybeJsxImportSource.value);
+      if (Option.isSome(maybePkg)) packages.add(maybePkg.value);
+    }
+    const maybePlugins = Option.flatMap(Option.fromNullishOr(options["plugins"]), Schema.decodeUnknownOption(Schema.Array(TsconfigPlugin)));
+    if (Option.isSome(maybePlugins)) {
+      for (const plugin of maybePlugins.value) {
+        const maybePkg = barePackageName(plugin.name);
+        if (Option.isSome(maybePkg)) packages.add(maybePkg.value);
+      }
+    }
+  }
+
+  const bunfigPath = resolve(rootDir, BUNFIG_FILE);
+  const maybeBunfigText = yield* pipe(
+    ifPresent(fs.readFileString(bunfigPath)),
+    Effect.mapError((e) => `Cannot read ${BUNFIG_FILE}: ${e.message}`),
+  );
+  if (Option.isSome(maybeBunfigText)) {
+    const parsed = yield* Effect.result(Effect.try((): unknown => Bun.TOML.parse(maybeBunfigText.value)));
+    if (parsed._tag === "Success") {
+      const maybeDecoded = Schema.decodeUnknownOption(BunfigPreload)(parsed.success);
+      if (Option.isSome(maybeDecoded)) {
+        const preloadEntries = [
+          ...Option.match(maybeDecoded.value.preload, { onNone: () => [], onSome: Arr.ensure }),
+          ...Option.match(
+            Option.flatMap(maybeDecoded.value.test, ({ preload }) => preload),
+            { onNone: () => [], onSome: Arr.ensure },
+          ),
+        ];
+        for (const entry of preloadEntries) {
+          const maybePkg = barePackageName(entry);
+          if (Option.isSome(maybePkg)) {
+            packages.add(maybePkg.value);
+          } else {
+            localPreloadFiles.add(posix.normalize(entry));
+          }
+        }
+      }
+    }
+  }
+
+  return { packages, localPreloadFiles };
 }
 
 /** A path with its links followed, where TypeScript's host can follow them. */

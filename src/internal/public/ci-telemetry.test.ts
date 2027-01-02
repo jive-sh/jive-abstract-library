@@ -1253,7 +1253,8 @@ describe("CI command telemetry subprocess integration", () => {
     expect(gcStderr).toBe("");
 
     const auditRun = Bun.spawn([process.execPath, script, "audit"], {
-      env: cleanCiBaseEnv(binDir, ciEnv),
+      cwd: dir,
+      env: cleanCiBaseEnv(binDir, { ...ciEnv, JIVE_AUDIT_FULL: "1" }),
       stdout: "pipe",
       stderr: "pipe",
     });

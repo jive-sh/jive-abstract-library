@@ -18,12 +18,14 @@ import type { SpawnProcessInput } from "../modules/os-platform/interface";
 import { PackageImpl } from "../modules/package/impl";
 import { GitHubActionsPipelineHistoryImpl } from "../modules/pipeline-history/impl";
 import { SourceChecksImpl } from "../modules/source-checks/impl";
+import { SelectionPlanImpl } from "../modules/selection-plan/impl";
 import { TestSelectionImpl } from "../modules/test-selection/impl";
 import { AuditBuildTargetMode, AuditPhaseTrigger, BaseAuditMode, resolveAuditContext, runAuditSuite } from "./audit";
 import { CI_STEP_TIMINGS_ENV } from "./ci-step-timing";
 import { listCopyablePaths } from "./copy";
 import { makePackageJsonSchema } from "./manifest";
 import { renderPackageSchema } from "./package-schema";
+import { EntryPoint, type SelectionPlan } from "./selection";
 import { AUDIT_BASE_ENV, AUDIT_FULL_ENV } from "./test-selection";
 
 setDefaultTimeout(60_000);
@@ -160,6 +162,7 @@ function makeLayerForDir(dir: string) {
 
   return pipe(
     SourceChecksImpl.Layer,
+    Layer.provideMerge(SelectionPlanImpl.Layer),
     Layer.provideMerge(TestSelectionImpl.Layer),
     Layer.provideMerge(GitHubActionsPipelineHistoryImpl.Layer),
     Layer.provideMerge(BuilderImpl.Layer),
@@ -180,7 +183,7 @@ describe("local git affected-test selection and full fallback", () => {
     const { exitCode, output } = await runLocalAudit({ dir, extraArgs: [], envOverrides: {} });
     expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
     expect(output).toContain(`1 file(s) changed locally since ${baseCommit} (origin/main):\n  src/a.ts`);
-    expect(output).toContain("Running the 1 of 2 test files that depend on a changed file:\n  src/a.test.ts");
+    expect(output).toContain("Running 1 of 2 test files:\n  src/a.test.ts: reaches src/a.ts › a (body changed)");
     expect(output).toContain("Skipped 1 unaffected test file(s): src/b.test.ts");
     expect(output).toContain("Ran 1 test across 1 file.");
   });
@@ -194,7 +197,7 @@ describe("local git affected-test selection and full fallback", () => {
 
     const { exitCode, output } = await runLocalAudit({ dir, extraArgs: [], envOverrides: {} });
     expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
-    expect(output).toContain("Running the 1 of 3 test files that depend on a changed file:\n  src/new.test.ts");
+    expect(output).toContain("Running 1 of 3 test files:\n  src/new.test.ts: unit changed");
     expect(output).toContain("Skipped 2 unaffected test file(s): src/a.test.ts, src/b.test.ts");
     expect(output).toContain("Ran 1 test across 1 file.");
   });
@@ -394,5 +397,158 @@ describe("extensible audit context, lint extensions, phases, and scratch lifecyc
     expect(context.isFullAudit).toBe(true);
     expect(context.maybeAffectedFiles).toEqual(Option.none());
     expect(context.maybeFullAuditReason).toEqual(Option.some("global audit input custom.config.json changed"));
+    expect(context.selection.digest).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  test("active audit runs only the test of the changed function when two independent functions share a file, and skips tests and tsc on version-only bump", async () => {
+    const { dir } = await makeLocalGitPackage({ withOriginMain: true });
+    writeFileSync(join(dir, "src", "shared.ts"), 'export function alpha(): string {\n  return "a1";\n}\nexport function beta(): string {\n  return "b1";\n}\n');
+    writeFileSync(
+      join(dir, "src", "alpha.test.ts"),
+      'import { expect, test } from "bun:test";\nimport { alpha } from "./shared";\n\ntest("alpha", () => {\n  expect(alpha()).toBe("a2");\n});\n',
+    );
+    writeFileSync(
+      join(dir, "src", "beta.test.ts"),
+      'import { expect, test } from "bun:test";\nimport { beta } from "./shared";\n\ntest("beta", () => {\n  expect(beta()).toBe("b1");\n});\n',
+    );
+    await writeFreshSchema(dir);
+    git({ cwd: dir, args: ["add", "."] });
+    git({ cwd: dir, args: ["commit", "--quiet", "-m", "add shared functions"] });
+    const head = git({ cwd: dir, args: ["rev-parse", "HEAD"] });
+    git({ cwd: dir, args: ["update-ref", "refs/remotes/origin/main", head] });
+
+    // Edit only `alpha` in src/shared.ts: active selection runs only src/alpha.test.ts and skips src/beta.test.ts.
+    writeFileSync(join(dir, "src", "shared.ts"), 'export function alpha(): string {\n  return "a2";\n}\nexport function beta(): string {\n  return "b1";\n}\n');
+    const active = await runLocalAudit({ dir, extraArgs: [], envOverrides: {} });
+    expect({ exitCode: active.exitCode, output: active.output }).toMatchObject({ exitCode: 0 });
+    expect(active.output).toContain("Running 1 of 4 test files:\n  src/alpha.test.ts: reaches src/shared.ts › alpha (body changed)");
+    expect(active.output).toContain("Skipped 3 unaffected test file(s): src/a.test.ts, src/b.test.ts, src/beta.test.ts");
+    expect(active.output).toContain("Ran 1 test across 1 file.");
+
+    // Commit and test version-only bump: skips both tests and tsc.
+    git({ cwd: dir, args: ["commit", "--quiet", "-am", "update alpha"] });
+    const vBase = git({ cwd: dir, args: ["rev-parse", "HEAD"] });
+    git({ cwd: dir, args: ["update-ref", "refs/remotes/origin/main", vBase] });
+    writeFileSync(join(dir, "package.json"), jsonFileText({ ...BASE_MANIFEST, version: "1.0.1" }));
+    const versionOnly = await runLocalAudit({ dir, extraArgs: [], envOverrides: {} });
+    expect({ exitCode: versionOnly.exitCode, output: versionOnly.output }).toMatchObject({ exitCode: 0 });
+    expect(versionOnly.output).toContain("package.json changed only metadata field(s): version — 0 files marked dirty");
+    expect(versionOnly.output).toContain("None of the 4 test files depends on a changed file, so no test runs");
+    expect(versionOnly.output).toContain(`Skipping type-check: no TypeScript, JavaScript, config, or dependency inputs changed since ${vBase}`);
+    expect(versionOnly.output).not.toContain("Ran ");
+  });
+
+  test("missing registered entry point fails the audit with a clear message", async () => {
+    const { dir } = await makeLocalGitPackage({ withOriginMain: true });
+    writeFileSync(join(dir, "src", "a.ts"), 'import type { Alpha } from "./types";\nexport const a: Alpha = { count: 9 };\n');
+
+    const runWithMissingExport = (forceFullAudit: boolean) =>
+      Effect.runPromise(
+        pipe(
+          runAuditSuite({
+            maybeManifest: Option.none(),
+            globalInputMatchers: [],
+            lintExtensions: [],
+            phases: [],
+            buildTargetMode: AuditBuildTargetMode.LibraryDefault(),
+            baseAuditMode: BaseAuditMode.InProcess(),
+            forceFullAudit,
+            registerUnits: (_trackedFiles) =>
+              Effect.succeed({
+                targets: [{ id: "base", moduleSuffixes: [] }],
+                units: [
+                  {
+                    id: "e2e/a.e2e.ts",
+                    target: "base",
+                    entryPoints: [EntryPoint.Export({ file: "src/a.ts", name: "Missing" })],
+                    extraDependencies: [],
+                  },
+                ],
+              }),
+          }),
+          Effect.provide(makeLayerForDir(dir)),
+          Effect.result,
+        ),
+      );
+
+    expect(await runWithMissingExport(false)).toEqual(Result.fail("unit e2e/a.e2e.ts: src/a.ts has no export Missing"));
+    expect(await runWithMissingExport(true)).toEqual(Result.fail("unit e2e/a.e2e.ts: src/a.ts has no export Missing"));
+  });
+
+  test("AuditBuildTargetMode.Custom receives { target, context } with context.selection for registered targets", async () => {
+    const { dir } = await makeLocalGitPackage({ withOriginMain: true });
+    writeFileSync(join(dir, "src", "x.ts"), 'export const label = (): string => "base";\n');
+    writeFileSync(join(dir, "src", "x.web.ts"), 'export const label = (): string => "web-v1";\n');
+    writeFileSync(join(dir, "src", "x.android.ts"), 'export const label = (): string => "android-v1";\n');
+    writeFileSync(join(dir, "src", "app.ts"), 'import { label } from "./x";\nexport function Screen(): string {\n  return label();\n}\n');
+    await writeFreshSchema(dir);
+    git({ cwd: dir, args: ["add", "."] });
+    git({ cwd: dir, args: ["commit", "--quiet", "-m", "add platform files"] });
+    const head = git({ cwd: dir, args: ["rev-parse", "HEAD"] });
+    git({ cwd: dir, args: ["update-ref", "refs/remotes/origin/main", head] });
+
+    // Edit only src/x.web.ts: web target unit runs, android-1 target unit is skipped.
+    writeFileSync(join(dir, "src", "x.web.ts"), 'export const label = (): string => "web-v2";\n');
+
+    let maybeObserved = Option.none<{ readonly target: string; readonly selection: SelectionPlan }>();
+    const maybePreviousTarget = Option.fromUndefinedOr(process.env[BUILD_TARGET_ENV_VAR_NAME]);
+    process.env[BUILD_TARGET_ENV_VAR_NAME] = "android-1";
+    try {
+      const outcome = await Effect.runPromise(
+        pipe(
+          runAuditSuite({
+            maybeManifest: Option.none(),
+            globalInputMatchers: [],
+            lintExtensions: [],
+            phases: [],
+            buildTargetMode: AuditBuildTargetMode.Custom({
+              handle: ({ target, context }) =>
+                Effect.sync(() => {
+                  maybeObserved = Option.some({ target, selection: context.selection });
+                  return "handled" as const;
+                }),
+            }),
+            baseAuditMode: BaseAuditMode.InProcess(),
+            forceFullAudit: false,
+            registerUnits: (_trackedFiles) =>
+              Effect.succeed({
+                targets: [
+                  { id: "web", moduleSuffixes: [".web", ""] },
+                  { id: "android-1", moduleSuffixes: [".android", ".native", ""] },
+                ],
+                units: [
+                  { id: "e2e/web.e2e.ts", target: "web", entryPoints: [EntryPoint.Export({ file: "src/app.ts", name: "Screen" })], extraDependencies: [] },
+                  {
+                    id: "e2e/android.yaml",
+                    target: "android-1",
+                    entryPoints: [EntryPoint.Export({ file: "src/app.ts", name: "Screen" })],
+                    extraDependencies: [],
+                  },
+                ],
+              }),
+          }),
+          Effect.provide(makeLayerForDir(dir)),
+          Effect.result,
+        ),
+      );
+      expect(Result.isSuccess(outcome)).toBe(true);
+    } finally {
+      if (Option.isSome(maybePreviousTarget)) {
+        process.env[BUILD_TARGET_ENV_VAR_NAME] = maybePreviousTarget.value;
+      } else {
+        delete process.env[BUILD_TARGET_ENV_VAR_NAME];
+      }
+    }
+
+    expect(Option.isSome(maybeObserved)).toBe(true);
+    const observed = Option.getOrThrow(maybeObserved);
+    expect(observed.target).toBe("android-1");
+    expect(observed.selection.digest).toMatch(/^[0-9a-f]{64}$/);
+    const runsIn = (id: string) =>
+      observed.selection.targets
+        .filter(({ target }) => target.id === id)
+        .flatMap(({ decisions }) => decisions.flatMap((decision) => (decision._tag === "Run" ? [decision.unit.id] : [])));
+    expect(runsIn("web")).toEqual(["e2e/web.e2e.ts"]);
+    expect(runsIn("android-1")).toEqual([]);
   });
 });

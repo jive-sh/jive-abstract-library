@@ -757,7 +757,8 @@ install (`defineBuildCommand`, `DefineBuildCommandInput`, `FinishBaseInput`), th
 `AuditBuildTargetMode`, `BaseAuditMode`, `verifyPlatformArtifact`), shared plan schemas (`RunsOn`, `PlanOrdering`,
 `BuildPlanTask`, `BuildPlan`, `UnifiedDeployPlanTask`, `UnifiedDeployPlan`, and legacy `DeployPlan`),
 `makeJivePackageJsonSchema` (the fields every Jive package has, plus the abstract's own block, including exact
-`"$schema": "./package.schema.json"` validation), manifest & editor schema helpers (`renderPackageSchema`,
+`"$schema": "./package.schema.json"` validation and the ban on hand-written build-generated `files`, `exports`, and
+`repository` fields), manifest & editor schema helpers (`renderPackageSchema`,
 `writePackageSchema`, `verifyPackageSchema`, `buildPackageManifest`, `auditPackageManifest`, `loadPackageJson`,
 `loadPackageJsonIn`, `PACKAGE_SCHEMA_FILE`, `PACKAGE_SCHEMA_REF`, `DELEGATED_AUDIT_ENV`, `isPlatformTarget`),
 `OSPlatform` (running processes, and reading the environment and the machine), `Git`, `PipelineHistory`, `TestSelector`,

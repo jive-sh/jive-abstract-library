@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeJivePackageJsonSchema, PackageJsonSchema } from "./manifest";
-import { loadPackageJson } from "./package-json";
+import { loadPackageJson, loadPackageJsonIn } from "./package-json";
 
 const OtherAbstractSchema = makeJivePackageJsonSchema({
   "other-abstract": Schema.Struct({ project: Schema.NonEmptyString }),
@@ -153,4 +153,100 @@ test("a legacy package without jive:cicd:build:plan still requires jive.cicd and
   };
   const missingCicdResult = await loadFrom(JSON.stringify(legacyWithoutCicd));
   expect(Result.isFailure(missingCicdResult) && missingCicdResult.failure).toContain("jive.cicd is required");
+});
+
+const CloudflareBackendSchema = makeJivePackageJsonSchema({
+  cloudflare: Schema.OptionFromOptionalKey(
+    Schema.Struct({
+      organization: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
+      stage: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
+    }),
+  ),
+});
+
+const MinimalCustomSchema = Schema.Struct({
+  name: Schema.NonEmptyString,
+  version: Schema.NonEmptyString,
+});
+
+const cloudflareManifest = {
+  $schema: "./package.schema.json",
+  name: "@example/edge-backend",
+  version: "0.1.0",
+  license: "MIT",
+  private: true,
+  scripts: {
+    "jive:cicd:build:plan": "jive-backend-cloudflare cicd build-plan",
+    "jive:cicd:build": "jive-backend-cloudflare cicd build",
+    "jive:cicd:audit": "jive-backend-cloudflare cicd audit",
+    "jive:cicd:deploy:plan": "jive-backend-cloudflare cicd deploy-plan",
+    "jive:cicd:upload-artifacts": "jive-backend-cloudflare cicd upload-artifacts",
+    "jive:cicd:deploy": "jive-backend-cloudflare cicd deploy",
+  },
+  jive: {
+    cloudflare: {
+      organization: "example",
+      stage: "prod",
+    },
+  },
+};
+
+async function expectRejectedGeneratedField<A, I>(input: {
+  readonly schema: Schema.Codec<A, I, never, never>;
+  readonly body: object;
+  readonly field: string;
+}): Promise<void> {
+  const rootDir = mkdtempSync(join(scratch, "package-"));
+  writeFileSync(join(rootDir, "package.json"), JSON.stringify(input.body));
+  const result = await Effect.runPromise(Effect.result(loadPackageJsonIn({ rootDir, schema: input.schema }).pipe(Effect.provide(BunFileSystem.layer))));
+  expect(Result.isFailure(result)).toBe(true);
+  const message = Option.getOrThrow(Result.getFailure(result));
+  expect(message).toContain(`package.json must not set "${input.field}"`);
+}
+
+test.each([
+  { field: "files", value: ["dist"] },
+  { field: "exports", value: { ".": "./dist/index.js" } },
+  { field: "repository", value: "https://github.com/example/repo" },
+])("loadPackageJsonIn rejects hand-written $field across library, helper, Cloudflare, and custom schemas", async ({ field, value }) => {
+  const libraryManifest = {
+    ...manifest,
+    jive: { cicd: manifest.jive.cicd, library: { copy: [] } },
+    [field]: value,
+  };
+  await expectRejectedGeneratedField({ schema: PackageJsonSchema, body: libraryManifest, field });
+  await expectRejectedGeneratedField({ schema: OtherAbstractSchema, body: { ...manifest, [field]: value }, field });
+  await expectRejectedGeneratedField({ schema: CloudflareBackendSchema, body: { ...cloudflareManifest, [field]: value }, field });
+  await expectRejectedGeneratedField({ schema: MinimalCustomSchema, body: { name: "@example/custom", version: "0.1.0", [field]: value }, field });
+});
+
+test("loadPackageJsonIn reports all hand-written generated fields alongside other schema errors", async () => {
+  const { $schema: _omit, ...missingSchema } = cloudflareManifest;
+  const broken = {
+    ...missingSchema,
+    files: ["dist"],
+    exports: { ".": "./dist/index.js" },
+    repository: { type: "git", url: "git+https://github.com/example/repo.git" },
+  };
+  const result = await loadWith(CloudflareBackendSchema, JSON.stringify(broken));
+  expect(Result.isFailure(result)).toBe(true);
+  const message = Option.getOrThrow(Result.getFailure(result));
+  expect(message).toContain('package.json must not set "files"');
+  expect(message).toContain('package.json must not set "exports"');
+  expect(message).toContain('package.json must not set "repository"');
+  expect(message).toContain("$schema");
+});
+
+test("loadPackageJsonIn accepts clean manifests carrying unrelated supported npm metadata", async () => {
+  const npmMetadata = {
+    description: "Edge worker backend",
+    keywords: ["cloudflare", "workers"],
+    homepage: "https://example.com/edge",
+    bugs: { url: "https://github.com/example/edge/issues" },
+    author: "Example Team",
+    engines: { bun: ">=1.5.0" },
+    publishConfig: { access: "public" },
+  };
+  const result = await loadWith(CloudflareBackendSchema, JSON.stringify({ ...cloudflareManifest, ...npmMetadata }));
+  expect(Result.isSuccess(result)).toBe(true);
 });

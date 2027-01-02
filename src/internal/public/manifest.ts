@@ -224,11 +224,12 @@ function jivePackageJsonFields<const AbstractFields extends Schema.Struct.Fields
     peerDependenciesMeta: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.Record(Schema.String, Schema.Unknown))),
     publishConfig: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.Unknown)),
     jive: Schema.Struct({ cicd: Schema.OptionFromOptionalKey(CicdSchema), ...abstractFields }),
+    ...generatedFields,
   };
 }
 
 function packageJsonFields(library: typeof LibrarySchema) {
-  return { ...jivePackageJsonFields({ library }), ...generatedFields };
+  return jivePackageJsonFields({ library });
 }
 
 function hasDecodedCicd(jive: Readonly<Record<string, unknown>>): boolean {
@@ -245,8 +246,9 @@ function withCicdPlanCheck<S extends Schema.Top>(schema: S, hasBuildPlan: (value
 
 /**
  * The package.json schema for a package extending another abstract: the fields every Jive package has
- * (the required hooks, optional transitional `jive.cicd`, the usual npm fields), plus that abstract's own blocks under
- * `jive`, e.g. `makeJivePackageJsonSchema({ "backend-convex": BackendConvexSchema })`. Unknown top-level
+ * (the required hooks, optional transitional `jive.cicd`, the usual npm fields, and the ban on
+ * build-generated `files`, `exports`, and `repository`), plus that abstract's own blocks under
+ * `jive`, e.g. `makeJivePackageJsonSchema({ "backend-convex": BackendConvexSchema })`. Other unknown top-level
  * keys are left to the decoder's `onExcessProperty` setting.
  */
 export function makeJivePackageJsonSchema<const AbstractFields extends Schema.Struct.Fields>(abstractFields: AbstractFields) {

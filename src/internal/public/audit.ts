@@ -38,6 +38,7 @@ import { withCiStepTiming } from "./ci-step-timing";
 import type { CliError } from "./cli/run";
 import { command, flag, type BooleanFlag, type Command } from "./cli/tree";
 import { runLibraryHookWithEnv } from "./library-hook";
+import { refuseGeneratedPackageJsonFieldsIn } from "./package-json";
 import { auditPackageManifest, type PackageJsonSchemaSource, type PackageManifestValidator } from "./package-schema";
 import { AUDIT_BASE_ENV, AUDIT_FULL_ENV, ChangedFiles, findChangedFiles, isFullAuditRequested } from "./test-selection";
 
@@ -787,8 +788,9 @@ export function runAuditSuite<A, I, R = never>(input: RunAuditInput<A, I, R>): E
       globalInputMatchers: input.globalInputMatchers,
     });
     const sourceChecks = yield* libraryModules.SourceChecks;
-    const manifestChecks: ReadonlyArray<Effect.Effect<void, string, AuditCoreModules | R>> =
-      isDelegatedAudit || Option.isNone(input.maybeManifest)
+    const manifestChecks: ReadonlyArray<Effect.Effect<void, string, AuditCoreModules | R>> = isDelegatedAudit
+      ? [withCiStepTiming("audit:manifest-generated-fields", refuseGeneratedPackageJsonFieldsIn(state.context.rootDir))]
+      : Option.isNone(input.maybeManifest)
         ? []
         : (() => {
             const manifestConfig = input.maybeManifest.value;

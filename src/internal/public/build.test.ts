@@ -377,3 +377,92 @@ test("a failing finishBase fails an abstract's build with nothing installed, and
   expect(readFileSync(join(build.dir, PACKAGE_SCHEMA_FILE), "utf8")).toContain('"greeting"');
   expect(await auditFixtureManifest(build.dir)).toEqual(Option.none());
 }, 120_000);
+
+const GeneratedBaseManifest = Schema.fromJsonString(
+  Schema.Struct({
+    files: Schema.Array(Schema.String),
+    exports: Schema.Record(Schema.String, Schema.Unknown),
+    repository: Schema.Struct({ type: Schema.Literal("git"), url: Schema.NonEmptyString }),
+  }),
+);
+
+test("a clean consumer package with unrelated npm metadata builds and generates files, exports, and repository", async () => {
+  const dir = writeFixturePackage();
+  writeFileSync(
+    join(dir, "package.json"),
+    jsonFileText({
+      $schema: `./${PACKAGE_SCHEMA_FILE}`,
+      name: FIXTURE_NAME,
+      private: true,
+      version: "1.0.0",
+      license: "MIT",
+      description: "Clean fixture package",
+      keywords: ["fixture", "jive"],
+      homepage: "https://example.com/fixture",
+      bugs: { url: "https://github.com/acme/fixture/issues" },
+      author: "Acme Contributors",
+      engines: { bun: ">=1.5.0" },
+      scripts: Object.fromEntries(REQUIRED_SCRIPTS.map((script) => [script, "exit 1"])),
+      jive: { library: { copy: ["extras"] }, fixture: { greeting: "hello" } },
+    }),
+  );
+  const gitInit = Bun.spawnSync(["git", "init", "--quiet"], { cwd: dir });
+  expect(gitInit.exitCode).toBe(0);
+  const gitRemote = Bun.spawnSync(["git", "remote", "add", "origin", "https://github.com/acme/fixture.git"], { cwd: dir });
+  expect(gitRemote.exitCode).toBe(0);
+
+  const built = await runInPackage({ dir, cmd: ["bun", FIXTURE_CLI, "cicd", "build"] });
+  expect({ exitCode: built.exitCode, output: built.output }).toMatchObject({ exitCode: 0 });
+  const generated = Schema.decodeUnknownSync(GeneratedBaseManifest)(readFileSync(join(dir, "dist", "base", "package.json"), "utf8"));
+  expect(generated.files).toContain("extras");
+  expect(generated.exports["./extras/*"]).toBe("./extras/*");
+  expect(generated.repository).toEqual({ type: "git", url: "git+https://github.com/acme/fixture.git" });
+  expect(await auditFixtureManifest(dir)).toEqual(Option.none());
+}, 120_000);
+
+test.each([
+  { field: "files", value: ["dist"] },
+  { field: "exports", value: { ".": "./dist/index.js" } },
+  { field: "repository", value: { type: "git", url: "git+https://github.com/acme/fixture.git" } },
+])(
+  "both direct library and helper-based builds reject hand-written $field in source package.json",
+  async ({ field, value }) => {
+    const dir = writeFixturePackage();
+    writeFileSync(
+      join(dir, "package.json"),
+      jsonFileText({
+        $schema: `./${PACKAGE_SCHEMA_FILE}`,
+        name: FIXTURE_NAME,
+        private: true,
+        version: "1.0.0",
+        license: "MIT",
+        scripts: Object.fromEntries(REQUIRED_SCRIPTS.map((script) => [script, "exit 1"])),
+        [field]: value,
+        jive: { library: { copy: ["extras"] }, fixture: { greeting: "hello" } },
+      }),
+    );
+
+    const fixtureBuild = await runInPackage({ dir, cmd: ["bun", FIXTURE_CLI, "cicd", "build"] });
+    expect({ exitCode: fixtureBuild.exitCode, output: fixtureBuild.output }).toMatchObject({ exitCode: 1 });
+    expect(fixtureBuild.output).toContain(`package.json must not set "${field}"`);
+
+    const libraryDir = mkdtempSync(join(fixtures, "library-"));
+    writeFileSync(
+      join(libraryDir, "package.json"),
+      jsonFileText({
+        $schema: `./${PACKAGE_SCHEMA_FILE}`,
+        name: "direct-library-fixture",
+        private: true,
+        version: "1.0.0",
+        license: "MIT",
+        scripts: Object.fromEntries(REQUIRED_SCRIPTS.map((script) => [script, "exit 1"])),
+        [field]: value,
+        jive: { library: { copy: [] } },
+      }),
+    );
+    const directBuild = await runInPackage({ dir: libraryDir, cmd: ["bun", LIBRARY_CLI, "cicd", "build"] });
+    expect({ exitCode: directBuild.exitCode, output: directBuild.output }).toMatchObject({ exitCode: 1 });
+    expect(directBuild.output).toContain(`package.json must not set "${field}"`);
+  },
+  120_000,
+);

@@ -232,11 +232,7 @@ describe("publish", () => {
    * Publishes with npm exiting `exitCode` after `meanwhile` is given the config file's path; returns the outcome, what was
    * logged, npm's arguments, and the config file they name, as npm saw it.
    */
-  async function publish(
-    exitCode: number,
-    meanwhile: (configPath: string) => void = () => {},
-    maybeRegistry: Option.Option<string> = Option.none(),
-  ) {
+  async function publish(exitCode: number, meanwhile: (configPath: string) => void = () => {}, maybeRegistry: Option.Option<string> = Option.none()) {
     const { logs, layer } = capturedLogs();
     const argv: Array<string> = [];
     const configs: Array<{ readonly path: string; readonly text: string }> = [];
@@ -351,7 +347,9 @@ describe("publish", () => {
           effunct(function* () {
             return yield* use(yield* libraryModules.Npm);
           })(),
-          Effect.provide(pipe(NpmImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer), Layer.provideMerge(FetchHttpClient.layer))),
+          Effect.provide(
+            pipe(NpmImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer), Layer.provideMerge(FetchHttpClient.layer)),
+          ),
           Effect.provide(layer),
           Effect.result,
         ),
@@ -402,9 +400,7 @@ describe("publish", () => {
       expect(integrity.result).toEqual(Result.succeed(Option.some(tarball.integrity)));
 
       const availability = await runWithStandIn((npm) => npm.availability({ spec: `${pkgName}@${pkgVersion}`, registry: Option.some(standIn.url) }));
-      expect(availability.result).toEqual(
-        Result.succeed(Availability.Downloadable({ tarballUrl: `${standIn.url}${pkgName}/-/${pkgName}-${pkgVersion}.tgz` })),
-      );
+      expect(availability.result).toEqual(Result.succeed(Availability.Downloadable({ tarballUrl: `${standIn.url}${pkgName}/-/${pkgName}-${pkgVersion}.tgz` })));
     } finally {
       await standIn.stop();
     }

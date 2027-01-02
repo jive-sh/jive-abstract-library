@@ -272,10 +272,7 @@ export function startStandInRegistry(input: { readonly token: string } = { token
  * `OSPlatform` layer backed by the real host `OSPlatformImpl` that routes `bunx npm@^11.5.1` to the pre-installed
  * `npm` binary so real `NpmImpl` + `DeployerImpl` tests never reach the real npm registry even to resolve `bunx`.
  */
-export function hostNpmPlatformLayer(input: {
-  readonly cwd: string;
-  readonly env: Readonly<Record<string, string>>;
-}): Layer.Layer<LibraryModules.OSPlatform> {
+export function hostNpmPlatformLayer(input: { readonly cwd: string; readonly env: Readonly<Record<string, string>> }): Layer.Layer<LibraryModules.OSPlatform> {
   const host = new OSPlatformImpl();
   const isWindows = process.platform === "win32";
   return OSPlatformImpl.mockLayer({

@@ -65,10 +65,15 @@ const baseEnv = pipe(
   Rec.remove(EXPECTED_PUBLISH_REGISTRY_ENV),
 );
 
-function run(input: { readonly cmd: ReadonlyArray<string>; readonly cwd: string; readonly env: Readonly<Record<string, string>> }) {
-  const { exitCode, stdout, stderr } = Bun.spawnSync({ ...input, cmd: [...input.cmd] });
-  assert.equal(exitCode, 0, `${input.cmd.join(" ")} in ${input.cwd}\n${stdout.toString()}\n${stderr.toString()}`);
-  return stdout.toString().trim();
+async function runAsync(input: {
+  readonly cmd: ReadonlyArray<string>;
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string>>;
+}): Promise<string> {
+  const proc = Bun.spawn([...input.cmd], { cwd: input.cwd, env: input.env, stdout: "pipe", stderr: "pipe" });
+  const [exitCode, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+  assert.equal(exitCode, 0, `${input.cmd.join(" ")} in ${input.cwd}\n${stdout}\n${stderr}`);
+  return stdout.trim();
 }
 
 const ENV_GUARD_KEYS = [EXPECTED_PUBLISH_REGISTRY_ENV, "NPM_TOKEN", "npm_config_registry", "NPM_CONFIG_REGISTRY"] as const;
@@ -221,11 +226,13 @@ const buildAndPublish = (standIn: StandInRegistry) =>
     );
 
     // Confirm npm's own resolved registry matches the stand-in test registry before the first write.
-    const npmResolvedRegistry = run({
-      cmd: [...npmCmd, "config", "get", "registry", "--registry", standIn.url],
-      cwd: sourceDir,
-      env: { ...baseEnv, npm_config_registry: standIn.url, npm_config_update_notifier: "false" },
-    });
+    const npmResolvedRegistry = yield* Effect.promise(() =>
+      runAsync({
+        cmd: [...npmCmd, "config", "get", "registry", "--registry", standIn.url],
+        cwd: sourceDir,
+        env: { ...baseEnv, npm_config_registry: standIn.url, npm_config_update_notifier: "false" },
+      }),
+    );
     const verifiedNpmRegistry = yield* verifyStandInRegistryDestination({
       expectedRegistry: standIn.url,
       maybeResolvedRegistry: Option.some(npmResolvedRegistry),
@@ -315,11 +322,15 @@ interface InstallerOutcome {
   readonly daemonId: string;
 }
 
-function checkInstall(input: { readonly manager: "npm" | "bun"; readonly standIn: StandInRegistry }): InstallerOutcome {
+async function checkInstall(input: { readonly manager: "npm" | "bun"; readonly standIn: StandInRegistry }): Promise<InstallerOutcome> {
   const { manager, standIn } = input;
   assert.equal(existsSync(sourceDir), false, `Source checkout ${sourceDir} must not be reachable during ${manager} install`);
   if (!isWindows && Option.isSome(maybeIsolateCheckout)) {
-    assert.equal(existsSync(maybeIsolateCheckout.value), false, `Repository checkout ${maybeIsolateCheckout.value} must be out of reach during ${manager} install`);
+    assert.equal(
+      existsSync(maybeIsolateCheckout.value),
+      false,
+      `Repository checkout ${maybeIsolateCheckout.value} must be out of reach during ${manager} install`,
+    );
   }
 
   const downloadsBefore = standIn.tarballDownloads.length;
@@ -348,7 +359,7 @@ function checkInstall(input: { readonly manager: "npm" | "bun"; readonly standIn
   }
   const cmd =
     manager === "npm" ? [...npmCmd, "install", "--no-audit", "--no-fund", "--registry", standIn.url] : [process.execPath, "install", "--linker=hoisted"];
-  run({ cmd, cwd, env });
+  await runAsync({ cmd, cwd, env });
 
   // Prove the consumer downloaded both the base tarball and the platform binary tarball from the stand-in test registry.
   const fetched = standIn.tarballDownloads.slice(downloadsBefore).filter((entry) => entry.method === "GET" && entry.status === 200);
@@ -374,7 +385,11 @@ function checkInstall(input: { readonly manager: "npm" | "bun"; readonly standIn
     return { dev, ino };
   };
   assert.deepEqual(identity(workingDirectory), identity(cwd), `${workingDirectory} must identify ${cwd}`);
-  assert.deepEqual(identity(packageDir), identity(join(modules, PACKAGE_NAME)), `Expected the installed copy of ${PACKAGE_NAME} in ${modules}, got ${packageDir}`);
+  assert.deepEqual(
+    identity(packageDir),
+    identity(join(modules, PACKAGE_NAME)),
+    `Expected the installed copy of ${PACKAGE_NAME} in ${modules}, got ${packageDir}`,
+  );
 
   const digest = createHash("sha256").update(packageDir).digest("hex").slice(0, 10);
   const id = `jive-daemon._.${PACKAGE_NAME}.watcher.${digest}`;
@@ -454,11 +469,11 @@ function checkInstall(input: { readonly manager: "npm" | "bun"; readonly standIn
   const contents = read(unit);
   for (const value of [executable, workingDirectory, logPath]) assert.ok(contents.includes(value), `${unit} lacks ${value}`);
   for (const phase of ["install", "rerun"]) {
-    if (phase === "rerun") run({ cmd: ["node", "./postinstall.cjs"], cwd: packageDir, env });
+    if (phase === "rerun") await runAsync({ cmd: ["node", "./postinstall.cjs"], cwd: packageDir, env });
     for (const { command } of source) {
       const launcher = join("node_modules", ".bin", command);
       const invoke = isWindows ? ["cmd.exe", "/d", "/c", launcher] : [resolve(cwd, launcher)];
-      assert.equal(run({ cmd: [...invoke, "one", "two"], cwd, env }), `${command} one,two`);
+      assert.equal(await runAsync({ cmd: [...invoke, "one", "two"], cwd, env }), `${command} one,two`);
     }
     const calls = callsIn(home);
     assert.deepEqual(
@@ -492,7 +507,7 @@ const program = Effect.acquireUseRelease(
       const runConsumers = Effect.gen(function* () {
         const outcomes: Array<InstallerOutcome> = [];
         for (const manager of ["npm", "bun"] as const) {
-          const outcome = checkInstall({ manager, standIn });
+          const outcome = yield* Effect.promise(() => checkInstall({ manager, standIn }));
           outcomes.push(outcome);
           yield* Effect.log(
             `PASS package=${outcome.packageName} version=${outcome.version} platform=${outcome.platform} installer=${outcome.installer} registry=${standIn.url} checkoutIsolated=true daemon=${outcome.daemonId}: widget, watcher and complete registration verified before and after postinstall rerun`,

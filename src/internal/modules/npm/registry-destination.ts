@@ -94,9 +94,7 @@ export function verifyStandInRegistryDestination(input: VerifyStandInRegistryInp
   const resolved = maybeNormalizedResolved.value;
 
   if (resolved !== expected) {
-    return Effect.fail(
-      `Refusing to write: resolved registry destination ${resolved} from ${input.source} does not match stand-in test registry ${expected}`,
-    );
+    return Effect.fail(`Refusing to write: resolved registry destination ${resolved} from ${input.source} does not match stand-in test registry ${expected}`);
   }
 
   return Effect.succeed(resolved);

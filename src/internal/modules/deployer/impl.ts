@@ -10,12 +10,7 @@ import { withCiStepTiming } from "../../public/ci-step-timing";
 import { libraryModules } from "../index";
 import { BASE_PACKAGE_DIR, PLATFORMS, findPlatformById } from "../builder/interface";
 import type { PackedTarball } from "../npm/interface";
-import {
-  EXPECTED_PUBLISH_REGISTRY_ENV,
-  configuredNpmRegistry,
-  resolvePublishDestination,
-  verifyStandInRegistryDestination,
-} from "../npm/registry-destination";
+import { EXPECTED_PUBLISH_REGISTRY_ENV, configuredNpmRegistry, resolvePublishDestination, verifyStandInRegistryDestination } from "../npm/registry-destination";
 import { environmentVariable } from "../os-platform/environment";
 import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";
 import type { DeployInput, IDeployer, PlanInput } from "./interface";

@@ -1,7 +1,7 @@
 import { Effect, HashMap, Option } from "effect";
 import type { EffectGen } from "effective-modules";
 import type { Node } from "typescript7/ast";
-import type { Symbol as TypeSymbol, Type, TypeFlags } from "typescript7/async";
+import type { Checker, Symbol as TypeSymbol, Type, TypeFlags } from "typescript7/async";
 import { type CheckedFile, ask } from "./type-checker";
 
 /** What a rule finds at one place. */
@@ -14,6 +14,10 @@ export interface Finding {
   readonly lineText: string;
   readonly message: string;
 }
+
+/** Findings in file, line and column order. */
+export const byPlace = (findings: ReadonlyArray<Finding>): ReadonlyArray<Finding> =>
+  findings.toSorted((a, b) => (a.path === b.path ? a.line - b.line || a.column - b.column : a.path < b.path ? -1 : 1));
 
 /** A rule that needs types, one TypeScript file at a time: each rule is a class that implements it. */
 export interface TypedRule {
@@ -50,6 +54,16 @@ export const partsOf = (type: Type): Effect.Effect<ReadonlyArray<Type>, string> 
 
 export const hasPart = (type: Type, flag: TypeFlags): Effect.Effect<boolean, string> =>
   Effect.map(partsOf(type), (parts) => parts.some((part) => (part.flags & flag) !== 0));
+
+/** Direct base types of a class, interface, or instantiated type reference to one. */
+export function* baseTypesOf(input: { readonly checker: Checker; readonly type: Type }): EffectGen<ReadonlyArray<Type>, string> {
+  const { checker, type } = input;
+  if (type.isClassOrInterface()) return yield* ask(() => checker.getBaseTypes(type));
+  const maybeSymbol = Option.fromUndefinedOr(yield* ask(() => type.getSymbol()));
+  if (Option.isNone(maybeSymbol)) return [];
+  const declared = yield* ask(() => checker.getDeclaredTypeOfSymbol(maybeSymbol.value));
+  return declared.isClassOrInterface() ? yield* ask(() => checker.getBaseTypes(declared)) : [];
+}
 
 const EFFECT_SOURCE = /[\\/]effect[\\/](?:dist|src)[\\/]/;
 

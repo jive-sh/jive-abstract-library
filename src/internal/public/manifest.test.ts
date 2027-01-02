@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { Effect, JsonSchema, Schema } from "effect";
+import { Effect, JsonSchema, Schema, pipe } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -81,12 +81,12 @@ test("daemon discovery reads src/daemons, sorted, ignoring tests and non-sources
     writeFileSync(join(rootDir, "src", "daemons", file), "");
   }
 
-  const names = await Effect.runPromise(discoverDaemonNames(rootDir).pipe(Effect.provide(BunFileSystem.layer)));
+  const names = await Effect.runPromise(pipe(discoverDaemonNames(rootDir), Effect.provide(BunFileSystem.layer)));
   expect(names).toEqual(["alpha", "beta"]);
 });
 
 test("a package without src/daemons has no daemons rather than failing", async () => {
   const rootDir = mkdtempSync(join(scratch, "package-"));
-  const names = await Effect.runPromise(discoverDaemonNames(rootDir).pipe(Effect.provide(BunFileSystem.layer)));
+  const names = await Effect.runPromise(pipe(discoverDaemonNames(rootDir), Effect.provide(BunFileSystem.layer)));
   expect(names).toEqual([]);
 });

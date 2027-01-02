@@ -7,7 +7,7 @@ import type { Checker, Type, Symbol as TypeSymbol } from "typescript7/async";
 import { PACKAGE_JSON_FILE } from "../../common/constants";
 import { readManifestFile } from "../package/manifest-file";
 import { type CheckedFile, ask } from "./type-checker";
-import { type Finding, type TypedRule, answerPerType, findingAt, isNode } from "./typed-rule";
+import { type Finding, type TypedRule, answerPerType, baseTypesOf, findingAt, isNode } from "./typed-rule";
 
 /**
  * Rules for Convex database queries, for a package that declares `convex`:
@@ -44,15 +44,6 @@ const mergeKind = (kinds: ReadonlyArray<ConvexQueryKind>): ConvexQueryKind => {
   if (kinds.includes("query")) return "query";
   return "none";
 };
-
-function* baseTypesOf(input: { readonly checker: Checker; readonly type: Type }): EffectGen<ReadonlyArray<Type>, string> {
-  const { checker, type } = input;
-  if (type.isClassOrInterface()) return yield* ask(() => checker.getBaseTypes(type));
-  const maybeSymbol = Option.fromUndefinedOr(yield* ask(() => type.getSymbol()));
-  if (Option.isNone(maybeSymbol)) return [];
-  const declared = yield* ask(() => checker.getDeclaredTypeOfSymbol(maybeSymbol.value));
-  return declared.isClassOrInterface() ? yield* ask(() => checker.getBaseTypes(declared)) : [];
-}
 
 /** Whether `type` is a Convex `QueryInitializer`, an indexed/ordered `Query`/`OrderedQuery`, or not a Convex query. */
 function* convexQueryKind(input: { readonly checker: Checker; readonly type: Type; readonly seen: ReadonlySet<number> }): EffectGen<ConvexQueryKind, string> {

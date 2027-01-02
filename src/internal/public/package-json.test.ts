@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { Effect, Option, Result, Schema } from "effect";
+import { Effect, Option, Result, Schema, pipe } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -43,7 +43,7 @@ function loadWith<A, I>(schema: Schema.Codec<A, I, never, never>, contents: stri
   writeFileSync(join(rootDir, "package.json"), contents);
   const previous = process.cwd();
   process.chdir(rootDir);
-  return Effect.runPromise(Effect.result(loadPackageJson(schema).pipe(Effect.provide(BunFileSystem.layer)))).finally(() => process.chdir(previous));
+  return Effect.runPromise(Effect.result(pipe(loadPackageJson(schema), Effect.provide(BunFileSystem.layer)))).finally(() => process.chdir(previous));
 }
 
 const loadFrom = (contents: string) => loadWith(OtherAbstractSchema, contents);

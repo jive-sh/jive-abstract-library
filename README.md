@@ -439,10 +439,11 @@ Including a folder in the package's `tsconfig.json` still helps an editor, and s
 
 After the type check and the tests, the audit runs [`bun lint`](https://bun.com/docs/lint) and
 [`bun fmt`](https://bun.com/docs/format), Bun's own linter and formatter, with the settings in this package's
-[`bunfig.toml`](bunfig.toml), and between them six rules of its own that need types: `no-inferred-nullish`,
-`no-nullable-object` and `maybe-prefix` for values that can be absent, and `no-floating-effect`, `yield-star` and
-`return-yield-star` for Effects that never run. A package that declares `convex` gets two more, for its Convex queries
-(below).
+[`bunfig.toml`](bunfig.toml), and between them eight rules of its own: `no-inferred-nullish`,
+`no-nullable-object` and `maybe-prefix` for values that can be absent, `no-floating-effect`, `yield-star` and
+`return-yield-star` for Effects that never run, `no-effect-pipe-method` for method-style Effect pipelines, and
+`consistent-effect-imports` for mixed namespace and named imports of Effect within a package. A package that declares
+`convex` gets two more, for its Convex queries (below).
 
 **A package turns this on by running the audit**, with no setting to add: its `jive:cicd:audit` script is
 `jive-library cicd audit`, as [above](#a-package-built-with-it), and the lint comes with the version of
@@ -530,6 +531,8 @@ made and dropped, so three rules find it, in `Effect.gen`, in `Effect.fn` and in
 | `no-floating-effect` | a statement whose value is an Effect, a Stream or such a generator, which nobody yields, returns or assigns: `store.save(key);`, `Effect.log("done");` | `yield* store.save(key);` |
 | `yield-star` | `yield` without its star of an Effect or such a generator, which hands it back instead of running it: `const user = yield users.find(id);` | `const user = yield* users.find(id);` |
 | `return-yield-star` | `yield*` of what can only fail, as a statement with code after it, which TypeScript takes to go on: `if (!found) { yield* Effect.fail("missing"); }` | `return yield* Effect.fail("missing");` |
+| `no-effect-pipe-method` | method-style `.pipe(...)` on an Effect `Pipeable` value: `effect.pipe(Effect.map(...))` | `pipe(effect, Effect.map(...))` or `Function.pipe(effect, ...)` |
+| `consistent-effect-imports` | mixing `import * as e from "effect"` and `import { Effect } from "effect"` within one package | one import style across the package (either namespace or named) |
 
 A generator whose steps are other values, such as an iterator, is never reported, nor a value that is yielded for nothing
 (`yield* Effect.forkScoped(job);`), nor a fiber or a promise that a statement starts (`Effect.runFork(program);`). The

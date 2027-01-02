@@ -2,12 +2,13 @@ import { Effect, type FileSystem, Option } from "effect";
 import type { EffectGen } from "effective-modules";
 import type { LibraryModules } from "../index";
 import { ConvexQueries } from "./convex-scans";
+import { NoEffectPipeMethod } from "./effect-pipe";
 import { NoInferredNullish } from "./inferred-nullish";
 import { NoNullableObject } from "./nullable-objects";
 import { MaybePrefix } from "./option-names";
 import type { PackageFiles } from "./package-files";
 import { type CheckedFile, withCheckedFiles } from "./type-checker";
-import type { Finding, TypedRule } from "./typed-rule";
+import { type Finding, type TypedRule, byPlace } from "./typed-rule";
 import { NoFloatingEffect, ReturnYieldStar, YieldStar } from "./unrun-effects";
 
 /** The rules `bun lint` can't express, because they read more of a type than Bun gives a rule of ours. */
@@ -18,6 +19,7 @@ const TYPED_RULES: ReadonlyArray<TypedRule> = [
   new NoFloatingEffect(),
   new YieldStar(),
   new ReturnYieldStar(),
+  new NoEffectPipeMethod(),
 ];
 
 /** The Convex query rules, for a package that declares convex. */
@@ -30,9 +32,6 @@ export interface TypedProblems {
   /** What the Convex query rules find, when they were asked for. */
   readonly maybeConvex: Option.Option<ReadonlyArray<Finding>>;
 }
-
-const byPlace = (findings: ReadonlyArray<Finding>): ReadonlyArray<Finding> =>
-  findings.toSorted((a, b) => (a.path === b.path ? a.line - b.line || a.column - b.column : a.path < b.path ? -1 : 1));
 
 const runAll = (rules: ReadonlyArray<TypedRule>) => (file: CheckedFile) =>
   Effect.map(

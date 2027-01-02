@@ -105,7 +105,7 @@ export class SourceChecksImpl
         check.timingStep,
         pipe(
           Effect.log(`Running ${check.name}`),
-          Effect.andThen(this.provided(check.run({ rootDir, files, untyped, partial, fix, typedProblems }))),
+          Effect.andThen(this.provided(check.run({ rootDir, files, everyFile, untyped, partial, fix, typedProblems }))),
           Effect.mapError((reason) => `${check.name} failed: ${reason}${LINT_CHECKS.includes(check) ? input.afterLintFailure : ""}`),
         ),
       ),

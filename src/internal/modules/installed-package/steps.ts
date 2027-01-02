@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { Option, type Array as Arr } from "effect";
 import { POSTINSTALL_SCRIPT } from "../../common/constants";
-import type { Install } from "./interface";
+import type { Install, InstallationPolicy } from "./interface";
 
 /**
  * The commands an install is made of, and how each kind of runner writes them down. Kept as data so the
@@ -14,9 +14,12 @@ export interface InstallStep {
   readonly onlyIfExists: Option.Option<string>;
 }
 
-export function installSteps(input: { readonly packageName: string; readonly install: Install; readonly version: string }): ReadonlyArray<InstallStep> {
+export function installSteps(
+  input: { readonly packageName: string; readonly install: Install; readonly version: string },
+  policy: InstallationPolicy = "any",
+): ReadonlyArray<InstallStep> {
   const { packageName, install, version } = input;
-  const steps: InstallStep[] = [{ argv: installCommand(install, `${packageName}@${version}`), onlyIfExists: Option.none() }];
+  const steps: InstallStep[] = [{ argv: installCommand(install, `${packageName}@${version}`, policy), onlyIfExists: Option.none() }];
   if (install.packageManager === "bun" || install.packageManager === "pnpm") {
     // Through the install's own node_modules rather than packageDir: pnpm puts each version in a directory
     // of its own, so the old one's path does not lead to the new install script.
@@ -27,11 +30,14 @@ export function installSteps(input: { readonly packageName: string; readonly ins
   return steps;
 }
 
-function installCommand(install: Install, spec: string): Arr.NonEmptyReadonlyArray<string> {
+function installCommand(install: Install, spec: string, policy: InstallationPolicy): Arr.NonEmptyReadonlyArray<string> {
   if (install.scope === "global") {
     if (install.packageManager === "bun") return ["bun", "add", "--no-cache", "-g", spec];
     if (install.packageManager === "pnpm") return ["pnpm", "add", "-g", spec];
     if (install.packageManager === "yarn") return ["yarn", "global", "add", spec];
+    // A service can resolve a different npm prefix from the one that owns its executable.
+    // The global policy admits only verified POSIX npm roots of the form <prefix>/lib.
+    if (policy === "global") return ["npm", "install", "-g", "--prefix", path.posix.dirname(install.cwd), spec];
     return ["npm", "install", "-g", spec];
   }
   if (install.packageManager === "bun") return ["bun", "add", "--no-cache", spec];

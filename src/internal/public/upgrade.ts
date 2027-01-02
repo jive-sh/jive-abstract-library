@@ -59,10 +59,11 @@ function* upgradeAction(options: UpgradeOptions): EffectGen<void, string, Librar
       packageName: options.packageName,
       install,
       version: "latest",
+      policy: "any",
       run: InstallRun.AfterExit({ afterFailure: Option.none() }),
     });
     yield* Effect.log("The upgrade continues in a separate window once this command exits.");
     return;
   }
-  yield* installedPackage.installVersion({ packageName: options.packageName, install, version: "latest", run: InstallRun.Attached() });
+  yield* installedPackage.installVersion({ packageName: options.packageName, install, version: "latest", policy: "any", run: InstallRun.Attached() });
 }

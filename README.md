@@ -326,6 +326,23 @@ that folder with `bun add -g --trust ./dist/base`, the install script still regi
   under `~/.jive/logs/` whose daemon ID is no longer registered, leaving active daemon logs and unrelated files (such
   as `upgrades/`) untouched.
 
+A command in a shared global installation can call `ensureGlobalDaemon({ packageName, daemonName })`
+to register a declared daemon for the current user. The command needs only read and execute access to the
+installation. On Windows, each user gets a separate scheduled task for the same executable.
+On Linux, this call leaves the user's logout policy unchanged.
+
+The effect returns `true` when the service manager accepts the start request. Wait for the daemon's
+socket before sending a request. The effect returns `false` in CI or when the command is outside a
+recognized direct global installation. For Bun, pnpm and Yarn the global manifest must list the package
+as a direct dependency. This also applies to the shared Linux image at `/opt/bun-global`.
+
+On macOS and Linux, call `autoUpgradeGlobal` from the daemon to update a writable, direct global
+installation. It leaves project dependencies, read-only installations and `/opt/bun-global` unchanged.
+On Windows, `autoUpgradeGlobal` returns without checking for updates, starting an installer or asking
+the daemon to exit. Automatic replacement must wait until a failed install can recover the daemon at
+its registered path. This restriction applies only to `autoUpgradeGlobal`. Existing calls to
+`autoUpgrade` and manual `upgrade` keep their current behavior.
+
 `files`, `exports` and `repository` are refused in a source `package.json`: the build writes them.
 
 **`"private": true` keeps a package off npm.** The build writes it into every manifest under `dist`, `deploy-plan` skips each

@@ -1,7 +1,8 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, realpathSync } from "node:fs";
 import * as path from "node:path";
 import { Array as Arr, Effect, Option, Predicate, Record, Result, Schema, String as Str, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
+import { BIN_DIR } from "../../common/constants";
 import { errorMessage, parseJson } from "../package/json";
 import { namedGroups } from "../os-platform/named-groups";
 import { PackageManagerName, type Install } from "./interface";
@@ -47,6 +48,75 @@ export function* detectInstall(input: {
   if (!hasProjectMarkers(root)) return Option.none();
   const packageManager = Option.getOrElse(yield* projectManager(root), (): PackageManagerName => "npm");
   return Option.some({ packageManager, scope: "local", cwd: root, packageDir, env: withPath(input.environment, input.searchPath) });
+}
+
+// Manual upgrades use the broader manager hints below. Unattended installs require an actual global root.
+const globalRoots = {
+  bun: [/\/\.bun\/install\/global$/i],
+  pnpm: [/\/pnpm\/global\/\d+$/i, /\/\.pnpm-global(?:\/(?:global\/)?\d+)?$/i],
+  yarn: [/\/(?:\.config|appdata\/local)\/yarn\/global$/i],
+  npm: [
+    /^(?:\/usr(?:\/local)?|\/opt\/homebrew)\/lib$/i,
+    /\/(?:\.nvm\/versions\/node|\.nodenv\/versions|\.asdf\/installs\/nodejs)\/[^/]+\/lib$/i,
+    /\/(?:appdata\/roaming\/npm|program files\/nodejs)$/i,
+  ],
+} satisfies Record<PackageManagerName, ReadonlyArray<RegExp>>;
+const decodeGlobalManifest = Schema.decodeUnknownOption(Schema.Struct({ dependencies: Schema.Record(Schema.String, Schema.NonEmptyString) }));
+
+/** The Linux image has a shared Bun root for registration only. It never authorizes an upgrade. */
+export function sharedDaemonPackage(commandPath: string, packageName: string): Option.Option<Pick<Install, "cwd" | "packageDir">> {
+  const cwd = "/opt/bun-global";
+  const packageDir = `${cwd}/node_modules/${packageName}`;
+  return path.posix.dirname(commandPath) === `${packageDir}/${BIN_DIR}` ? Option.some({ cwd, packageDir }) : Option.none();
+}
+
+interface GlobalCommand {
+  readonly install: Install;
+  readonly packageName: string;
+  readonly commandPath: string;
+}
+
+/** Both registration and automatic updates require a direct installation, regardless of write access. */
+export function* isDirectGlobalInstall(input: GlobalCommand): EffectGen<boolean, string> {
+  const { install, packageName, commandPath } = input;
+  if (install.scope !== "global" || !globalRoots[install.packageManager].some((pattern) => pattern.test(install.cwd))) return false;
+  const command = normalize(yield* resolveLinks(commandPath));
+  if (path.posix.dirname(command) !== `${install.packageDir}/${BIN_DIR}`) return false;
+  // pnpm links the top-level package to a versioned directory under node_modules/.pnpm.
+  const direct = path.join(install.cwd, "node_modules", packageName);
+  if (!existsSync(direct) || normalize(yield* resolveLinks(direct)) !== install.packageDir) return false;
+  if (normalize(direct) !== install.packageDir) {
+    const entry = install.packageDir.slice(0, -`/node_modules/${packageName}`.length);
+    if (install.packageManager !== "pnpm" || path.posix.dirname(entry) !== `${install.cwd}/node_modules/.pnpm`) return false;
+  }
+  // npm installs directly into its prefix. The other managers record explicit requests in a global manifest.
+  if (install.packageManager === "npm") return true;
+  return yield* declaresGlobalDependency(install.cwd, packageName);
+}
+
+export function* declaresGlobalDependency(cwd: string, packageName: string): EffectGen<boolean, string> {
+  const manifest = path.join(cwd, "package.json");
+  if (!existsSync(manifest)) return false;
+  const maybeGlobal = decodeGlobalManifest(yield* readManifest(manifest));
+  return Option.exists(maybeGlobal, ({ dependencies }) => Object.hasOwn(dependencies, packageName));
+}
+
+/** The user may have removed the dependency or lost write access while the daemon was checking the registry. */
+export function* requireGlobalUpgradeAccess(input: GlobalCommand): EffectGen<void, string> {
+  const { install } = input;
+  if (!(yield* isDirectGlobalInstall(input))) {
+    return yield* Effect.fail(`${install.packageDir} is no longer a direct global installation`);
+  }
+  if (install.packageManager === "npm") {
+    // POSIX npm appends lib/node_modules and expands configuration strings, even on the command line.
+    const prefix = path.posix.dirname(install.cwd);
+    if (path.posix.join(prefix, "lib") !== install.cwd || prefix.trim() !== prefix || prefix.includes("${")) {
+      return yield* Effect.fail("npm cannot safely target the detected global prefix");
+    }
+    return;
+  }
+  const manifest = path.join(install.cwd, "package.json");
+  yield* Effect.try({ try: () => accessSync(manifest, constants.W_OK), catch: (error) => `this process cannot write ${manifest}: ${errorMessage(error)}` });
 }
 
 /** What comes before the first `segment` in a path, whatever case either is in; none when it isn't in the path. */
@@ -139,11 +209,16 @@ const decodeDevEngines = Schema.decodeUnknownOption(Schema.Struct({ devEngines: 
 const decodeDevEngine = Schema.decodeUnknownOption(Schema.Struct({ name: Schema.String }));
 const decodeManagerName = Schema.decodeUnknownOption(PackageManagerName);
 
-/** The manager a package.json declares; none when it declares none of the four, and a failure when it can't be read. */
-const declaredManager = (manifest: string): Effect.Effect<Option.Option<PackageManagerName>, string> =>
+const readManifest = (manifest: string) =>
   pipe(
     Effect.try({ try: () => readFileSync(manifest, "utf8"), catch: errorMessage }),
     Effect.flatMap((text) => parseJson({ subject: manifest, text })),
+  );
+
+/** The manager a package.json declares; none when it declares none of the four, and a failure when it can't be read. */
+const declaredManager = (manifest: string): Effect.Effect<Option.Option<PackageManagerName>, string> =>
+  pipe(
+    readManifest(manifest),
     Effect.map((json) => {
       const devEngines = Option.match(decodeDevEngines(json), { onNone: () => [], onSome: (found) => Arr.ensure(found.devEngines.packageManager) });
       const names = Arr.getSomes([

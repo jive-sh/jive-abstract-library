@@ -1,9 +1,12 @@
-import { Array as Arr, Effect, FileSystem, Option, Result, Schema, SchemaIssue, pipe } from "effect";
+import { Array as Arr, Effect, FileSystem, Option, Predicate, Result, Schema, SchemaIssue, pipe } from "effect";
 import { effunct, implementing, type EffectGen } from "effective-modules";
-import { resolve } from "node:path";
+import { lstatSync } from "node:fs";
+import { basename, resolve } from "node:path";
 import { DAEMON_HOME_DIR, DAEMON_LOG_MAX_BYTES, DAEMON_LOG_MAX_FILES, DAEMON_LOG_SUBDIR, DAEMON_REGISTRY_SUBDIR } from "../../common/constants";
+import installer from "../../common/postinstall.cjs";
 import { ifPresent } from "../os-platform/if-present";
 import { namedGroups } from "../os-platform/named-groups";
+import { errorMessage } from "../package/json";
 import { discoverDaemonNames } from "../../public/daemons";
 import { libraryModules } from "../index";
 import { SPAWN_PROCESS_DEFAULTS, type IOSPlatform } from "../os-platform/interface";
@@ -43,8 +46,14 @@ export class DaemonImpl extends implementing(libraryModules.Daemon).uses(library
       if (Result.isFailure(decoded)) {
         yield* Effect.logWarning(
           `Skipping ${path}: it is not a complete daemon registration (${formatIssue(decoded.failure.issue)}). ` +
-            "Reinstalling the package that registered it rewrites it.",
+            ((yield* this.dependencies.OSPlatform.getCurrentPlatform()).os === "win32"
+              ? "Check the scheduled task and save the registration before repairing it."
+              : "Reinstalling the package that registered it rewrites it."),
         );
+        continue;
+      }
+      if (decoded.success.kind === "scheduled-task" && basename(path) !== `${decoded.success.id}.json`) {
+        yield* Effect.logWarning(`Skipping ${path}. Its file name does not match the scheduled task record.`);
         continue;
       }
       registrations.push(decoded.success);
@@ -56,11 +65,25 @@ export class DaemonImpl extends implementing(libraryModules.Daemon).uses(library
     const fs = this.getDependency(FileSystem.FileSystem);
     const activeIds = new Set<string>();
     const activeLogPaths = new Set<string>();
+    const windows = (yield* this.dependencies.OSPlatform.getCurrentPlatform()).os === "win32";
+    if (windows) {
+      const directory = yield* this.registryDir();
+      if (yield* this.fsOp(fs.exists(directory))) {
+        const names = yield* this.fsOp(fs.readDirectory(directory));
+        for (const id of installer.windowsShimIds(names)) activeIds.add(id);
+      }
+    }
     for (const { path, text } of yield* this.readRecords()) {
+      // A misplaced or interrupted record can name a different daemon than its file.
+      if (windows) activeIds.add(basename(path, ".json"));
       const decoded = Schema.decodeUnknownResult(RecordedRegistration)(text);
       if (Result.isSuccess(decoded)) {
         activeIds.add(decoded.success.id);
         activeLogPaths.add(resolve(decoded.success.logPath));
+        continue;
+      }
+      if (windows) {
+        yield* Effect.logWarning(`Keeping ${path}. Check Task Scheduler and save the registration before repairing it.`);
         continue;
       }
       yield* this.fsOp(fs.remove(path, { force: true }));
@@ -131,7 +154,28 @@ export class DaemonImpl extends implementing(libraryModules.Daemon).uses(library
   }
 
   *deregister(registration: DaemonRegistration): EffectGen<void, string> {
+    const platform = (yield* this.dependencies.OSPlatform.getCurrentPlatform()).os;
+    const home = yield* this.dependencies.OSPlatform.getHomeDirectory();
     const fs = this.getDependency(FileSystem.FileSystem);
+    let removable = installer.canRemoveRegistration(registration, platform, home);
+    if (removable && registration.kind === "scheduled-task") {
+      // A prior lookup may have gone stale. Only the current canonical record can authorize cleanup.
+      const path = resolve(home, DAEMON_HOME_DIR, DAEMON_REGISTRY_SUBDIR, `${registration.id}.json`);
+      const maybeText = (yield* isCanonicalRecordFile(path)) ? yield* this.fsOp(ifPresent(fs.readFileString(path))) : Option.none<string>();
+      const maybeCurrent = Option.flatMap(maybeText, Schema.decodeUnknownOption(RecordedRegistration));
+      removable = Option.exists(
+        maybeCurrent,
+        (record) =>
+          record.id === registration.id &&
+          record.registeredAt === registration.registeredAt &&
+          record.executable === registration.executable &&
+          installer.canRemoveRegistration(record, platform, home),
+      );
+    }
+    if (!removable) {
+      yield* Effect.logWarning(`Keeping ${registration.id}. Verify the scheduled task's account and command in Task Scheduler before removing it.`);
+      return;
+    }
 
     // Files first, then the OS. The order is not cosmetic: deregistering is what stops the daemon, and on
     // macOS `launchctl bootout` kills this very process — so anything left until afterwards never happens.
@@ -261,6 +305,19 @@ const STATUS_PROBES: Record<
     }),
   },
 };
+
+/** Whether `path` is a regular file with no hard links (not a symlink or aliased file), or false when missing. */
+const isCanonicalRecordFile = (path: string): Effect.Effect<boolean, string> =>
+  pipe(
+    Effect.try({
+      try: () => {
+        const info = lstatSync(path, { bigint: true });
+        return info.isFile() && info.nlink === 1n;
+      },
+      catch: (thrown) => thrown,
+    }),
+    Effect.catch((thrown) => (Predicate.hasProperty(thrown, "code") && thrown.code === "ENOENT" ? Effect.succeed(false) : Effect.fail(errorMessage(thrown)))),
+  );
 
 /** Runs a command whose output nobody reads; a failure says why it didn't start, or what it exited with. */
 function* runQuietly(osPlatform: IOSPlatform, argv: Arr.NonEmptyReadonlyArray<string>): EffectGen<Result.Result<number, string>> {

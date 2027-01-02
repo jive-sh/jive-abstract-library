@@ -155,28 +155,30 @@ function checkInstall(input: { readonly manager: string; readonly tarball: strin
   };
   assert.deepEqual(identity(workingDirectory), identity(cwd), `${workingDirectory} must identify ${cwd}`);
   assert.deepEqual(identity(packageDir), identity(join(modules, name)), `Expected the installed copy of ${name} in ${modules}, got ${packageDir}`);
-  const digest = createHash("sha256").update(packageDir).digest("hex").slice(0, 10);
-  const id = `jive-daemon._.${name}.watcher.${digest}`;
+  const shortDigest = (value: string) => createHash("sha256").update(value).digest("hex").slice(0, 10);
+  const id = `jive-daemon._.${name}.watcher.${shortDigest(packageDir)}`;
+  // Windows task names are machine-wide. The record and shim are already inside the user's home.
+  const unitName = windows ? `${id}.${shortDigest(home)}` : id;
   const registry = join(home, ".jive", "daemons");
   const recordPath = join(registry, `${id}.json`);
   const logPath = join(home, ".jive", "logs", `${id}.log`);
   const executable = join(packageDir, "bin", windows ? "watcher.exe" : "watcher");
   const binary = join(modules, native, platformBinaryFile(platform));
   const executableDigest = createHash("sha256").update(readFileSync(binary)).digest("hex");
-  const unit = windows ? join(registry, `${id}.cmd`) : join(home, "Library", "LaunchAgents", `${id}.plist`);
+  const unit = windows ? join(registry, `${unitName}.cmd`) : join(home, "Library", "LaunchAgents", `${id}.plist`);
   const domain = windows ? "" : `gui/${Option.getOrThrow(Option.fromUndefinedOr(process.getuid))()}`;
   const target = `${domain}/${id}`;
-  const unregister = windows ? ["schtasks", "/Delete", "/F", "/TN", id] : ["launchctl", "bootout", target];
+  const unregister = windows ? ["schtasks", "/Delete", "/F", "/TN", unitName] : ["launchctl", "bootout", target];
   const start = windows
     ? [
-        ["schtasks", "/Create", "/F", "/SC", "ONLOGON", "/TN", id, "/TR", `"${unit}"`, "/RL", "LIMITED"],
-        ["schtasks", "/Run", "/TN", id],
+        ["schtasks", "/Create", "/F", "/SC", "ONLOGON", "/TN", unitName, "/TR", `"${unit}"`, "/RL", "LIMITED"],
+        ["schtasks", "/Run", "/TN", unitName],
       ]
     : [unregister, ["launchctl", "bootstrap", domain, unit]];
   const keep = windows
     ? [
-        ["schtasks", "/Query", "/TN", id],
-        ["schtasks", "/Run", "/TN", id],
+        ["schtasks", "/Query", "/TN", unitName],
+        ["schtasks", "/Run", "/TN", unitName],
       ]
     : [
         ["launchctl", "print", target],
@@ -200,7 +202,7 @@ function checkInstall(input: { readonly manager: string; readonly tarball: strin
     registeredAt,
     searchPath,
     kind: windows ? "scheduled-task" : "launchd",
-    unit: id,
+    unit: unitName,
     logPath,
     files: [unit, recordPath],
     unregister,

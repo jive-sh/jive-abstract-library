@@ -181,7 +181,7 @@ describe.skipIf(process.platform === "win32" || isRoot)("a file that is there bu
 
 /** Installs 1.0.0: in a child of this process, as `upgrade` does, unless told otherwise. */
 const installVersion = (install: Install, run: InstallRun = InstallRun.Attached()) =>
-  resultOnInstalledPackage((installedPackage) => installedPackage.installVersion({ packageName: PKG, install, version: "1.0.0", run }));
+  resultOnInstalledPackage((installedPackage) => installedPackage.installVersion({ packageName: PKG, install, version: "1.0.0", policy: "any", run }));
 
 describe.skipIf(process.platform === "win32")("a failed install in a process of its own", () => {
   /** Installs with a manager that runs `script`; returns the failure and the record it names. */

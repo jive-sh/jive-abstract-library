@@ -33,6 +33,15 @@ const SCRATCH = resolve(import.meta.dir, "../../../.scratch/ci-telemetry-test");
 const INDEX_PATH = resolve(import.meta.dir, "../../index.ts");
 const ENTRYPOINT_PATH = resolve(import.meta.dir, "../../entrypoints/jive-library.ts");
 
+const githubJob = {
+  GITHUB_ACTIONS: "true",
+  GITHUB_REPOSITORY: "jive-sh/jive-abstract-library",
+  GITHUB_REPOSITORY_ID: "84001723",
+  GITHUB_JOB: "build",
+  GITHUB_RUN_ID: "530500001",
+  GITHUB_RUN_ATTEMPT: "2",
+};
+
 const SentPayload = Schema.fromJsonString(
   Schema.Struct({
     metrics: Schema.Array(
@@ -61,8 +70,10 @@ const InvocationRecord = Schema.fromJsonString(
     hasNpmToken: Schema.Boolean,
     hasGithubToken: Schema.Boolean,
     ci: Schema.String,
+    job: Schema.Record(Schema.String, Schema.String),
     jiveHome: Schema.String,
     jiveHomeExists: Schema.Boolean,
+    jiveHomeIsEmpty: Schema.Boolean,
     jiveHomeHasSession: Schema.Boolean,
   }),
 );
@@ -267,15 +278,22 @@ describe("CI command telemetry unit helpers", () => {
 
     const isolatedWithEmptyHome = buildCiTelemetryCliEnv(
       {
+        ...githubJob,
+        RUNNER_TEMP: "/runner-temp",
         PATH: "/usr/bin",
         HOME: "/home/runner",
         JIVE_HOME: "/stale/jive-home",
+        JIVE_SESSION_TOKEN: "must-not-leak",
+        GITHUB_TOKEN: "must-not-leak",
+        NPM_TOKEN: "must-not-leak",
         ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.actions.githubusercontent.com/id",
         ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-req-secret",
       },
       Option.some("/runner-temp/jive-ci-telemetry-home-abc"),
     );
     expect(isolatedWithEmptyHome).toEqual({
+      ...githubJob,
+      RUNNER_TEMP: "/runner-temp",
       PATH: "/usr/bin",
       HOME: "/home/runner",
       JIVE_HOME: "/runner-temp/jive-ci-telemetry-home-abc",
@@ -791,11 +809,26 @@ describe("CI command telemetry subprocess integration", () => {
       fakeJive,
       [
         "#!/usr/bin/env bun",
-        'import { appendFileSync, existsSync } from "node:fs";',
+        'import { appendFileSync, existsSync, readdirSync } from "node:fs";',
         'import { join } from "node:path";',
         `const stdin = await new Response(Bun.stdin.stream()).text();`,
         'const jiveHome = process.env.JIVE_HOME ?? "";',
-        `appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ args: process.argv.slice(2), stdin, hasNpmToken: "NPM_TOKEN" in process.env, hasGithubToken: "GITHUB_TOKEN" in process.env, ci: process.env.CI ?? "", jiveHome, jiveHomeExists: jiveHome !== "" && existsSync(jiveHome), jiveHomeHasSession: jiveHome !== "" && existsSync(join(jiveHome, "session.json")) }) + "\\n");`,
+        'const jiveHomeExists = jiveHome !== "" && existsSync(jiveHome);',
+        "const job = {",
+        "  GITHUB_ACTIONS: process.env.GITHUB_ACTIONS,",
+        "  GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY,",
+        "  GITHUB_REPOSITORY_ID: process.env.GITHUB_REPOSITORY_ID,",
+        "  GITHUB_JOB: process.env.GITHUB_JOB,",
+        "  GITHUB_RUN_ID: process.env.GITHUB_RUN_ID,",
+        "  GITHUB_RUN_ATTEMPT: process.env.GITHUB_RUN_ATTEMPT,",
+        "  RUNNER_TEMP: process.env.RUNNER_TEMP,",
+        "};",
+        `appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({`,
+        '  args: process.argv.slice(2), stdin, ci: process.env.CI ?? "", job,',
+        '  hasNpmToken: "NPM_TOKEN" in process.env, hasGithubToken: "GITHUB_TOKEN" in process.env,',
+        "  jiveHome, jiveHomeExists, jiveHomeIsEmpty: jiveHomeExists && readdirSync(jiveHome).length === 0,",
+        '  jiveHomeHasSession: jiveHomeExists && existsSync(join(jiveHome, "session.json")),',
+        '}) + "\\n");',
         stderrText !== "" ? `process.stderr.write(${JSON.stringify(stderrText)});` : "",
         `process.exit(${exitCode});`,
       ].join("\n"),
@@ -812,6 +845,7 @@ describe("CI command telemetry subprocess integration", () => {
     Reflect.deleteProperty(base, CI_STEP_TIMINGS_ENV);
     Reflect.deleteProperty(base, "CI");
     Reflect.deleteProperty(base, "GITHUB_ACTIONS");
+    Reflect.deleteProperty(base, "GITHUB_REPOSITORY_ID");
     Reflect.deleteProperty(base, "GITHUB_JOB");
     Reflect.deleteProperty(base, "GITHUB_RUN_ID");
     Reflect.deleteProperty(base, "GITHUB_RUN_ATTEMPT");
@@ -1127,7 +1161,7 @@ describe("CI command telemetry subprocess integration", () => {
     expect(existsSync(localLog)).toBe(false);
   });
 
-  test("isolates JIVE_HOME to a fresh empty directory and cleans it up so stale session.json never hijacks CI OIDC", async () => {
+  test("isolates JIVE_HOME to a fresh empty directory and cleans it up so the CLI cannot reuse a personal session", async () => {
     const dir = join(SCRATCH, "isolated-jive-home");
     mkdirSync(dir, { recursive: true });
     const { binDir, logFile } = setupFakeJive(dir, 0, "");
@@ -1268,6 +1302,67 @@ describe("CI command telemetry subprocess integration", () => {
     expect(existsSync(logFile)).toBe(false);
   });
 
+  test("a refused job session skips the flush without a second login or personal fallback", async () => {
+    const dir = join(SCRATCH, "flush-refused-job");
+    const runnerTemp = join(dir, "runner-temp");
+    const home = join(dir, "runner-home");
+    mkdirSync(runnerTemp, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    const personal = join(home, "session.json");
+    const original = '{"token":"fake-personal-token"}';
+    writeFileSync(personal, original);
+    const refusal = "This job has no active CI session for the requested organization.";
+    const { binDir, logFile } = setupFakeJive(dir, 1, refusal);
+    const env = cleanCiBaseEnv(binDir, {
+      ...githubJob,
+      CI: "true",
+      RUNNER_TEMP: runnerTemp,
+      JIVE_HOME: home,
+      JIVE_ORGANIZATION: "jive-sh",
+      ACTIONS_ID_TOKEN_REQUEST_URL: "https://example.invalid/oidc",
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: "fake-request-token",
+    });
+    const spooled = spoolCiCommandTelemetry(
+      {
+        abstraction: "jive-abstract-library",
+        command: "audit",
+        outcome: "failure",
+        startedAtMs: 1_735_200_000_000,
+        durationMs: 500,
+        maybeEnvironment: Option.none(),
+      },
+      {
+        env,
+        nowMs: 1_735_200_000_500,
+        maybeDefaultBranch: Option.some("main"),
+        maybeSubStepTimingsText: Option.none(),
+        maybeSpoolFile: Option.none(),
+      },
+    );
+    expect(spooled.status).toBe("spooled");
+    const spool = Option.getOrThrow(resolveCiTelemetrySpoolFile(env));
+    expect(existsSync(spool)).toBe(true);
+    const flush = Bun.spawn([process.execPath, ENTRYPOINT_PATH, "cicd", "flush-telemetry"], { env, stdout: "pipe", stderr: "pipe" });
+    const [out, err, exit] = await Promise.all([new Response(flush.stdout).text(), new Response(flush.stderr).text(), flush.exited]);
+    expect(exit).toBe(0);
+    expect(out).toBe("");
+    expect(err).toContain("skipped flush for jive-sh");
+    expect(err).toContain(refusal);
+    expect(existsSync(spool)).toBe(false);
+    expect(err).not.toContain("fake-personal-token");
+    expect(err).not.toContain("fake-request-token");
+
+    const invocations = readFileSync(logFile, "utf8").trim().split("\n");
+    expect(invocations).toHaveLength(1);
+    const call = Schema.decodeSync(InvocationRecord)(Option.getOrThrow(Option.fromUndefinedOr(invocations[0])));
+    expect(call.args.slice(0, 4)).toEqual(["org", "jive-sh", "on", "observability.metric"]);
+    expect(call.job).toEqual({ ...githubJob, RUNNER_TEMP: runnerTemp });
+    expect(call.jiveHome).not.toBe(home);
+    expect(call.jiveHomeIsEmpty).toBe(true);
+    expect(existsSync(call.jiveHome)).toBe(false);
+    expect(readFileSync(personal, "utf8")).toBe(original);
+  });
+
   test("spools multiple CI steps with zero per-step CLI calls and flushes once via jive-library cicd flush-telemetry", async () => {
     const dir = join(SCRATCH, "spool-and-flush-cli");
     mkdirSync(dir, { recursive: true });
@@ -1300,21 +1395,19 @@ describe("CI command telemetry subprocess integration", () => {
 
     const jobEnv = {
       CI: "true",
-      GITHUB_ACTIONS: "true",
-      GITHUB_REPOSITORY: "jive-sh/jive-abstract-library",
+      ...githubJob,
       GITHUB_REPOSITORY_OWNER: "jive-sh",
       GITHUB_EVENT_NAME: "push",
       GITHUB_REF: "refs/heads/main",
-      GITHUB_JOB: "build",
-      GITHUB_RUN_ID: "530500001",
       RUNNER_TEMP: runnerTemp,
+      JIVE_HOME: join(dir, "runner-home"),
       ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.actions.githubusercontent.com/id",
       ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-req-token-batched",
       NPM_TOKEN: "npm-must-not-leak",
       GITHUB_TOKEN: "gh-must-not-leak",
     };
 
-    const expectedSpoolFile = join(runnerTemp, "jive-ci-telemetry-530500001-build.jsonl");
+    const expectedSpoolFile = join(runnerTemp, "jive-ci-telemetry-530500001-2-build.jsonl");
 
     // Step 1: build (success + 1 sub-step) -> spooled locally, ZERO jive CLI calls.
     const buildRun = Bun.spawn([process.execPath, script, "build"], {
@@ -1388,6 +1481,15 @@ describe("CI command telemetry subprocess integration", () => {
     expect(single.hasNpmToken).toBe(false);
     expect(single.hasGithubToken).toBe(false);
     expect(single.ci).toBe("true");
+    expect(single.job).toEqual({ ...githubJob, RUNNER_TEMP: runnerTemp });
+    expect(single.jiveHome).not.toBe(jobEnv.JIVE_HOME);
+    expect(single.jiveHome).not.toBe(runnerTemp);
+    expect(single.jiveHomeIsEmpty).toBe(true);
+    expect(existsSync(single.jiveHome)).toBe(false);
+    for (const secret of [jobEnv.ACTIONS_ID_TOKEN_REQUEST_TOKEN, jobEnv.ACTIONS_ID_TOKEN_REQUEST_URL, jobEnv.NPM_TOKEN, jobEnv.GITHUB_TOKEN]) {
+      expect(flushErr).not.toContain(secret);
+      expect(single.stdin).not.toContain(secret);
+    }
 
     const payload = Schema.decodeSync(SentPayload)(single.stdin);
     expect(payload.metrics.map((metric) => metric.name)).toEqual(["ci.step.runs", "ci.step.duration"]);

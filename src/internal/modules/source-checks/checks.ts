@@ -27,6 +27,23 @@ export interface CheckedPackage extends PackageFiles {
   readonly typedProblems: TypedProblemsOnce;
 }
 
+/** Comma-separated staged type-aware rule names (or `1` / `*` for all) opted in during rollout measurement. */
+export const STAGED_TYPED_RULES_ENV = "JIVE_STAGED_TYPED_RULES";
+
+const parseStagedRules = (maybeValue: Option.Option<string>): ReadonlyArray<string> =>
+  Option.match(maybeValue, {
+    onNone: () => [],
+    onSome: (raw) => {
+      const trimmed = raw.trim();
+      if (trimmed === "" || trimmed === "0" || trimmed === "false") return [];
+      if (trimmed === "1" || trimmed === "true" || trimmed === "*") return ["*"];
+      return trimmed
+        .split(",")
+        .map((part) => part.trim())
+        .filter((part) => part !== "");
+    },
+  });
+
 /**
  * What the type-aware rules find in the package's typed files, with the Convex query rules when package.json declares convex,
  * worked out the first time it is asked for and then remembered.
@@ -39,7 +56,8 @@ export const rememberTypedProblems = (input: {
   Effect.cached(
     Effect.gen(function* () {
       const withConvex = yield* declaresConvex(input.rootDir);
-      return yield* findTypedProblems({ rootDir: input.rootDir, files: typedFilesOf(input), withConvex });
+      const stagedRules = parseStagedRules(yield* (yield* libraryModules.OSPlatform).readEnv(STAGED_TYPED_RULES_ENV));
+      return yield* findTypedProblems({ rootDir: input.rootDir, files: typedFilesOf(input), withConvex, stagedRules });
     }),
   );
 

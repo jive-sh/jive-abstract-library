@@ -27,7 +27,7 @@ import { platformBinaryFile } from "../builder/impl";
 import { BASE_PACKAGE_DIR, PLATFORMS } from "../builder/interface";
 import { OSPlatformImpl } from "../os-platform/impl";
 import type { SpawnProcessInput } from "../os-platform/interface";
-import { CHANGE_HEADER, printFinding } from "./checks";
+import { CHANGE_HEADER, STAGED_TYPED_RULES_ENV, printFinding } from "./checks";
 import { ensureLintingBun, requireLintingBun, runBunTool } from "./shipped-bun";
 
 /**
@@ -69,6 +69,11 @@ const env = {
 
 function run(input: { readonly cmd: ReadonlyArray<string>; readonly cwd: string }) {
   const result = Bun.spawnSync([...input.cmd], { cwd: input.cwd, env });
+  return { exitCode: result.exitCode, output: `${result.stdout.toString()}\n${result.stderr.toString()}` };
+}
+
+function runWithEnv(input: { readonly cmd: ReadonlyArray<string>; readonly cwd: string; readonly extraEnv: Readonly<Record<string, string>> }) {
+  const result = Bun.spawnSync([...input.cmd], { cwd: input.cwd, env: { ...env, ...input.extraEnv } });
   return { exitCode: result.exitCode, output: `${result.stdout.toString()}\n${result.stderr.toString()}` };
 }
 
@@ -2077,3 +2082,25 @@ test("the linter and the formatter leave out the same generated files", () => {
   // The formatter's other patterns limit it to JavaScript and TypeScript.
   expect(fmt.ignorePatterns.filter((pattern) => pattern.startsWith("**/"))).toEqual([...lint.ignorePatterns]);
 });
+
+testBuilt(
+  "runs the staged named-fields rule when opted in via JIVE_STAGED_TYPED_RULES, and leaves default audits green",
+  () => {
+    const dir = makePackage({
+      "src/factory.ts": [
+        `export function createModule(module: string, dependencies: ReadonlyArray<string>, throwsSet: boolean) {`,
+        `  return { module, dependencies, throwsSet };`,
+        `}`,
+        ``,
+      ].join("\n"),
+    });
+    expect(audit(dir)).toMatchObject({ exitCode: 0 });
+    const staged = runWithEnv({ cmd: ["bun", "run", "jive:cicd:audit"], cwd: dir, extraEnv: { [STAGED_TYPED_RULES_ENV]: "named-fields" } });
+    expect(staged).toMatchObject({ exitCode: 1 });
+    expect(staged.output).toContain(
+      "Grouped inputs are passed positionally: take an object with named fields instead, as in (input: { readonly module: string; readonly dependencies: ReadonlyArray<string>; readonly throwsSet: boolean }).  named-fields",
+    );
+    expect(staged.output).toContain("at src/factory.ts:1:17");
+  },
+  AUDIT_TIMEOUT_MS,
+);

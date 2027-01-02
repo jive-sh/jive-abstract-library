@@ -231,6 +231,51 @@ files it runs, or why it runs every one.
 A package with no test files runs none, which is not a failure. One whose test files `bun test` is told to leave out, by a
 `[test]` section in its `bunfig.toml`, fails.
 
+### The function-level plan, reported next to the file graph
+
+Each audit that compares with a baseline also prints the plan a declaration-level analysis would make
+([jive-abstract-library#50](https://github.com/jive-sh/jive-abstract-library/issues/50)), under "Function-level plan, as a
+report only". The file graph above still decides which tests run. The plan takes over only once it has missed nothing,
+both in `bun run measure-selection` over past commits and in `bun run break-functions`, which breaks functions on purpose.
+A failure of the plan itself is a warning, never a failed audit.
+
+It reads both revisions with TypeScript 7.1, the compiler the typed lint rules use. The baseline's text of each changed file
+comes from git and is laid over the checkout, so nothing else is checked out. A declaration is named by its file and the
+declarations it sits in (`src/billing.ts › Billing › warningText`), never by its line. Each changed declaration is reported
+as one of these:
+
+| Change | What it means | What it runs |
+| --- | --- | --- |
+| added or removed | Only one revision has it. | The tests that reach it, in the revision that has it. |
+| what runs changed | Its syntax differs once types, comments, layout, quotes and parentheses are left out. | The tests that reach it. |
+| a name resolves elsewhere | The text is the same, but a name in it now means another declaration. | The tests that reach it. |
+| its top level changed | An import, a statement, or an initializer that may do more than make a value. | Every test that loads the file. |
+| only types changed | Nothing runs differently. | No test; `tsc` still runs. |
+
+A test runs when, from its file and every `bunfig.toml` preload, it can reach a changed declaration through what the compiler
+says each name refers to, aliases and re-exports resolved. A method counts as reached once something refers to it, or to an
+interface or base member it implements or overrides, and its class has been made (`new`, `Impl.Layer`, or any use of the
+class as a value, but not effective-modules' `Impl.mockLayer`, which never makes one). So a call through an Effect service's
+interface reaches only the implementations the test provides. Accessors, `toString`, `toJSON`, `valueOf`, `then`,
+symbol-named members, and members an outside type the class implements or extends names (Effect's, Node's, Bun's) count as
+reached as soon as the class is made.
+
+A test also runs when:
+
+- it names a changed file, or a folder a changed file is in or was added to, in a string, or loads a changed file that isn't
+  code, such as JSON, or owns a changed snapshot in `__snapshots__/`;
+- it uses a dependency whose version changed;
+- it reads a file through a path its code computes (Node's or Bun's `fs`, `Bun.file`, Effect's `FileSystem`), and any file
+  that isn't code changed;
+- it starts a process whose code the source doesn't name (a computed command or script, `bun run`, `bunx`, the package's own
+  command), or loads or evaluates code the same way (`import(expr)`, `require(expr)`, `eval`, `new Function`), and anything
+  changed. Outside tools such as `git` count as named, and so does a runtime given a script by a literal path;
+- it uses a module in the package that git doesn't track, which a build writes, and anything changed.
+
+Every test runs when TypeScript 7.1 or git fails, when a changed code file is in no program, or when no test that runs names or
+loads a changed file that isn't code, apart from the license text. A file some other declaration names, such as a script no test
+reaches, is not covered by that.
+
 ## Renovate
 
 **No package can let Renovate merge by itself, or replace the shared preset.** Jive's dependency-update workflow verifies

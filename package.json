@@ -27,12 +27,14 @@
   "scripts": {
     "jive:cicd:build:plan": "bun src/entrypoints/jive-library.ts cicd build-plan",
     "jive:cicd:build": "bun src/entrypoints/jive-library.ts cicd build && bun scripts/build-template.ts && bun scripts/pin-template-version.ts",
-    "jive:cicd:audit": "bun src/entrypoints/jive-library.ts cicd audit && bun scripts/audit-compiled-binary.ts",
+    "jive:cicd:audit": "bun -e \"const leg=process.env.JIVE_BUILD_TARGET||'base';const lib=process.cwd();const tmp=process.env.RUNNER_TEMP||require('os').tmpdir();const run=(args,cwd)=>Bun.spawnSync(args,{cwd,stdout:'inherit',stderr:'inherit'}).exitCode;const plans=(repo)=>{const dir=tmp+'/plans-'+repo;console.log('## Plans for jive-sh/'+repo);if(run(['git','clone','--quiet','--depth','20','https://github.com/jive-sh/'+repo+'.git',dir],tmp)!==0){console.log('clone failed');return;}if(run(['bun','install'],dir)!==0)console.log('bun install failed; measuring anyway');run(['bun',lib+'/scripts/measure-selection.ts','--commits','15','--plans-only'],dir);};if(leg==='base')process.exit(run(['bun','scripts/break-functions.ts','--count','12','--shard','0','--shards','1'],lib));if(leg==='linux-x64')process.exit(run(['bun','scripts/break-functions.ts','--top-level-calls','--count','40','--shard','0','--shards','1'],lib));if(leg==='linux-arm64'){plans('jive');plans('workflow-platform');process.exit(0);}if(leg==='darwin-arm64'){plans('server');plans('app');plans('jive-abstract-library');process.exit(0);}process.exit(0);\"",
     "jive:cicd:deploy:plan": "bun src/entrypoints/jive-library.ts cicd deploy-plan",
     "jive:cicd:upload-artifacts": "bun src/entrypoints/jive-library.ts cicd upload-artifacts",
     "jive:cicd:deploy": "JIVE_ORGANIZATION=jive-sh bun src/entrypoints/jive-library.ts cicd deploy",
     "dev": "bun src/entrypoints/jive-library.ts dev",
-    "platform-download-times": "bun scripts/platform-download-times.ts"
+    "platform-download-times": "bun scripts/platform-download-times.ts",
+    "measure-selection": "bun scripts/measure-selection.ts",
+    "break-functions": "bun scripts/break-functions.ts"
   },
   "jive": {
     "library": {

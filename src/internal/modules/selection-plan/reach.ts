@@ -1,22 +1,22 @@
 import { Array as Arr, Option } from "effect";
-import { type DeclarationId, type DeclarationKey, keyOf, moduleIdOf } from "./plan-types";
+import { type DeclarationId, type DeclarationKey, type EntryPoint, canonicalizeEntryPoints, keyOf, moduleIdOf } from "./plan-types";
 import type { RevisionGraph } from "./revision-graph";
 
 /*
- * What a unit can run, from the files it starts at. A method runs only once something refers to it, or to a member it
+ * What a unit can run, from the entry points it starts at. A method runs only once something refers to it, or to a member it
  * implements or overrides, while its class has been made: that is how a call through an interface or an Effect service tag
  * reaches the implementations the unit actually provides and no others (rapid type analysis). What makes one is reaching its
  * owner: a class, or the top level of a file whose load-time expressions write an object with methods.
  */
 
 export interface Reach {
-  /** Each reached declaration, with the one that reached it first: none for the entry files' top levels. */
+  /** Each reached declaration, with the one that reached it first: none for the entry points' roots. */
   readonly parents: ReadonlyMap<DeclarationKey, Option.Option<DeclarationKey>>;
   /** Every file whose top level runs, code or not. */
   readonly loadedFiles: ReadonlySet<string>;
 }
 
-export function reachFrom(input: { readonly graph: RevisionGraph; readonly entryFiles: ReadonlyArray<string> }): Reach {
+export function reachFrom(input: { readonly graph: RevisionGraph; readonly entryPoints: ReadonlyArray<EntryPoint> }): Reach {
   const { graph } = input;
   const parents = new Map<DeclarationKey, Option.Option<DeclarationKey>>();
   const loadedFiles = new Set<string>();
@@ -56,7 +56,26 @@ export function reachFrom(input: { readonly graph: RevisionGraph; readonly entry
     }
   };
 
-  for (const file of input.entryFiles) load(file, Option.none());
+  for (const entry of canonicalizeEntryPoints(input.entryPoints)) {
+    if (entry._tag === "Module") {
+      load(entry.file, Option.none());
+      continue;
+    }
+    load(entry.file, Option.none());
+    const maybeExports = Option.fromUndefinedOr(graph.exportsOfFile.get(entry.file));
+    const maybeTargets = Option.flatMap(maybeExports, (exports) => Option.fromUndefinedOr(exports.get(entry.name)));
+    for (const target of Option.getOrElse(maybeTargets, () => [])) {
+      if (target._tag === "Declaration") {
+        add(target.key, Option.none());
+      } else {
+        load(target.file, Option.none());
+        for (const declaration of Option.getOrElse(Option.fromUndefinedOr(graph.declarationsOfFile.get(target.file)), () => [])) {
+          add(declaration, Option.none());
+        }
+      }
+    }
+  }
+
   // An array visits what is pushed while it is walked.
   for (const key of queue) {
     const maybeFacts = Option.fromUndefinedOr(graph.declarations.get(key));

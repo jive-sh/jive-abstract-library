@@ -597,22 +597,24 @@ export function analyzeInlineBunCode(input: {
   };
 
   const resolveInlineRead = (pathText: string): void => {
-    if (pathText === VIRTUAL_ROOT) {
+    const trimmed = pathText.length > 1 ? pathText.replace(/\/+$/, "") : pathText;
+    if (trimmed === VIRTUAL_ROOT) {
       generated.add(".");
       return;
     }
-    if (pathText.startsWith(`${VIRTUAL_ROOT}/`)) {
-      const rel = pathText.slice(VIRTUAL_ROOT.length + 1);
+    if (trimmed.startsWith(`${VIRTUAL_ROOT}/`)) {
+      const rel = trimmed.slice(VIRTUAL_ROOT.length + 1);
       if (files.has(rel) || folders.has(rel)) readsPaths.add(rel);
       else generated.add(rel);
       return;
     }
-    if (!pathText.startsWith("/")) {
+    if (!trimmed.startsWith("/")) {
       if (Option.isNone(maybeVirtualCwd)) {
         computedRead = true;
         return;
       }
-      const joined = posix.join(maybeVirtualCwd.value, pathText);
+      const joinedRaw = posix.join(maybeVirtualCwd.value, trimmed);
+      const joined = joinedRaw.length > 1 ? joinedRaw.replace(/\/+$/, "") : joinedRaw;
       if (joined === VIRTUAL_ROOT) {
         generated.add(".");
         return;
@@ -883,13 +885,14 @@ export function classifyReadPath(input: {
   readonly folders: ReadonlySet<string>;
 }): ReadPathKind {
   const { pathText, file, files, folders } = input;
-  if (pathText === VIRTUAL_ROOT) return ReadPathKind.Generated({ file: "." });
-  if (pathText.startsWith(`${VIRTUAL_ROOT}/`)) {
-    const rel = pathText.slice(VIRTUAL_ROOT.length + 1);
+  const trimmed = pathText.length > 1 ? pathText.replace(/\/+$/, "") : pathText;
+  if (trimmed === VIRTUAL_ROOT) return ReadPathKind.Generated({ file: "." });
+  if (trimmed.startsWith(`${VIRTUAL_ROOT}/`)) {
+    const rel = trimmed.slice(VIRTUAL_ROOT.length + 1);
     return files.has(rel) || folders.has(rel) ? ReadPathKind.Tracked({ paths: [rel] }) : ReadPathKind.Generated({ file: rel });
   }
-  if (pathText.startsWith("/")) return ReadPathKind.Outside();
-  const candidates = Arr.dedupe([posix.join(posix.dirname(file), pathText), posix.normalize(pathText)]);
+  if (trimmed.startsWith("/")) return ReadPathKind.Outside();
+  const candidates = Arr.dedupe([posix.join(posix.dirname(file), trimmed), posix.normalize(trimmed)]);
   const matched = candidates.filter((candidate) => files.has(candidate) || folders.has(candidate));
   return matched.length > 0 ? ReadPathKind.Tracked({ paths: matched }) : ReadPathKind.Outside();
 }

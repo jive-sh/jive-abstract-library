@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Option } from "effect";
+import { posix } from "node:path";
+import { VIRTUAL_ROOT, classifyReadPath } from "./const-eval";
 import { classifyCall, classifyCommand, isResolvedCommand, isResolvedRead } from "./external-calls";
 
 const words = (...parts: ReadonlyArray<string | 0>): ReadonlyArray<Option.Option<string>> =>
@@ -69,5 +71,27 @@ describe("isResolvedRead", () => {
     { name: "no argument", path: words(), resolved: false },
   ])("$name: $resolved", ({ path, resolved }) => {
     expect(isResolvedRead(path)).toBe(resolved);
+  });
+});
+
+describe("classifyReadPath", () => {
+  const files = new Set(["fixtures/a.json", "src/convex/onlyImporter.test.ts"]);
+  const folders = new Set(["fixtures", "src", "src/convex"]);
+
+  test("normalizes trailing slash on VIRTUAL_ROOT to '.' instead of empty string", () => {
+    const joinedRoot = posix.join(VIRTUAL_ROOT, "src/convex", "../../");
+    expect(joinedRoot).toBe(`${VIRTUAL_ROOT}/`);
+    expect(classifyReadPath({ pathText: joinedRoot, file: "src/convex/onlyImporter.test.ts", files, folders })).toEqual({
+      _tag: "Generated",
+      file: ".",
+    });
+    expect(classifyReadPath({ pathText: VIRTUAL_ROOT, file: "src/convex/onlyImporter.test.ts", files, folders })).toEqual({
+      _tag: "Generated",
+      file: ".",
+    });
+    expect(classifyReadPath({ pathText: `${VIRTUAL_ROOT}/fixtures/`, file: "src/convex/onlyImporter.test.ts", files, folders })).toEqual({
+      _tag: "Tracked",
+      paths: ["fixtures"],
+    });
   });
 });

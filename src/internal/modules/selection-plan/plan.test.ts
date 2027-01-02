@@ -1,15 +1,16 @@
 import { BunFileSystem } from "@effect/platform-bun";
 import { expect, test } from "bun:test";
-import { Array as Arr, Effect, Layer, Option, pipe } from "effect";
+import { Array as Arr, Effect, Layer, Option, Result, pipe } from "effect";
 import { FetchHttpClient } from "effect/http";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { Baseline, EntryPoint, type RunnableUnit, type SelectionReason, type UnitTarget } from "../../public/selection";
 import { libraryModules } from "../index";
 import { OSPlatformImpl } from "../os-platform/impl";
 import { TEST_FILE } from "../test-selection/test-files";
 import { SelectionPlanImpl } from "./impl";
-import { type RunnableUnit, type SelectionPlan, type SelectionReason, describeDeclaration } from "./plan-types";
+import { DEFAULT_TARGET_ID, DEFAULT_UNIT_TARGET, type PlanResult, describeDeclaration } from "./plan-types";
 
 /*
  * Each scenario is a small package written to disk in both revisions' terms: the candidate's files on disk, the baseline's
@@ -39,10 +40,13 @@ interface Scenario {
   /** Written to disk, but not tracked by git. */
   readonly untracked: Files;
   readonly preloads: ReadonlyArray<string>;
+  readonly targets: ReadonlyArray<UnitTarget>;
   readonly extraUnits: ReadonlyArray<RunnableUnit>;
+  readonly overrideUnits: Option.Option<ReadonlyArray<RunnableUnit>>;
   readonly changedPackages: ReadonlyArray<string>;
   readonly failBaselineReads: boolean;
   readonly reverseFileOrder: boolean;
+  readonly reverseUnitOrder: boolean;
 }
 
 const scenario = (baseline: Files, candidate: Files): Scenario => ({
@@ -50,15 +54,18 @@ const scenario = (baseline: Files, candidate: Files): Scenario => ({
   candidate,
   untracked: {},
   preloads: [],
+  targets: [DEFAULT_UNIT_TARGET],
   extraUnits: [],
+  overrideUnits: Option.none(),
   changedPackages: [],
   failBaselineReads: false,
   reverseFileOrder: false,
+  reverseUnitOrder: false,
 });
 
 const textIn = (files: Files, file: string): Option.Option<string> => Option.fromUndefinedOr(files[file]);
 
-async function planOf(input: Scenario): Promise<SelectionPlan> {
+async function planResultOf(input: Scenario): Promise<Result.Result<PlanResult, string>> {
   const dir = mkdtempSync(join(tmpdir(), "selection-plan-"));
   try {
     for (const [file, text] of Object.entries({ "tsconfig.json": TSCONFIG, ...input.candidate, ...input.untracked })) {
@@ -68,13 +75,28 @@ async function planOf(input: Scenario): Promise<SelectionPlan> {
     symlinkSync(join(LIBRARY_ROOT, "node_modules"), join(dir, "node_modules"), "junction");
     const ordered = ["tsconfig.json", ...Object.keys(input.candidate)];
     const candidateFiles = input.reverseFileOrder ? Arr.reverse(ordered) : ordered;
-    const changedFiles = Arr.dedupe([...Object.keys(input.baseline), ...Object.keys(input.candidate)]).filter((file) => {
+    const rawChanged = Arr.dedupe([...Object.keys(input.baseline), ...Object.keys(input.candidate)]).filter((file) => {
       const maybeBefore = textIn(input.baseline, file);
       const maybeAfter = textIn(input.candidate, file);
       if (Option.isSome(maybeBefore) && Option.isSome(maybeAfter)) return maybeBefore.value !== maybeAfter.value;
       return Option.isSome(maybeBefore) !== Option.isSome(maybeAfter);
     });
-    const units = [...candidateFiles.filter((file) => TEST_FILE.test(file)).map((id) => ({ id, entryFiles: [id, ...input.preloads] })), ...input.extraUnits];
+    const changedFiles = input.reverseFileOrder ? Arr.reverse(rawChanged) : rawChanged;
+    const preloadEntries = input.preloads.map((file) => EntryPoint.Module({ file }));
+    const defaultUnits: ReadonlyArray<RunnableUnit> = [
+      ...candidateFiles
+        .filter((file) => TEST_FILE.test(file))
+        .map((id) => ({
+          id,
+          target: DEFAULT_TARGET_ID,
+          entryPoints: [EntryPoint.Module({ file: id }), ...preloadEntries],
+          extraDependencies: [],
+        })),
+      ...input.extraUnits,
+    ];
+    const baseUnits = Option.getOrElse(input.overrideUnits, () => defaultUnits);
+    const units = input.reverseUnitOrder ? Arr.reverse(baseUnits) : baseUnits;
+    const targets = input.reverseUnitOrder ? Arr.reverse(input.targets) : input.targets;
     return await Effect.runPromise(
       pipe(
         Effect.gen(function* () {
@@ -82,9 +104,11 @@ async function planOf(input: Scenario): Promise<SelectionPlan> {
             rootDir: dir,
             candidateFiles,
             changedFiles,
-            baselineCommit: "baseline",
+            baseline: Baseline.LocalBase({ commitSha: "baseline", refName: "origin/main" }),
+            candidate: { commitSha: "candidate", workingTreeFiles: [] },
             readBaselineFile: (path) => (input.failBaselineReads ? Effect.fail(`git could not read ${path}`) : Effect.succeed(textIn(input.baseline, path))),
             changedPackages: input.changedPackages,
+            targets,
             units,
           });
         }),
@@ -96,6 +120,7 @@ async function planOf(input: Scenario): Promise<SelectionPlan> {
             Layer.provideMerge(FetchHttpClient.layer),
           ),
         ),
+        Effect.result,
       ),
     );
   } finally {
@@ -103,37 +128,57 @@ async function planOf(input: Scenario): Promise<SelectionPlan> {
   }
 }
 
+async function planOf(input: Scenario): Promise<PlanResult> {
+  const result = await planResultOf(input);
+  if (Result.isFailure(result)) throw new Error(`unexpected plan failure: ${result.failure}`);
+  return result.success;
+}
+
 const EVERY_TEST = "every test";
 
+/** All decisions across all targets in a plan result. */
+const allDecisionsOf = (result: PlanResult) => result.plan.targets.flatMap((targetPlan) => targetPlan.decisions);
+
 /** The units the plan runs, sorted, or that every test runs. */
-const runsOf = (plan: SelectionPlan): ReadonlyArray<string> | typeof EVERY_TEST =>
-  plan._tag === "FullRun" ? EVERY_TEST : plan.decisions.flatMap((decision) => (decision._tag === "Run" ? [decision.unit.id] : [])).sort();
+const runsOf = (result: PlanResult): ReadonlyArray<string> | typeof EVERY_TEST =>
+  Option.isSome(result.maybeFullRunReason)
+    ? EVERY_TEST
+    : allDecisionsOf(result)
+        .flatMap((decision) => (decision._tag === "Run" ? [decision.unit.id] : []))
+        .sort();
+
+/** The units the plan runs for a specific target id, sorted. */
+const runsForTarget = (result: PlanResult, targetId: string): ReadonlyArray<string> =>
+  result.plan.targets
+    .filter(({ target }) => target.id === targetId)
+    .flatMap(({ decisions }) => decisions.flatMap((decision) => (decision._tag === "Run" ? [decision.unit.id] : [])))
+    .sort();
 
 const reasonText = (reason: SelectionReason): string => {
-  if (reason._tag === "Reaches") return `reaches ${describeDeclaration(reason.change.declaration)} through ${reason.via.map(describeDeclaration).join(" → ")}`;
-  if (reason._tag === "Widened") return `${reason.why}, in ${describeDeclaration(reason.through)}`;
-  if (reason._tag === "UsesPackage") return `uses ${reason.name}, in ${describeDeclaration(reason.through)}`;
-  return `reads ${reason.path}, in ${describeDeclaration(reason.through)}`;
+  if (reason._tag === "Reaches") return `reaches ${describeDeclaration(reason.change)} through ${reason.via.map(describeDeclaration).join(" → ")}`;
+  if (reason._tag === "UnitChanged") return "unit changed";
+  if (reason._tag === "Widened") return `${reason.why}, in ${describeDeclaration(reason.construct)}`;
+  if (reason._tag === "FullRun") return reason.why;
+  return reason.input._tag === "File" ? `reads ${reason.input.path}` : `uses ${reason.input.names.join(", ")}`;
 };
 
 /** Checks which units run, and on a mismatch shows why the plan ran each one it ran. */
-const expectRuns = (plan: SelectionPlan, expected: ReadonlyArray<string> | typeof EVERY_TEST): void => {
-  const why =
-    plan._tag === "FullRun"
-      ? { [EVERY_TEST]: plan.why }
-      : Object.fromEntries(plan.decisions.flatMap((decision) => (decision._tag === "Run" ? [[decision.unit.id, decision.reasons.map(reasonText)]] : [])));
-  expect({ runs: runsOf(plan), why }).toEqual({ runs: expected, why: expect.any(Object) });
+const expectRuns = (result: PlanResult, expected: ReadonlyArray<string> | typeof EVERY_TEST): void => {
+  const why = Option.isSome(result.maybeFullRunReason)
+    ? { [EVERY_TEST]: result.maybeFullRunReason.value }
+    : Object.fromEntries(allDecisionsOf(result).flatMap((decision) => (decision._tag === "Run" ? [[decision.unit.id, decision.reasons.map(reasonText)]] : [])));
+  expect({ runs: runsOf(result), why }).toEqual({ runs: expected, why: expect.any(Object) });
 };
 
 /** Each changed declaration with what changed, as the report names them. */
-const changesOf = (plan: SelectionPlan): ReadonlyArray<string> =>
-  plan._tag === "FullRun" ? [] : plan.changes.map(({ declaration, kind }) => `${describeDeclaration(declaration)}: ${kind._tag}`);
+const changesOf = (result: PlanResult): ReadonlyArray<string> =>
+  Option.isSome(result.maybeFullRunReason) ? [] : result.plan.changes.map(({ declaration, kind }) => `${describeDeclaration(declaration)}: ${kind._tag}`);
 
 /** The kinds of reason the plan gives for running a unit. */
-const reasonTagsOf = (plan: SelectionPlan, unit: string): ReadonlyArray<string> =>
-  plan._tag === "FullRun"
+const reasonTagsOf = (result: PlanResult, unit: string): ReadonlyArray<string> =>
+  Option.isSome(result.maybeFullRunReason)
     ? []
-    : plan.decisions.flatMap((decision) => (decision._tag === "Run" && decision.unit.id === unit ? decision.reasons.map((reason) => reason._tag) : []));
+    : allDecisionsOf(result).flatMap((decision) => (decision._tag === "Run" && decision.unit.id === unit ? decision.reasons.map((reason) => reason._tag) : []));
 
 const testFile = (imports: string, body: string): string => `import { expect, test } from "bun:test";\n${imports}\ntest("case", () => {\n${body}\n});\n`;
 
@@ -261,7 +306,7 @@ test(
   async () => {
     const plan = await planOf({ ...scenario(BASE, withFiles(WARNING_CHANGED)), failBaselineReads: true });
     expect(runsOf(plan)).toBe(EVERY_TEST);
-    expect(plan._tag === "FullRun" && plan.why).toContain("git could not read src/billing.ts");
+    expect(Option.getOrElse(plan.maybeFullRunReason, () => "")).toContain("git could not read src/billing.ts");
   },
   TIMEOUT_MS,
 );
@@ -275,18 +320,36 @@ test(
 );
 
 test(
-  "plans a unit that starts at an app module the same way as a test file",
+  "plans an ordinary test and a registered flow through the same walk",
   async () => {
     const files = withFiles({
       "src/app.ts": 'import { report } from "./report";\n// An app entry renders when it loads.\nprocess.stdout.write(report(90));\n',
+      "src/pages.ts": [
+        'import { billingWarning, signInLabel } from "./billing";',
+        "export function BillingScreen(): string { return billingWarning(90); }",
+        'export function SignInScreen(): string { return signInLabel("Ann"); }',
+        "",
+      ].join("\n"),
     });
-    const flow = { id: "e2e/billing.flow", entryFiles: ["src/app.ts"] };
-    expect(runsOf(await planOf({ ...scenario(files, { ...files, ...WARNING_CHANGED }), extraUnits: [flow] }))).toEqual([
+    const moduleFlow: RunnableUnit = {
+      id: "e2e/billing.flow",
+      target: DEFAULT_TARGET_ID,
+      entryPoints: [EntryPoint.Module({ file: "src/app.ts" })],
+      extraDependencies: [],
+    };
+    const exportFlow: RunnableUnit = {
+      id: "e2e/billing-screen.flow",
+      target: DEFAULT_TARGET_ID,
+      entryPoints: [EntryPoint.Export({ file: "src/pages.ts", name: "BillingScreen" })],
+      extraDependencies: [],
+    };
+    expectRuns(await planOf({ ...scenario(files, { ...files, ...WARNING_CHANGED }), extraUnits: [moduleFlow, exportFlow] }), [
+      "e2e/billing-screen.flow",
       "e2e/billing.flow",
       "src/billing.test.ts",
       "src/report.test.ts",
     ]);
-    expectRuns(await planOf({ ...scenario(files, { ...files, ...SIGN_IN_CHANGED }), extraUnits: [flow] }), ["src/sign-in.test.ts"]);
+    expectRuns(await planOf({ ...scenario(files, { ...files, ...SIGN_IN_CHANGED }), extraUnits: [moduleFlow, exportFlow] }), ["src/sign-in.test.ts"]);
   },
   TIMEOUT_MS,
 );
@@ -632,7 +695,7 @@ test(
   async () => {
     const plan = await planOf(scenario(withFiles({ "assets/logo.svg": "<svg/>\n" }), withFiles({ "assets/logo.svg": "<svg></svg>\n" })));
     expect(runsOf(plan)).toBe(EVERY_TEST);
-    expect(plan._tag === "FullRun" && plan.why).toContain("assets/logo.svg");
+    expect(Option.getOrElse(plan.maybeFullRunReason, () => "")).toContain("assets/logo.svg");
   },
   TIMEOUT_MS,
 );
@@ -764,11 +827,11 @@ test(
   async () => {
     const guidePlan = await planOf(scenario(withFiles({ "docs/guide.md": "# Guide\n" }), withFiles({ "docs/guide.md": "# Guide v2\n" })));
     expectRuns(guidePlan, EVERY_TEST);
-    expect(guidePlan._tag === "FullRun" && guidePlan.why).toContain("docs/guide.md");
+    expect(Option.getOrElse(guidePlan.maybeFullRunReason, () => "")).toContain("docs/guide.md");
 
     const designPagePlan = await planOf(scenario(withFiles({ "design/page.md": "# Page\n" }), withFiles({ "design/page.md": "# Page v2\n" })));
     expectRuns(designPagePlan, EVERY_TEST);
-    expect(designPagePlan._tag === "FullRun" && designPagePlan.why).toContain("design/page.md");
+    expect(Option.getOrElse(designPagePlan.maybeFullRunReason, () => "")).toContain("design/page.md");
   },
   TIMEOUT_MS,
 );
@@ -1003,6 +1066,256 @@ test(
     expectRuns(plan, ["src/eval-dynamic-cwd.test.ts", "src/eval-dynamic-import.test.ts", "src/sign-in.test.ts"]);
     expect(reasonTagsOf(plan, "src/eval-dynamic-import.test.ts")).toEqual(["Widened"]);
     expect(reasonTagsOf(plan, "src/eval-dynamic-cwd.test.ts")).toEqual(["Widened"]);
+  },
+  TIMEOUT_MS,
+);
+
+// Step 3: registered units, multi-target moduleSuffixes, extraDependencies, canonical digest, and missing entry points.
+
+test(
+  "selects the web test that imports a JSON file and the whole ordered Android flow that declares it, once each, and no other flow",
+  async () => {
+    const files: Files = {
+      ...BASE,
+      "fixtures/account.json": '{ "plan": "pro" }\n',
+      "src/app.ts": 'import { billingWarning } from "./billing";\nexport const main = (): string => billingWarning(90);\n',
+      "e2e/billing.e2e.ts": 'import account from "../fixtures/account.json";\nexport const run = (): string => account.plan;\n',
+      "e2e/sign-in.e2e.ts": 'import { signInLabel } from "../src/billing";\nexport const run = (): string => signInLabel("Ann");\n',
+      "e2e/native/billing.yaml": "appId: com.example.app\n---\n- launchApp\n",
+      "e2e/native/sign-in.yaml": "appId: com.example.app\n---\n- launchApp\n",
+    };
+    const webTarget: UnitTarget = { id: "web", moduleSuffixes: [".web", ""] };
+    const androidTarget: UnitTarget = { id: "android", moduleSuffixes: [".android", ".native", ""] };
+    const appEntry = EntryPoint.Module({ file: "src/app.ts" });
+    const units: ReadonlyArray<RunnableUnit> = [
+      { id: "e2e/billing.e2e.ts", target: "web", entryPoints: [EntryPoint.Module({ file: "e2e/billing.e2e.ts" }), appEntry], extraDependencies: [] },
+      { id: "e2e/sign-in.e2e.ts", target: "web", entryPoints: [EntryPoint.Module({ file: "e2e/sign-in.e2e.ts" }), appEntry], extraDependencies: [] },
+      { id: "e2e/native/billing.yaml", target: "android", entryPoints: [appEntry], extraDependencies: ["fixtures/account.json"] },
+      { id: "e2e/native/sign-in.yaml", target: "android", entryPoints: [appEntry], extraDependencies: [] },
+    ];
+    const result = await planOf({
+      ...scenario(files, { ...files, "fixtures/account.json": '{ "plan": "team" }\n' }),
+      targets: [webTarget, androidTarget],
+      overrideUnits: Option.some(units),
+    });
+    expect(runsForTarget(result, "web")).toEqual(["e2e/billing.e2e.ts"]);
+    expect(runsForTarget(result, "android")).toEqual(["e2e/native/billing.yaml"]);
+    expectRuns(result, ["e2e/billing.e2e.ts", "e2e/native/billing.yaml"]);
+    expect(reasonTagsOf(result, "e2e/billing.e2e.ts")).toEqual(["ReadsInput"]);
+    expect(reasonTagsOf(result, "e2e/native/billing.yaml")).toEqual(["ReadsInput"]);
+  },
+  TIMEOUT_MS,
+);
+
+test(
+  "a file one unit declares covers no other unit",
+  async () => {
+    const files: Files = {
+      ...BASE,
+      "fixtures/account.json": '{ "plan": "pro" }\n',
+      "src/app.ts": 'import { billingWarning } from "./billing";\nexport const main = (): string => billingWarning(90);\n',
+      "e2e/native/billing.yaml": "appId: com.example.app\n---\n- launchApp\n",
+      "e2e/native/sign-in.yaml": "appId: com.example.app\n---\n- launchApp\n",
+      // Reads through a computed path without naming or declaring fixtures/account.json: must still run.
+      "src/computed-reader.test.ts": testFile(
+        'import { readFileSync } from "node:fs";\nimport { join } from "node:path";',
+        '  let folder = "fix" + "tures";\n  expect(readFileSync(join(process.cwd(), folder, "acc" + "ount.json"), "utf8").length).toBeGreaterThan(0);',
+      ),
+    };
+    const androidTarget: UnitTarget = { id: "android", moduleSuffixes: [".android", ".native", ""] };
+    const appEntry = EntryPoint.Module({ file: "src/app.ts" });
+    const extraUnits: ReadonlyArray<RunnableUnit> = [
+      { id: "e2e/native/billing.yaml", target: "android", entryPoints: [appEntry], extraDependencies: ["fixtures/account.json"] },
+      { id: "e2e/native/sign-in.yaml", target: "android", entryPoints: [appEntry], extraDependencies: [] },
+    ];
+    const result = await planOf({
+      ...scenario(files, { ...files, "fixtures/account.json": '{ "plan": "team" }\n' }),
+      targets: [DEFAULT_UNIT_TARGET, androidTarget],
+      extraUnits,
+    });
+    // billing.yaml declared fixtures/account.json so it runs; sign-in.yaml did not declare it so it is skipped;
+    // computed-reader.test.ts is NOT excused by billing.yaml's declaration and still runs via Widened.
+    expect(runsForTarget(result, "android")).toEqual(["e2e/native/billing.yaml"]);
+    expect(runsForTarget(result, DEFAULT_TARGET_ID)).toEqual(["src/computed-reader.test.ts"]);
+    expect(reasonTagsOf(result, "e2e/native/billing.yaml")).toEqual(["ReadsInput"]);
+    expect(reasonTagsOf(result, "src/computed-reader.test.ts")).toEqual(["Widened"]);
+  },
+  TIMEOUT_MS,
+);
+
+test(
+  "x.web.ts runs web target units and not android target units",
+  async () => {
+    const files = (webText: string, androidText: string): Files => ({
+      "src/x.ts": 'export const label = (): string => "base";\n',
+      "src/x.web.ts": `export const label = (): string => ${webText};\n`,
+      "src/x.android.ts": `export const label = (): string => ${androidText};\n`,
+      "src/app.ts": 'import { label } from "./x";\nexport function Screen(): string {\n  return label();\n}\n',
+    });
+    const webTarget: UnitTarget = { id: "web", moduleSuffixes: [".web", ""] };
+    const androidTarget: UnitTarget = { id: "android", moduleSuffixes: [".android", ".native", ""] };
+    const units: ReadonlyArray<RunnableUnit> = [
+      { id: "e2e/web.e2e.ts", target: "web", entryPoints: [EntryPoint.Export({ file: "src/app.ts", name: "Screen" })], extraDependencies: [] },
+      { id: "e2e/android.yaml", target: "android", entryPoints: [EntryPoint.Export({ file: "src/app.ts", name: "Screen" })], extraDependencies: [] },
+    ];
+
+    const webEdit = await planOf({
+      ...scenario(files('"web-v1"', '"android-v1"'), files('"web-v2"', '"android-v1"')),
+      targets: [webTarget, androidTarget],
+      overrideUnits: Option.some(units),
+    });
+    expect(runsForTarget(webEdit, "web")).toEqual(["e2e/web.e2e.ts"]);
+    expect(runsForTarget(webEdit, "android")).toEqual([]);
+
+    const androidEdit = await planOf({
+      ...scenario(files('"web-v1"', '"android-v1"'), files('"web-v1"', '"android-v2"')),
+      targets: [webTarget, androidTarget],
+      overrideUnits: Option.some(units),
+    });
+    expect(runsForTarget(androidEdit, "web")).toEqual([]);
+    expect(runsForTarget(androidEdit, "android")).toEqual(["e2e/android.yaml"]);
+  },
+  TIMEOUT_MS,
+);
+
+test(
+  "a Maestro subflow reaches its flow",
+  async () => {
+    const files: Files = {
+      ...BASE,
+      "src/app.ts": 'import { billingWarning } from "./billing";\nexport const main = (): string => billingWarning(90);\n',
+      "e2e/native/billing.yaml": "appId: com.example.app\n---\n- runFlow: subflows/login.yaml\n",
+      "e2e/native/sign-in.yaml": "appId: com.example.app\n---\n- launchApp\n",
+      "e2e/native/subflows/login.yaml": "appId: com.example.app\n---\n- tapOn: Sign in\n",
+    };
+    const androidTarget: UnitTarget = { id: "android", moduleSuffixes: [".android", ".native", ""] };
+    const appEntry = EntryPoint.Module({ file: "src/app.ts" });
+    const units: ReadonlyArray<RunnableUnit> = [
+      { id: "e2e/native/billing.yaml", target: "android", entryPoints: [appEntry], extraDependencies: ["e2e/native/subflows/login.yaml"] },
+      { id: "e2e/native/sign-in.yaml", target: "android", entryPoints: [appEntry], extraDependencies: [] },
+    ];
+    const result = await planOf({
+      ...scenario(files, { ...files, "e2e/native/subflows/login.yaml": "appId: com.example.app\n---\n- tapOn: Log in\n" }),
+      targets: [DEFAULT_UNIT_TARGET, androidTarget],
+      extraUnits: units,
+    });
+    expect(runsForTarget(result, "android")).toEqual(["e2e/native/billing.yaml"]);
+    expect(runsForTarget(result, DEFAULT_TARGET_ID)).toEqual([]);
+  },
+  TIMEOUT_MS,
+);
+
+test(
+  "shuffled file and unit order gives an equal digest",
+  async () => {
+    const files: Files = {
+      ...BASE,
+      "fixtures/a.json": '{ "v": 1 }\n',
+      "src/app.ts": 'import { report } from "./report";\nexport const run = (): string => report(90);\n',
+    };
+    const webTarget: UnitTarget = { id: "web", moduleSuffixes: [".web", ""] };
+    const androidTarget: UnitTarget = { id: "android", moduleSuffixes: [".android", ".native", ""] };
+    const extraUnits: ReadonlyArray<RunnableUnit> = [
+      {
+        id: "e2e/z-flow.yaml",
+        target: "android",
+        entryPoints: [EntryPoint.Module({ file: "src/app.ts" }), EntryPoint.Export({ file: "src/app.ts", name: "run" })],
+        extraDependencies: ["fixtures/a.json", "fixtures"],
+      },
+      {
+        id: "e2e/a-flow.e2e.ts",
+        target: "web",
+        entryPoints: [EntryPoint.Export({ file: "src/app.ts", name: "run" }), EntryPoint.Module({ file: "src/app.ts" })],
+        extraDependencies: ["fixtures", "fixtures/a.json"],
+      },
+    ];
+    const forward = await planOf({
+      ...scenario(files, { ...files, ...WARNING_CHANGED }),
+      targets: [DEFAULT_UNIT_TARGET, webTarget, androidTarget],
+      extraUnits,
+    });
+    const shuffled = await planOf({
+      ...scenario(files, { ...files, ...WARNING_CHANGED }),
+      targets: [DEFAULT_UNIT_TARGET, webTarget, androidTarget],
+      extraUnits: Arr.reverse(extraUnits),
+      reverseFileOrder: true,
+      reverseUnitOrder: true,
+    });
+    expect(forward.plan.digest).toMatch(/^[0-9a-f]{64}$/);
+    expect(shuffled.plan.digest).toBe(forward.plan.digest);
+    expect(shuffled.plan).toEqual(forward.plan);
+  },
+  TIMEOUT_MS,
+);
+
+test(
+  "extraDependencies never removes a unit",
+  async () => {
+    const files: Files = {
+      ...BASE,
+      "fixtures/unchanged.json": '{ "ok": true }\n',
+      "src/app.ts": 'import { report } from "./report";\nexport const run = (): string => report(90);\n',
+    };
+    const withoutExtras: RunnableUnit = {
+      id: "e2e/billing.flow",
+      target: DEFAULT_TARGET_ID,
+      entryPoints: [EntryPoint.Export({ file: "src/app.ts", name: "run" })],
+      extraDependencies: [],
+    };
+    const withExtras: RunnableUnit = {
+      ...withoutExtras,
+      extraDependencies: ["fixtures/unchanged.json"],
+    };
+    const planWithout = await planOf({ ...scenario(files, { ...files, ...WARNING_CHANGED }), extraUnits: [withoutExtras] });
+    const planWith = await planOf({ ...scenario(files, { ...files, ...WARNING_CHANGED }), extraUnits: [withExtras] });
+    expectRuns(planWithout, ["e2e/billing.flow", "src/billing.test.ts", "src/report.test.ts"]);
+    expectRuns(planWith, ["e2e/billing.flow", "src/billing.test.ts", "src/report.test.ts"]);
+  },
+  TIMEOUT_MS,
+);
+
+test(
+  "missing registered entry point fails with a clear message",
+  async () => {
+    const files: Files = {
+      ...BASE,
+      "src/pages/X.tsx": "export function Present(): number {\n  return 1;\n}\n",
+    };
+    const missingExport: RunnableUnit = {
+      id: "e2e/a.e2e.ts",
+      target: DEFAULT_TARGET_ID,
+      entryPoints: [EntryPoint.Export({ file: "src/pages/X.tsx", name: "X" })],
+      extraDependencies: [],
+    };
+    const failedExport = await planResultOf({
+      ...scenario(files, { ...files, ...WARNING_CHANGED }),
+      extraUnits: [missingExport],
+    });
+    expect(failedExport).toEqual(Result.fail("unit e2e/a.e2e.ts: src/pages/X.tsx has no export X"));
+
+    const missingFile: RunnableUnit = {
+      id: "e2e/b.e2e.ts",
+      target: DEFAULT_TARGET_ID,
+      entryPoints: [EntryPoint.Module({ file: "src/pages/Missing.tsx" })],
+      extraDependencies: [],
+    };
+    const failedFile = await planResultOf({
+      ...scenario(files, { ...files, ...WARNING_CHANGED }),
+      extraUnits: [missingFile],
+    });
+    expect(failedFile).toEqual(Result.fail("unit e2e/b.e2e.ts: entry point file src/pages/Missing.tsx does not exist"));
+
+    const unknownTarget: RunnableUnit = {
+      id: "e2e/c.e2e.ts",
+      target: "ios",
+      entryPoints: [EntryPoint.Module({ file: "src/billing.ts" })],
+      extraDependencies: [],
+    };
+    const failedTarget = await planResultOf({
+      ...scenario(files, { ...files, ...WARNING_CHANGED }),
+      extraUnits: [unknownTarget],
+    });
+    expect(failedTarget).toEqual(Result.fail('unit e2e/c.e2e.ts: unknown target "ios"'));
   },
   TIMEOUT_MS,
 );

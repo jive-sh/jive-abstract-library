@@ -13,7 +13,7 @@ import { Console, Effect, Option, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
 import { libraryModules } from "../../modules";
 import { layerLive } from "../../modules/layer";
-import type { PhaseTime, SelectionPlan } from "../../modules/selection-plan/plan-types";
+import type { PhaseTime, PlanResult } from "../../modules/selection-plan/plan-types";
 import { runWithLayer } from "../../public/cicd-command";
 import { command, flag } from "../../public/cli/tree";
 import {
@@ -39,7 +39,7 @@ interface Row {
   readonly fullRunWhy: Option.Option<string>;
   readonly misses: ReadonlyArray<string>;
   readonly phases: ReadonlyArray<PhaseTime>;
-  readonly plan: SelectionPlan;
+  readonly planResult: PlanResult;
 }
 
 function* measureCommit(input: { readonly commit: string; readonly parent: string; readonly plansOnly: boolean }): EffectGen<Row, string, EvidenceModules> {
@@ -55,7 +55,7 @@ function* measureCommit(input: { readonly commit: string; readonly parent: strin
     changedFiles: changes.files,
     readBaselineFile: (path) => Effect.gen(() => git.readFileAtCommit({ commit: parent, path })),
   });
-  const planned = new Set(planRuns({ plan: selections.plan, testFiles: selections.testFiles }));
+  const planned = new Set(planRuns({ planResult: selections.planResult, testFiles: selections.testFiles }));
   const misses: ReadonlyArray<string> = plansOnly ? [] : yield* missesOf({ parent, planned, testFiles: selections.testFiles });
 
   return {
@@ -66,10 +66,10 @@ function* measureCommit(input: { readonly commit: string; readonly parent: strin
     planRuns: planned.size,
     planMs: selections.planMs,
     testFiles: selections.testFiles.length,
-    fullRunWhy: selections.plan._tag === "FullRun" ? Option.some(selections.plan.why) : Option.none(),
+    fullRunWhy: selections.planResult.maybeFullRunReason,
     misses,
-    phases: selections.plan.phases,
-    plan: selections.plan,
+    phases: selections.planResult.phases,
+    planResult: selections.planResult,
   };
 }
 
@@ -109,7 +109,7 @@ const markdown = (rows: ReadonlyArray<Row>): string => {
     `Misses: ${rows.reduce((total, row) => total + row.misses.length, 0)} over ${rows.length} commits.`,
     `The plan runs fewer test files than the file graph for ${fewer} of ${rows.length} commits; ${fileLevelTotal} file-graph runs against ${plannedTotal} planned.`,
     "",
-    reasonSummary(rows.map(({ plan }) => plan)),
+    reasonSummary(rows.map(({ planResult }) => planResult)),
   ].join("\n");
 };
 

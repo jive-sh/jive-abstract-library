@@ -1,5 +1,5 @@
 import { BunFileSystem } from "@effect/platform-bun";
-import { Array as Arr, Cause, Data, Effect, FileSystem, Layer, Option, Record, Result, Schema, pipe } from "effect";
+import { Array as Arr, Data, Effect, FileSystem, Layer, Option, Record, Result, Schema, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
 import { basename, resolve } from "node:path";
 import { LOCK_RETRY_BUDGET, retryWhileBrieflyLocked } from "../modules/os-platform/briefly-locked";
@@ -27,10 +27,10 @@ import {
   listExistingPackageFiles,
   resolveAffectedFiles,
   selectCandidatesFromGraph,
-  selectTestsFromGraph,
   type PackageDependencyGraph,
 } from "../modules/test-selection/affected-files";
-import { reportLines } from "../modules/selection-plan/report";
+import { DEFAULT_TARGET_ID, DEFAULT_UNIT_TARGET, type PlanResult } from "../modules/selection-plan/plan-types";
+import { formatDecisionLines } from "../modules/selection-plan/report";
 import { readGlobalToolingConfig } from "../modules/test-selection/impl";
 import { ChangeImpact, TestSelection } from "../modules/test-selection/interface";
 import { TEST_FILE, hasTestFile } from "../modules/test-selection/test-files";
@@ -41,6 +41,7 @@ import type { CliError } from "./cli/run";
 import { command, flag, type BooleanFlag, type Command } from "./cli/tree";
 import { runLibraryHookWithEnv } from "./library-hook";
 import { auditPackageManifest, type PackageJsonSchemaSource, type PackageManifestValidator } from "./package-schema";
+import { Baseline, EntryPoint, type RunnableUnit, type SelectionPlan, type UnitTarget } from "./selection";
 import { AUDIT_BASE_ENV, AUDIT_FULL_ENV, ChangedFiles, findChangedFiles, isFullAuditRequested } from "./test-selection";
 
 /** Files whose modification alone cannot affect TypeScript type-checking (e.g. documentation or Renovate config). */
@@ -66,10 +67,19 @@ export type AuditCommandFlags = {
 /** A `cicd audit` CLI command with an `--all` flag for forcing a full audit locally or in CI. */
 export type AuditCommand = Command<AuditCommandFlags, CliError, never>;
 
+/** Targets and runnable units registered by an abstract for compiler-resolved selection. */
+export interface RegisteredUnits {
+  readonly targets: ReadonlyArray<UnitTarget>;
+  readonly units: ReadonlyArray<RunnableUnit>;
+}
+
+/** Callback registering custom targets and runnable units from the package's tracked files. */
+export type RegisterUnits<R = never> = (trackedFiles: ReadonlyArray<string>) => Effect.Effect<RegisteredUnits, string, R>;
+
 /**
- * Shared change-detection, affected-graph, scratch-directory, and timing context computed once per audit run
- * and inherited by every phase and lint extension across `jive-abstract-library`, `jive-abstract-abstraction`,
- * and downstream `jive-abstract-*` packages.
+ * Shared change-detection, compiler-resolved selection plan, scratch-directory, and timing context computed once per
+ * audit run and inherited by every phase, custom build target handler, and lint extension across
+ * `jive-abstract-library`, `jive-abstract-abstraction`, and downstream `jive-abstract-*` packages.
  */
 export interface AuditContext {
   /** Absolute path to the package root directory being audited. */
@@ -80,6 +90,8 @@ export interface AuditContext {
   readonly changed: ChangedFiles;
   /** Structural change impact (`Everything` or `Scoped` with dirty files/packages). */
   readonly impact: ChangeImpact;
+  /** Compiler-resolved selection plan across all registered targets and units. */
+  readonly selection: SelectionPlan;
   /** Directly changed files (`/`-separated from `rootDir`); empty when no comparison baseline exists. */
   readonly changedFiles: ReadonlyArray<string>;
   /** Reverse-dependency closure (including `import type` edges), or `None` when `isFullAudit` is true. */
@@ -90,7 +102,7 @@ export interface AuditContext {
   readonly isFullAudit: boolean;
   /** Reason full audit is active (`Some(reason)` when `isFullAudit`, `None` when scoped). */
   readonly maybeFullAuditReason: Option.Option<string>;
-  /** Selects which of `candidateFiles` depend on the current change using the shared runtime import & string-literal graph. */
+  /** Selects which of `candidateFiles` depend on the current change, delegating to `selection` for planned units. */
   readonly selectAffected: (candidateFiles: ReadonlyArray<string>) => TestSelection;
   /** Allocates a temporary directory outside `dist/` and guarantees removal on success, failure, or interruption. */
   readonly withScratchDir: <A, R>(name: string, use: (dir: string) => Effect.Effect<A, string, R>) => Effect.Effect<A, string, R>;
@@ -139,9 +151,9 @@ export interface AuditLintExtension<R = never> {
 export type AuditBuildTargetMode = Data.TaggedEnum<{
   /** Verify and smoke-test compiled platform binaries on platform targets (`darwin-*`, `linux-*`, `windows-*`). */
   LibraryDefault: {};
-  /** Delegate target dispatch to a custom handler; returning `"handled"` finishes early, `"continue"` runs source audit. */
+  /** Delegate target dispatch to a custom handler receiving `{ target, context }`; returning `"handled"` finishes early, `"continue"` runs source audit. */
   Custom: {
-    readonly handle: (target: string) => Effect.Effect<"handled" | "continue", string>;
+    readonly handle: (input: { readonly target: string; readonly context: AuditContext }) => Effect.Effect<"handled" | "continue", string>;
   };
 }>;
 export const AuditBuildTargetMode = Data.taggedEnum<AuditBuildTargetMode>();
@@ -165,8 +177,7 @@ export interface AuditManifestConfig<A, I> {
   readonly validate: PackageManifestValidator<A>;
 }
 
-/** Configuration for executing an extensible audit suite via `runAuditSuite`. */
-export interface RunAuditInput<A, I, R = never> {
+interface RunAuditInputBase<A, I, R = never> {
   /** Manifest and `package.schema.json` check, or `None` to skip manifest validation (for example when delegated). */
   readonly maybeManifest: Option.Option<AuditManifestConfig<A, I>>;
   /** Extra file matchers that force a full audit whenever any changed file matches. */
@@ -183,13 +194,20 @@ export interface RunAuditInput<A, I, R = never> {
   readonly forceFullAudit: boolean;
 }
 
-/** Configuration for creating an abstract's `cicd audit` CLI command via `defineAuditCommand`. */
-export interface DefineAuditCommandInput<A, I, R = never, E = never> {
+/** Configuration for executing an extensible audit suite via `runAuditSuite`. */
+export type RunAuditInput<A, I, R = never> =
+  | RunAuditInputBase<A, I, R>
+  | (RunAuditInputBase<A, I, R> & {
+      /** Registers custom targets and runnable units (defaults to ordinary test files on target `"base"`). */
+      readonly registerUnits: RegisterUnits<R>;
+    });
+
+interface DefineAuditCommandInputBase<A, I, R = never, E = never> {
   /** Exact package name of the abstract owning this audit command (used on CI telemetry metrics). */
   readonly abstraction: string;
   /** Help text for the `cicd audit` subcommand. */
   readonly description: string;
-  /** Additional Effect layer needed by custom `lintExtensions` or `phases` (`Layer.empty` when none). */
+  /** Additional Effect layer needed by custom `lintExtensions`, `phases`, or `registerUnits` (`Layer.empty` when none). */
   readonly layer: Layer.Layer<R, E, never>;
   readonly maybeManifest: Option.Option<AuditManifestConfig<A, I>>;
   readonly globalInputMatchers: ReadonlyArray<(path: string) => boolean>;
@@ -198,6 +216,14 @@ export interface DefineAuditCommandInput<A, I, R = never, E = never> {
   readonly buildTargetMode: AuditBuildTargetMode;
   readonly baseAuditMode: BaseAuditMode;
 }
+
+/** Configuration for creating an abstract's `cicd audit` CLI command via `defineAuditCommand`. */
+export type DefineAuditCommandInput<A, I, R = never, E = never> =
+  | DefineAuditCommandInputBase<A, I, R, E>
+  | (DefineAuditCommandInputBase<A, I, R, E> & {
+      /** Registers custom targets and runnable units (defaults to ordinary test files on target `"base"`). */
+      readonly registerUnits: RegisterUnits<R>;
+    });
 
 type AuditCoreModules =
   | LibraryModules.OSPlatform
@@ -213,35 +239,114 @@ interface ResolvedAuditState {
   readonly context: AuditContext;
   readonly affected: AffectedFiles;
   readonly maybeGraph: Option.Option<PackageDependencyGraph>;
+  readonly planResult: PlanResult;
 }
+
+type ResolveAuditContextInput<R = never> =
+  | {
+      readonly forceFullAudit: boolean;
+      readonly globalInputMatchers: ReadonlyArray<(path: string) => boolean>;
+    }
+  | {
+      readonly forceFullAudit: boolean;
+      readonly globalInputMatchers: ReadonlyArray<(path: string) => boolean>;
+      readonly registerUnits: RegisterUnits<R>;
+    };
 
 /**
  * Computes the shared `AuditContext` once for the current working directory, combining CI pipeline history or local
- * git baseline detection, structural `package.json`/`bun.lock` diffing, custom `globalInputMatchers`, and the single
- * runtime + type-aware import graph.
+ * git baseline detection, structural `package.json`/`bun.lock` diffing, custom `globalInputMatchers`, lint-scoping
+ * reverse dependencies, and the compiler-resolved `SelectionPlan`.
  */
-export function resolveAuditContext(input: {
-  readonly forceFullAudit: boolean;
-  readonly globalInputMatchers: ReadonlyArray<(path: string) => boolean>;
-}): Effect.Effect<
+export function resolveAuditContext<R = never>(
+  input: ResolveAuditContextInput<R>,
+): Effect.Effect<
   AuditContext,
   string,
-  LibraryModules.OSPlatform | LibraryModules.Git | LibraryModules.PipelineHistory | LibraryModules.TestSelection | FileSystem.FileSystem
+  | LibraryModules.OSPlatform
+  | LibraryModules.Git
+  | LibraryModules.PipelineHistory
+  | LibraryModules.TestSelection
+  | LibraryModules.SelectionPlan
+  | FileSystem.FileSystem
+  | R
 > {
-  return Effect.map(resolveAuditState(input), ({ context }) => context);
+  const maybeRegisterUnits = "registerUnits" in input ? Option.some(input.registerUnits) : Option.none<RegisterUnits<R>>();
+  return Effect.map(
+    resolveAuditState({
+      forceFullAudit: input.forceFullAudit,
+      globalInputMatchers: input.globalInputMatchers,
+      maybeRegisterUnits,
+    }),
+    ({ context }) => context,
+  );
 }
 
-function resolveAuditState(input: {
+const baselineFromChanged = (changed: ChangedFiles): Baseline => {
+  if (changed._tag === "Unavailable") return Baseline.Missing({ reason: changed.reason });
+  if (changed.runUrl.startsWith("local:")) {
+    return Baseline.LocalBase({ commitSha: changed.commitSha, refName: changed.runUrl.slice("local:".length) });
+  }
+  return Baseline.PassedRun({ commitSha: changed.commitSha, runUrl: changed.runUrl });
+};
+
+function selectFromPlan(input: {
+  readonly planResult: PlanResult;
+  readonly affected: AffectedFiles;
+  readonly maybeGraph: Option.Option<PackageDependencyGraph>;
+  readonly candidateFiles: ReadonlyArray<string>;
+}): TestSelection {
+  const { planResult, affected, maybeGraph, candidateFiles } = input;
+  if (Option.isSome(planResult.maybeFullRunReason)) {
+    return TestSelection.Everything({ reason: planResult.maybeFullRunReason.value });
+  }
+  if (candidateFiles.length === 0) {
+    return TestSelection.Affected({ testFiles: [], total: 0 });
+  }
+  const plannedRuns = new Map<string, boolean>();
+  for (const targetPlan of planResult.plan.targets) {
+    for (const decision of targetPlan.decisions) {
+      const previous = Option.getOrElse(Option.fromUndefinedOr(plannedRuns.get(decision.unit.id)), () => false);
+      plannedRuns.set(decision.unit.id, previous || decision._tag === "Run");
+    }
+  }
+  const unknown = candidateFiles.filter((file) => !plannedRuns.has(file));
+  if (unknown.length === 0) {
+    return TestSelection.Affected({
+      testFiles: candidateFiles.filter((file) => Option.contains(Option.fromUndefinedOr(plannedRuns.get(file)), true)),
+      total: candidateFiles.length,
+    });
+  }
+  const fallback = selectCandidatesFromGraph({ affected, maybeGraph, candidateFiles: unknown });
+  if (fallback._tag === "Everything") return fallback;
+  const fallbackSet = new Set(fallback.testFiles);
+  return TestSelection.Affected({
+    testFiles: candidateFiles.filter((file) => Option.contains(Option.fromUndefinedOr(plannedRuns.get(file)), true) || fallbackSet.has(file)),
+    total: candidateFiles.length,
+  });
+}
+
+function resolveAuditState<R = never>(input: {
   readonly forceFullAudit: boolean;
   readonly globalInputMatchers: ReadonlyArray<(path: string) => boolean>;
+  readonly maybeRegisterUnits: Option.Option<RegisterUnits<R>>;
 }): Effect.Effect<
   ResolvedAuditState,
   string,
-  LibraryModules.OSPlatform | LibraryModules.Git | LibraryModules.PipelineHistory | LibraryModules.TestSelection | FileSystem.FileSystem
+  | LibraryModules.OSPlatform
+  | LibraryModules.Git
+  | LibraryModules.PipelineHistory
+  | LibraryModules.TestSelection
+  | LibraryModules.SelectionPlan
+  | FileSystem.FileSystem
+  | R
 > {
   return Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
-    const rootDir = yield* (yield* libraryModules.OSPlatform).getCurrentDirectory();
+    const osPlatform = yield* libraryModules.OSPlatform;
+    const git = yield* libraryModules.Git;
+    const selectionPlanService = yield* libraryModules.SelectionPlan;
+    const rootDir = yield* osPlatform.getCurrentDirectory();
     const filesResult = yield* Effect.result(Effect.gen(listExistingPackageFiles));
     const trackedFiles: ReadonlyArray<string> = filesResult._tag === "Success" ? filesResult.success : [];
 
@@ -277,6 +382,81 @@ function resolveAuditState(input: {
     const maybeAffectedFiles = affected._tag === "Scoped" ? Option.some(affected.affectedFiles) : Option.none<ReadonlyArray<string>>();
     const affectedFiles = affected._tag === "Scoped" ? affected.affectedFiles : trackedFiles;
 
+    const baseline = baselineFromChanged(changed);
+    const headResult = yield* Effect.result(
+      Effect.gen(() =>
+        osPlatform.spawnProcess({
+          ...SPAWN_PROCESS_DEFAULTS,
+          command: "git",
+          args: ["rev-parse", "HEAD"],
+        }),
+      ),
+    );
+    const candidateCommitSha = Result.isSuccess(headResult) && headResult.success.exitCode === 0 ? headResult.success.stdout.trim() : "";
+    let workingTreeFiles: ReadonlyArray<string> = [];
+    if (baseline._tag === "LocalBase") {
+      const workingResult = yield* Effect.result(Effect.gen(() => git.listWorkingTreeChangesSince("HEAD")));
+      if (Result.isSuccess(workingResult) && workingResult.success._tag === "Listed") {
+        workingTreeFiles = workingResult.success.files;
+      }
+    }
+    const candidate = { commitSha: candidateCommitSha, workingTreeFiles };
+
+    const toolingResult = yield* Effect.result(Effect.gen(() => readGlobalToolingConfig(rootDir)));
+    const preloads = toolingResult._tag === "Success" ? [...toolingResult.success.localPreloadFiles].map((file) => EntryPoint.Module({ file })) : [];
+    const allTestFiles = trackedFiles.filter((file) => TEST_FILE.test(file));
+    const defaultUnits: ReadonlyArray<RunnableUnit> = allTestFiles.map((file) => ({
+      id: file,
+      target: DEFAULT_TARGET_ID,
+      entryPoints: [EntryPoint.Module({ file }), ...preloads],
+      extraDependencies: [],
+    }));
+
+    let targets: ReadonlyArray<UnitTarget> = [DEFAULT_UNIT_TARGET];
+    let units: ReadonlyArray<RunnableUnit> = defaultUnits;
+    if (Option.isSome(input.maybeRegisterUnits)) {
+      const registered = yield* input.maybeRegisterUnits.value(trackedFiles);
+      const hasBaseTarget = registered.targets.some((target) => target.id === DEFAULT_TARGET_ID);
+      if (hasBaseTarget || allTestFiles.length === 0) {
+        targets = registered.targets;
+        units = registered.units;
+      } else {
+        targets = [DEFAULT_UNIT_TARGET, ...registered.targets];
+        units = [...defaultUnits, ...registered.units];
+      }
+    }
+
+    const planResult: PlanResult =
+      changed._tag === "Compared" && impact._tag === "Scoped"
+        ? yield* withCiStepTiming(
+            "audit:select",
+            Effect.gen(() =>
+              selectionPlanService.plan({
+                rootDir,
+                candidateFiles: trackedFiles,
+                // package.json and bun.lock are settled by their structural comparison: a version bump changes nothing, a dependency names its package.
+                changedFiles: impact.dirtyFiles,
+                baseline,
+                candidate,
+                readBaselineFile: (path) => Effect.gen(() => git.readFileAtCommit({ commit: changed.commitSha, path })),
+                changedPackages: impact.dirtyPackages,
+                targets,
+                units,
+              }),
+            ),
+          )
+        : yield* selectionPlanService.plan({
+            rootDir,
+            candidateFiles: trackedFiles,
+            changedFiles: [],
+            baseline: Baseline.Missing({ reason: impact._tag === "Everything" ? impact.reason : changed._tag === "Unavailable" ? changed.reason : "" }),
+            candidate,
+            readBaselineFile: () => Effect.succeed(Option.none()),
+            changedPackages: [],
+            targets,
+            units,
+          });
+
     const fsOp = <A>(effect: Effect.Effect<A, { readonly message: string }>): Effect.Effect<A, string> =>
       pipe(
         effect,
@@ -288,13 +468,14 @@ function resolveAuditState(input: {
       trackedFiles,
       changed,
       impact,
+      selection: planResult.plan,
       changedFiles,
       maybeAffectedFiles,
       affectedFiles,
       isFullAudit,
       maybeFullAuditReason,
-      selectAffected: (candidateFiles) => selectCandidatesFromGraph({ affected, maybeGraph, candidateFiles }),
-      withScratchDir: <A, R>(name: string, use: (dir: string) => Effect.Effect<A, string, R>) => {
+      selectAffected: (candidateFiles) => selectFromPlan({ planResult, affected, maybeGraph, candidateFiles }),
+      withScratchDir: <A, R2>(name: string, use: (dir: string) => Effect.Effect<A, string, R2>) => {
         const acquire = fsOp(fs.makeTempDirectory({ prefix: `jive-audit-${name}-` }));
         const release = (dir: string) => fsOp(fs.remove(dir, { recursive: true, force: true }));
         return Effect.acquireUseRelease(acquire, use, release);
@@ -302,7 +483,7 @@ function resolveAuditState(input: {
       withCiStepTiming,
     };
 
-    return { context, affected, maybeGraph };
+    return { context, affected, maybeGraph, planResult };
   });
 }
 
@@ -619,7 +800,7 @@ function* typeCheck(context: AuditContext): EffectGen<void, string, AuditCoreMod
 }
 
 function* testChanges(state: ResolvedAuditState): EffectGen<void, string, AuditCoreModules> {
-  const { context, affected, maybeGraph } = state;
+  const { context, affected, planResult } = state;
   if (!(yield* hasTestFile(context.rootDir))) {
     const code = yield* listCodeFiles({ rootDir: context.rootDir, trackedFiles: context.trackedFiles });
     if (code.length > 0) {
@@ -635,70 +816,37 @@ function* testChanges(state: ResolvedAuditState): EffectGen<void, string, AuditC
     for (const note of affected.notes) yield* Effect.log(note);
   }
   const allTestFiles = context.trackedFiles.filter((file) => TEST_FILE.test(file));
-  const selection = selectTestsFromGraph({ affected, maybeGraph, trackedFiles: context.trackedFiles });
-  yield* withCiStepTiming(
-    "audit:select:report",
-    Effect.gen(() => reportFunctionLevelPlan({ state, allTestFiles, fileLevelRuns: selection._tag === "Everything" ? allTestFiles : selection.testFiles })),
-  );
-  if (selection._tag === "Affected" && selection.testFiles.length === 0) {
-    yield* Effect.log(`None of the ${selection.total} test files depends on a changed file, so no test runs`);
-    return;
-  }
-  if (selection._tag === "Everything") {
-    yield* Effect.log(`Running every test file: ${selection.reason}`);
+  const testFileSet = new Set(allTestFiles);
+  let filesToRun: ReadonlyArray<string>;
+  if (Option.isSome(planResult.maybeFullRunReason)) {
+    yield* Effect.log(`Running every test file: ${planResult.maybeFullRunReason.value}`);
+    filesToRun = allTestFiles;
   } else {
-    const selectedSet = new Set(selection.testFiles);
+    const maybeBaseTarget = Arr.findFirst(context.selection.targets, ({ target }) => target.id === DEFAULT_TARGET_ID);
+    const baseDecisions = Option.match(maybeBaseTarget, {
+      onNone: () => [],
+      onSome: ({ decisions }) => decisions.filter((decision) => testFileSet.has(decision.unit.id)),
+    });
+    const runDecisions = baseDecisions.filter((decision) => decision._tag === "Run");
+    filesToRun = runDecisions.map((decision) => decision.unit.id);
+    if (filesToRun.length === 0) {
+      yield* Effect.log(`None of the ${allTestFiles.length} test files depends on a changed file, so no test runs`);
+      return;
+    }
+    const reasonLines = formatDecisionLines({ plan: context.selection, decisions: runDecisions });
+    yield* Effect.log(`Running ${filesToRun.length} of ${allTestFiles.length} test files:\n${reasonLines.join("\n")}`);
+    const selectedSet = new Set(filesToRun);
     const skipped = allTestFiles.filter((file) => !selectedSet.has(file));
-    yield* Effect.log(
-      `Running the ${selection.testFiles.length} of ${selection.total} test files that depend on a changed file:\n  ${selection.testFiles.join("\n  ")}`,
-    );
     if (skipped.length > 0) {
       yield* Effect.log(`Skipped ${skipped.length} unaffected test file(s): ${skipped.join(", ")}`);
     }
   }
   // Passing explicit non-ignored test paths even on full audit prevents `bun test` from scanning compiled `.test.js` files under `dist/`.
-  const filesToRun = selection._tag === "Everything" ? allTestFiles : selection.testFiles;
   const exitCode = yield* runCheck({
     command: "bun",
     args: ["test", ...filesToRun.map((file) => `./${file}`)],
   });
   if (exitCode !== 0) return yield* Effect.fail(`bun test exited ${exitCode}`);
-}
-
-/**
- * Prints what the function-level plan would run next to what today's file graph runs, without changing what runs: the plan
- * decides only once runs like these, and breaking functions on purpose, show it misses nothing. Any failure of its own is a
- * warning, never a failed audit.
- */
-function* reportFunctionLevelPlan(input: {
-  readonly state: ResolvedAuditState;
-  readonly allTestFiles: ReadonlyArray<string>;
-  readonly fileLevelRuns: ReadonlyArray<string>;
-}): EffectGen<void, never, AuditCoreModules> {
-  const { state, allTestFiles, fileLevelRuns } = input;
-  const { context, affected } = state;
-  if (context.changed._tag !== "Compared" || affected._tag !== "Scoped") return;
-  const { commitSha } = context.changed;
-  const report = Effect.gen(function* () {
-    const git = yield* libraryModules.Git;
-    const { localPreloadFiles } = yield* Effect.gen(() => readGlobalToolingConfig(context.rootDir));
-    const preloads = [...localPreloadFiles];
-    const plan = yield* (yield* libraryModules.SelectionPlan).plan({
-      rootDir: context.rootDir,
-      candidateFiles: context.trackedFiles,
-      // package.json and bun.lock are settled by their structural comparison: a version bump changes nothing, a dependency names its package.
-      changedFiles: affected.dirtyFiles,
-      baselineCommit: commitSha,
-      readBaselineFile: (path) => Effect.gen(() => git.readFileAtCommit({ commit: commitSha, path })),
-      changedPackages: affected.dirtyPackages,
-      units: allTestFiles.map((id) => ({ id, entryFiles: [id, ...preloads] })),
-    });
-    yield* Effect.log(reportLines({ plan, fileLevelRuns, allTestFiles }).join("\n"));
-  });
-  yield* pipe(
-    report,
-    Effect.catchCause((cause) => Effect.logWarning(`The function-level plan could not be reported: ${Cause.pretty(cause)}`)),
-  );
 }
 
 function runLintExtension<R>(extension: AuditLintExtension<R>, context: AuditContext): Effect.Effect<void, string, R> {
@@ -764,11 +912,26 @@ function runAuditPhase<R>(phase: AuditPhase<R>, context: AuditContext): Effect.E
  */
 export function runAuditSuite<A, I, R = never>(input: RunAuditInput<A, I, R>): Effect.Effect<void, string, AuditCoreModules | R> {
   return Effect.gen(function* () {
+    const maybeRegisterUnits = "registerUnits" in input ? Option.some(input.registerUnits) : Option.none<RegisterUnits<R>>();
+    let maybeResolvedState = Option.none<ResolvedAuditState>();
+    const getAuditState = (): Effect.Effect<ResolvedAuditState, string, AuditCoreModules | R> =>
+      Effect.gen(function* () {
+        if (Option.isSome(maybeResolvedState)) return maybeResolvedState.value;
+        const resolved = yield* resolveAuditState({
+          forceFullAudit: input.forceFullAudit,
+          globalInputMatchers: input.globalInputMatchers,
+          maybeRegisterUnits,
+        });
+        maybeResolvedState = Option.some(resolved);
+        return resolved;
+      });
+
     const maybeTarget = yield* Effect.sync(() => environmentVariable(BUILD_TARGET_ENV_VAR_NAME));
     if (Option.isSome(maybeTarget)) {
       const target = maybeTarget.value.trim();
       if (input.buildTargetMode._tag === "Custom") {
-        const decision = yield* input.buildTargetMode.handle(target);
+        const state = yield* getAuditState();
+        const decision = yield* input.buildTargetMode.handle({ target, context: state.context });
         if (decision === "handled") return;
       } else if (target !== BASE_PACKAGE_DIR) {
         const maybePlatform = findPlatformById(target);
@@ -802,7 +965,7 @@ export function runAuditSuite<A, I, R = never>(input: RunAuditInput<A, I, R>): E
         yield* withCiStepTiming("audit:manifest", Effect.asVoid(auditPackageManifest(manifestInput, manifestConfig.validate)));
       }
 
-      const needsContext = input.lintExtensions.length > 0 || input.phases.length > 0;
+      const needsContext = input.lintExtensions.length > 0 || input.phases.length > 0 || Option.isSome(maybeRegisterUnits);
       const delegatedCheck = runLibraryHookWithEnv({
         hook: "audit",
         extraEnv: input.forceFullAudit ? { [AUDIT_FULL_ENV]: "1" } : {},
@@ -813,10 +976,7 @@ export function runAuditSuite<A, I, R = never>(input: RunAuditInput<A, I, R>): E
         return;
       }
 
-      const state = yield* resolveAuditState({
-        forceFullAudit: input.forceFullAudit,
-        globalInputMatchers: input.globalInputMatchers,
-      });
+      const state = yield* getAuditState();
       yield* runEvery([
         delegatedCheck,
         ...input.lintExtensions.map((extension) => runLintExtension(extension, state.context)),
@@ -825,10 +985,7 @@ export function runAuditSuite<A, I, R = never>(input: RunAuditInput<A, I, R>): E
       return;
     }
 
-    const state = yield* resolveAuditState({
-      forceFullAudit: input.forceFullAudit,
-      globalInputMatchers: input.globalInputMatchers,
-    });
+    const state = yield* getAuditState();
     const sourceChecks = yield* libraryModules.SourceChecks;
     const manifestChecks: ReadonlyArray<Effect.Effect<void, string, AuditCoreModules | R>> =
       isDelegatedAudit || Option.isNone(input.maybeManifest)
@@ -890,7 +1047,7 @@ export function defineAuditCommand<A, I, R = never, E = never>(input: DefineAudi
     },
     *run({ flags }): Effect.fn.Return<void, CliError> {
       const hook = runWithLayer(combinedLayer, function* () {
-        yield* runAuditSuite({
+        const baseInput = {
           maybeManifest: input.maybeManifest,
           globalInputMatchers: input.globalInputMatchers,
           lintExtensions: input.lintExtensions,
@@ -898,7 +1055,8 @@ export function defineAuditCommand<A, I, R = never, E = never>(input: DefineAudi
           buildTargetMode: input.buildTargetMode,
           baseAuditMode: input.baseAuditMode,
           forceFullAudit: flags.all,
-        });
+        };
+        yield* runAuditSuite("registerUnits" in input ? { ...baseInput, registerUnits: input.registerUnits } : baseInput);
       });
       // Kept disabled until jive-sh/jive-abstract-library#27 re-enablement after jive-sh/jive-abstract-organization#64 lands
       // (withCiCommandTelemetry now spools per-job JSONL for a single end-of-job flush per jive-sh/jive-abstract-organization#59).

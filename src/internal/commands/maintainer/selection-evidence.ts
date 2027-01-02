@@ -6,10 +6,19 @@ import { Array as Arr, Effect, FileSystem, Option, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
 import { libraryModules, type LibraryModules } from "../../modules";
 import { SPAWN_PROCESS_DEFAULTS } from "../../modules/os-platform/interface";
-import { type SelectionPlan, type SelectionReason, describeDeclaration } from "../../modules/selection-plan/plan-types";
+import {
+  DEFAULT_TARGET_ID,
+  DEFAULT_UNIT_TARGET,
+  EntryPoint,
+  type PlanResult,
+  type SelectionReason,
+  describeDeclaration,
+  keyOf,
+} from "../../modules/selection-plan/plan-types";
 import { resolveAffectedFiles, selectTestsFromGraph } from "../../modules/test-selection/affected-files";
 import { readGlobalToolingConfig } from "../../modules/test-selection/impl";
 import { TEST_FILE } from "../../modules/test-selection/test-files";
+import { Baseline } from "../../public/selection";
 
 export type EvidenceModules =
   LibraryModules.OSPlatform | LibraryModules.Git | LibraryModules.TestSelection | LibraryModules.SelectionPlan | FileSystem.FileSystem;
@@ -20,20 +29,23 @@ export interface Selections {
   /** What today's file graph runs. */
   readonly fileLevel: ReadonlyArray<string>;
   readonly fileLevelMs: number;
-  readonly plan: SelectionPlan;
+  readonly planResult: PlanResult;
   readonly planMs: number;
 }
 
 /** The test files the plan runs: all of them for a full run. */
-export const planRuns = (input: { readonly plan: SelectionPlan; readonly testFiles: ReadonlyArray<string> }): ReadonlyArray<string> =>
-  input.plan._tag === "FullRun" ? input.testFiles : input.plan.decisions.flatMap((decision) => (decision._tag === "Run" ? [decision.unit.id] : []));
+export const planRuns = (input: { readonly planResult: PlanResult; readonly testFiles: ReadonlyArray<string> }): ReadonlyArray<string> => {
+  if (Option.isSome(input.planResult.maybeFullRunReason)) return input.testFiles;
+  return input.planResult.plan.targets.flatMap((targetPlan) => targetPlan.decisions.flatMap((decision) => (decision._tag === "Run" ? [decision.unit.id] : [])));
+};
 
 /** The rule that made a unit run, the strongest first: a changed declaration's code over a whole file's top level over a widening. */
-function ruleOf(reasons: ReadonlyArray<SelectionReason>): string {
-  if (reasons.some((reason) => reason._tag === "Reaches" && reason.change.kind._tag !== "ModuleInit")) return "reaches a changed declaration";
+function ruleOf(reasons: ReadonlyArray<SelectionReason>, moduleInitKeys: ReadonlySet<string>): string {
+  if (reasons.some((reason) => reason._tag === "UnitChanged")) return "unit changed";
+  if (reasons.some((reason) => reason._tag === "Reaches" && !moduleInitKeys.has(keyOf(reason.change)))) return "reaches a changed declaration";
   if (reasons.some((reason) => reason._tag === "Reaches")) return "loads a file whose top level changed";
-  if (reasons.some((reason) => reason._tag === "ReadsInput")) return "names or loads a changed file";
-  if (reasons.some((reason) => reason._tag === "UsesPackage")) return "uses a changed package";
+  if (reasons.some((reason) => reason._tag === "ReadsInput" && reason.input._tag === "File")) return "names or loads a changed file";
+  if (reasons.some((reason) => reason._tag === "ReadsInput" && reason.input._tag === "Packages")) return "uses a changed package";
   return pipe(
     Arr.findFirst(reasons, (reason) => reason._tag === "Widened"),
     Option.flatMap((reason) => (reason._tag === "Widened" ? Option.some(`widened: ${reason.why}`) : Option.none())),
@@ -41,15 +53,18 @@ function ruleOf(reasons: ReadonlyArray<SelectionReason>): string {
   );
 }
 
-/** Where a rule other than reaching a changed declaration came from: the file a top level changed in, the file read, the declaration widened. */
-function sourceOf(reasons: ReadonlyArray<SelectionReason>): Option.Option<string> {
+/** Where a rule other than reaching a changed declaration came from. */
+function sourceOf(reasons: ReadonlyArray<SelectionReason>, moduleInitKeys: ReadonlySet<string>): Option.Option<string> {
   return pipe(
-    Arr.findFirst(reasons, (reason) => reason._tag !== "Reaches" || reason.change.kind._tag === "ModuleInit"),
+    Arr.findFirst(reasons, (reason) => reason._tag !== "Reaches" || moduleInitKeys.has(keyOf(reason.change))),
     Option.map((reason) => {
-      if (reason._tag === "Reaches") return `top level of ${reason.change.declaration.file}`;
-      if (reason._tag === "ReadsInput") return `${reason.path} through ${describeDeclaration(reason.through)}`;
-      if (reason._tag === "UsesPackage") return `${reason.name} through ${describeDeclaration(reason.through)}`;
-      return describeDeclaration(reason.through);
+      if (reason._tag === "Reaches") return `top level of ${reason.change.file}`;
+      if (reason._tag === "UnitChanged") return "unit changed";
+      if (reason._tag === "ReadsInput") {
+        return reason.input._tag === "File" ? reason.input.path : reason.input.names.join(", ");
+      }
+      if (reason._tag === "FullRun") return reason.why;
+      return describeDeclaration(reason.construct);
     }),
   );
 }
@@ -67,29 +82,36 @@ const countedLines = (values: ReadonlyArray<string>, limit: number): ReadonlyArr
  * Why the plans ran what they ran: how many planned test files each rule accounts for, and, for those that run only by a rule
  * wider than reaching a changed declaration, where that rule came from most often.
  */
-export function reasonSummary(plans: ReadonlyArray<SelectionPlan>): string {
-  const decisions = plans.flatMap((plan) => (plan._tag === "Scoped" ? plan.decisions : []));
-  const runs = decisions.flatMap((decision) => (decision._tag === "Run" ? [decision.reasons] : []));
-  const fullRuns = plans.flatMap((plan) => (plan._tag === "FullRun" ? [firstLine(plan.why)] : []));
-  const wider = runs.filter((reasons) => ruleOf(reasons) !== "reaches a changed declaration");
+export function reasonSummary(results: ReadonlyArray<PlanResult>): string {
+  const entries = results.flatMap((result) => {
+    if (Option.isSome(result.maybeFullRunReason)) return [];
+    const moduleInitKeys = new Set(result.plan.changes.filter((change) => change.kind._tag === "ModuleInit").map((change) => keyOf(change.declaration)));
+    return result.plan.targets.flatMap((targetPlan) =>
+      targetPlan.decisions.flatMap((decision) => (decision._tag === "Run" ? [{ reasons: decision.reasons, moduleInitKeys }] : [])),
+    );
+  });
+  const fullRuns = results.flatMap((result) => Option.toArray(Option.map(result.maybeFullRunReason, firstLine)));
+  const wider = entries.filter(({ reasons, moduleInitKeys }) => ruleOf(reasons, moduleInitKeys) !== "reaches a changed declaration");
   return [
     "Planned test files by the rule that made each run:",
-    ...countedLines(runs.map(ruleOf), 10),
+    ...countedLines(
+      entries.map(({ reasons, moduleInitKeys }) => ruleOf(reasons, moduleInitKeys)),
+      10,
+    ),
     ...(fullRuns.length > 0 ? ["Full runs:", ...countedLines(fullRuns, 5)] : []),
     "Where the wider rules came from most often:",
-    ...countedLines(Arr.getSomes(wider.map(sourceOf)), 8),
+    ...countedLines(Arr.getSomes(wider.map(({ reasons, moduleInitKeys }) => sourceOf(reasons, moduleInitKeys))), 8),
     "Planned test files that only the widest rules account for, the most a narrower rule could drop:",
-    ...WIDE_RULE_GROUPS.map(({ label, kinds }) => `- ${runs.filter((reasons) => onlyBy(reasons, kinds)).length} × ${label}`),
+    ...WIDE_RULE_GROUPS.map(({ label, kinds }) => `- ${entries.filter(({ reasons }) => onlyBy(reasons, kinds)).length} × ${label}`),
   ].join("\n");
 }
 
-type WideRule = "folder" | "computed read" | "computed command";
+type WideRule = "computed read" | "computed command";
 
-/** The widest rule a reason is, if it is one: a folder around the changed file, or a path or command its code computes. */
+/** The widest rule a reason is, if it is one: a path or command its code computes. */
 const wideRuleOf = (reason: SelectionReason): Option.Option<WideRule> => {
-  if (reason._tag === "ReadsInput" && reason.named !== reason.path) return Option.some("folder");
-  if (reason._tag === "Widened" && reason.kind === "ComputedRead") return Option.some("computed read");
-  if (reason._tag === "Widened" && reason.kind === "ComputedCommand") return Option.some("computed command");
+  if (reason._tag === "Widened" && reason.why.includes("reads a file through a path its code computes")) return Option.some("computed read");
+  if (reason._tag === "Widened" && reason.why.includes("starts a process whose code its source doesn't name")) return Option.some("computed command");
   return Option.none();
 };
 
@@ -97,11 +119,9 @@ const onlyBy = (reasons: ReadonlyArray<SelectionReason>, kinds: ReadonlyArray<Wi
   reasons.every((reason) => Option.exists(wideRuleOf(reason), (rule) => kinds.includes(rule)));
 
 const WIDE_RULE_GROUPS: ReadonlyArray<{ readonly label: string; readonly kinds: ReadonlyArray<WideRule> }> = [
-  { label: "only a folder its code names holds the changed file", kinds: ["folder"] },
   { label: "only a read through a computed path", kinds: ["computed read"] },
   { label: "only a process started by a computed command", kinds: ["computed command"] },
   { label: "only computed reads or commands", kinds: ["computed read", "computed command"] },
-  { label: "only folders, computed reads or commands", kinds: ["folder", "computed read", "computed command"] },
 ];
 
 /** Both selections for the change from `baselineCommit` to the working tree, whose changed paths are `changedFiles`. */
@@ -126,18 +146,26 @@ export function* selectionsFor(input: {
 
   const planStart = performance.now();
   const { localPreloadFiles } = yield* Effect.gen(() => readGlobalToolingConfig(rootDir));
-  const plan = yield* (yield* libraryModules.SelectionPlan).plan({
+  const preloads = [...localPreloadFiles].map((file) => EntryPoint.Module({ file }));
+  const planResult = yield* (yield* libraryModules.SelectionPlan).plan({
     rootDir,
     candidateFiles,
     // As the audit passes it: package.json and bun.lock are settled by their structural comparison.
     changedFiles: impact._tag === "Scoped" ? impact.dirtyFiles : input.changedFiles,
-    baselineCommit: input.baselineCommit,
+    baseline: Baseline.LocalBase({ commitSha: input.baselineCommit, refName: input.baselineCommit }),
+    candidate: { commitSha: "HEAD", workingTreeFiles: [] },
     readBaselineFile: input.readBaselineFile,
     changedPackages: impact._tag === "Scoped" ? impact.dirtyPackages : [],
-    units: testFiles.map((id) => ({ id, entryFiles: [id, ...localPreloadFiles] })),
+    targets: [DEFAULT_UNIT_TARGET],
+    units: testFiles.map((id) => ({
+      id,
+      target: DEFAULT_TARGET_ID,
+      entryPoints: [EntryPoint.Module({ file: id }), ...preloads],
+      extraDependencies: [],
+    })),
   });
   const planMs = performance.now() - planStart;
-  return { testFiles, fileLevel, fileLevelMs, plan, planMs };
+  return { testFiles, fileLevel, fileLevelMs, planResult, planMs };
 }
 
 /** The test files among `testFiles` that fail when `bun test` runs each on its own, one after another, as the audit runs them. */

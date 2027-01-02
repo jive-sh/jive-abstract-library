@@ -15,7 +15,7 @@ import { resolve } from "node:path";
 import * as ts from "typescript";
 import { libraryModules } from "../../modules";
 import { layerLive } from "../../modules/layer";
-import type { PhaseTime, SelectionPlan } from "../../modules/selection-plan/plan-types";
+import type { PhaseTime, PlanResult } from "../../modules/selection-plan/plan-types";
 import { TEST_FILE } from "../../modules/test-selection/test-files";
 import { runWithLayer } from "../../public/cicd-command";
 import { command, flag } from "../../public/cli/tree";
@@ -59,7 +59,7 @@ interface Outcome {
   readonly failing: ReadonlyArray<string>;
   readonly misses: ReadonlyArray<string>;
   readonly phases: ReadonlyArray<PhaseTime>;
-  readonly plan: SelectionPlan;
+  readonly planResult: PlanResult;
 }
 
 const implementsAnInterface = (node: ts.Node): boolean =>
@@ -209,17 +209,17 @@ function* breakOne(input: {
       readBaselineFile: (file) =>
         file === target.file ? Effect.succeed(Option.some(original)) : Effect.gen(() => git.readFileAtCommit({ commit: head, path: file })),
     });
-    const planned = new Set(planRuns({ plan: selections.plan, testFiles: selections.testFiles }));
+    const planned = new Set(planRuns({ planResult: selections.planResult, testFiles: selections.testFiles }));
     const failing = [...(yield* failingTestFiles(testFiles))].filter((file) => !alreadyFailing.has(file));
     return {
       target,
       fileLevel: selections.fileLevel.length,
       planned: planned.size,
-      fullRunWhy: selections.plan._tag === "FullRun" ? Option.some(selections.plan.why) : Option.none(),
+      fullRunWhy: selections.planResult.maybeFullRunReason,
       failing,
       misses: failing.filter((file) => !planned.has(file)),
-      phases: selections.plan.phases,
-      plan: selections.plan,
+      phases: selections.planResult.phases,
+      planResult: selections.planResult,
     } satisfies Outcome;
   });
   return yield* Effect.ensuring(
@@ -312,7 +312,7 @@ function* program(options: Options): EffectGen<void, string, EvidenceModules> {
         `${fileLevelTotal} file-graph runs against ${plannedTotal} planned.`,
       `Phases: ${phaseSummary(outcomes)}.`,
       "",
-      reasonSummary(outcomes.map(({ plan }) => plan)),
+      reasonSummary(outcomes.map(({ planResult }) => planResult)),
     ].join("\n"),
   );
   if (outcomes.some((outcome) => outcome.misses.length > 0)) return yield* Effect.fail("The plan skipped a test file that a break made fail");

@@ -1,11 +1,42 @@
-import { Data, type Effect, type Option } from "effect";
+import { Array as Arr, type Effect, Match, Option, Order, pipe } from "effect";
+import { createHash } from "node:crypto";
+import {
+  type Baseline,
+  ChangeKind,
+  type DeclarationChange,
+  type DeclarationId,
+  EntryPoint,
+  InputChange,
+  type RunnableUnit,
+  type SelectionCandidate,
+  type SelectionPlan,
+  SelectionReason,
+  type SelectionTargetPlan,
+  UnitDecision,
+  type UnitTarget,
+} from "../../public/selection";
 
-/** A declaration, named by its file and the declarations it sits in, the same in both revisions whatever line it is on. */
-export interface DeclarationId {
-  readonly file: string;
-  /** Empty for the file's own top level, which runs when the file is loaded. */
-  readonly path: ReadonlyArray<string>;
-}
+export {
+  ChangeKind,
+  EntryPoint,
+  InputChange,
+  SelectionReason,
+  UnitDecision,
+  type Baseline,
+  type DeclarationChange,
+  type DeclarationId,
+  type RunnableUnit,
+  type SelectionCandidate,
+  type SelectionPlan,
+  type SelectionTargetPlan,
+  type UnitTarget,
+};
+
+/** Default target id used for ordinary test files when no custom targets are registered. */
+export const DEFAULT_TARGET_ID = "base";
+
+/** Default target used for ordinary test files when no custom targets are registered. */
+export const DEFAULT_UNIT_TARGET: UnitTarget = { id: DEFAULT_TARGET_ID, moduleSuffixes: [] };
 
 /** One string per declaration, for maps and sets. Each part is its own JSON string, so two ids never make the same key. */
 export type DeclarationKey = string;
@@ -17,76 +48,18 @@ export const moduleIdOf = (file: string): DeclarationId => ({ file, path: [] });
 /** `src/a.ts › Billing › warningText`, or `src/a.ts › (top level)`. */
 export const describeDeclaration = (id: DeclarationId): string => [id.file, ...(id.path.length === 0 ? ["(top level)"] : id.path)].join(" › ");
 
-/** How a declaration differs between the baseline and the candidate. */
-export type ChangeKind = Data.TaggedEnum<{
-  Added: {};
-  Removed: {};
-  /** What runs differs: its syntax with types, comments and layout left out. */
-  Body: {};
-  /** Its syntax is the same, but these names now resolve to other declarations. */
-  Binding: { readonly names: ReadonlyArray<string> };
-  /** The file's top level differs: it runs for every test that loads the file. */
-  ModuleInit: {};
-  /** Only types differ. Nothing runs differently; the type check still runs. */
-  TypesOnly: {};
-}>;
-export const ChangeKind = Data.taggedEnum<ChangeKind>();
-
-export interface DeclarationChange {
-  readonly declaration: DeclarationId;
-  readonly kind: ChangeKind;
-}
-
-/** A test file, or in a later step a registered flow, with where it starts running the package's code. */
-export interface RunnableUnit {
-  /** Stable across revisions: a test file's path. */
-  readonly id: string;
-  /** Files whose top level runs when the unit starts: the test file, and every `bunfig.toml` preload. */
-  readonly entryFiles: ReadonlyArray<string>;
-}
-
-/** Why a unit runs. */
-export type SelectionReason = Data.TaggedEnum<{
-  /** It reaches a changed declaration; `via` is the shortest chain from the unit's entry to it. */
-  Reaches: { readonly change: DeclarationChange; readonly via: ReadonlyArray<DeclarationId> };
-  /** It names a changed file or a folder around one, reads it as a module, or owns a changed snapshot. */
-  ReadsInput: {
-    readonly path: string;
-    /** The path its code names: `path` itself, or a folder around it. */
-    readonly named: string;
-    readonly through: DeclarationId;
-  };
-  /** It uses a dependency whose version changed. */
-  UsesPackage: { readonly name: string; readonly through: DeclarationId };
-  /** What it reads or runs can't be worked out from its code, so any change of that kind could reach it. */
-  Widened: { readonly why: string; readonly kind: "ComputedRead" | "ComputedCommand" | "ComputedCode" | "Generated"; readonly through: DeclarationId };
-}>;
-export const SelectionReason = Data.taggedEnum<SelectionReason>();
-
-export type UnitDecision = Data.TaggedEnum<{
-  Run: { readonly unit: RunnableUnit; readonly reasons: ReadonlyArray<SelectionReason> };
-  Skip: { readonly unit: RunnableUnit };
-}>;
-export const UnitDecision = Data.taggedEnum<UnitDecision>();
-
 /** How long one phase of the analysis took, in milliseconds. */
 export interface PhaseTime {
   readonly phase: string;
   readonly ms: number;
 }
 
-/** What the function-level analysis decided, for every test file, and how long each phase it got through took. */
-export type SelectionPlan = Data.TaggedEnum<{
-  /** Every unit runs, because of `why`. */
-  FullRun: { readonly why: string; readonly phases: ReadonlyArray<PhaseTime> };
-  Scoped: {
-    readonly baselineCommit: string;
-    readonly changes: ReadonlyArray<DeclarationChange>;
-    readonly decisions: ReadonlyArray<UnitDecision>;
-    readonly phases: ReadonlyArray<PhaseTime>;
-  };
-}>;
-export const SelectionPlan = Data.taggedEnum<SelectionPlan>();
+/** Internal result returned by `ISelectionPlan.plan`, pairing the public `SelectionPlan` with timing and fallback metadata. */
+export interface PlanResult {
+  readonly plan: SelectionPlan;
+  readonly phases: ReadonlyArray<PhaseTime>;
+  readonly maybeFullRunReason: Option.Option<string>;
+}
 
 /** What the plan is computed from. */
 export interface PlanInput {
@@ -95,10 +68,238 @@ export interface PlanInput {
   readonly candidateFiles: ReadonlyArray<string>;
   /** Every path that differs from the baseline: added, changed and deleted. */
   readonly changedFiles: ReadonlyArray<string>;
-  readonly baselineCommit: string;
+  readonly baseline: Baseline;
+  readonly candidate: SelectionCandidate;
   /** A path's text in the baseline; none when it didn't exist there. */
   readonly readBaselineFile: (path: string) => Effect.Effect<Option.Option<string>, string>;
   /** Dependencies whose resolved version changed, from the `package.json` and `bun.lock` comparison. */
   readonly changedPackages: ReadonlyArray<string>;
+  readonly targets: ReadonlyArray<UnitTarget>;
   readonly units: ReadonlyArray<RunnableUnit>;
+}
+
+type CanonicalJson = string | number | boolean | ReadonlyArray<CanonicalJson> | { readonly [key: string]: CanonicalJson };
+
+const serializeCanonical = (value: CanonicalJson): string => {
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(serializeCanonical).join(",")}]`;
+  const entries = Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${serializeCanonical(item)}`).join(",")}}`;
+};
+
+const canonicalDeclarationId = (id: DeclarationId): CanonicalJson => ({ file: id.file, path: id.path });
+
+const canonicalChangeKind = (kind: ChangeKind): CanonicalJson =>
+  pipe(
+    kind,
+    Match.valueTags({
+      Added: () => ({ _tag: "Added" }),
+      Removed: () => ({ _tag: "Removed" }),
+      Body: () => ({ _tag: "Body" }),
+      ModuleInit: () => ({ _tag: "ModuleInit" }),
+      TypesOnly: () => ({ _tag: "TypesOnly" }),
+      Binding: ({ names }) => ({ _tag: "Binding", names: Arr.sort(Arr.dedupe(names), Order.String) }),
+    }),
+  );
+
+const canonicalInputChange = (input: InputChange): CanonicalJson =>
+  pipe(
+    input,
+    Match.valueTags({
+      File: ({ path }) => ({ _tag: "File", path }),
+      Packages: ({ names }) => ({ _tag: "Packages", names: Arr.sort(Arr.dedupe(names), Order.String) }),
+    }),
+  );
+
+const canonicalBaseline = (baseline: Baseline): CanonicalJson =>
+  pipe(
+    baseline,
+    Match.valueTags({
+      PassedRun: ({ commitSha, runUrl }) => ({ _tag: "PassedRun", commitSha, runUrl }),
+      LocalBase: ({ commitSha, refName }) => ({ _tag: "LocalBase", commitSha, refName }),
+      Missing: ({ reason }) => ({ _tag: "Missing", reason }),
+    }),
+  );
+
+const canonicalEntryPoint = (entry: EntryPoint): CanonicalJson =>
+  pipe(
+    entry,
+    Match.valueTags({
+      Module: ({ file }) => ({ _tag: "Module", file }),
+      Export: ({ file, name }) => ({ _tag: "Export", file, name }),
+    }),
+  );
+
+const canonicalUnit = (unit: RunnableUnit): CanonicalJson => ({
+  id: unit.id,
+  target: unit.target,
+  entryPoints: canonicalizeEntryPoints(unit.entryPoints).map(canonicalEntryPoint),
+  extraDependencies: Arr.sort(Arr.dedupe(unit.extraDependencies), Order.String),
+});
+
+const canonicalReason = (reason: SelectionReason): CanonicalJson =>
+  pipe(
+    reason,
+    Match.valueTags({
+      Reaches: ({ change, via }) => ({ _tag: "Reaches", change: canonicalDeclarationId(change), via: via.map(canonicalDeclarationId) }),
+      UnitChanged: () => ({ _tag: "UnitChanged" }),
+      ReadsInput: ({ input }) => ({ _tag: "ReadsInput", input: canonicalInputChange(input) }),
+      Widened: ({ construct, why }) => ({ _tag: "Widened", construct: canonicalDeclarationId(construct), why }),
+      FullRun: ({ why }) => ({ _tag: "FullRun", why }),
+    }),
+  );
+
+const canonicalDecision = (decision: UnitDecision): CanonicalJson =>
+  pipe(
+    decision,
+    Match.valueTags({
+      Run: ({ unit, reasons }) => ({ _tag: "Run", unit: canonicalUnit(unit), reasons: reasons.map(canonicalReason) }),
+      Skip: ({ unit }) => ({ _tag: "Skip", unit: canonicalUnit(unit) }),
+    }),
+  );
+
+const entryPointSortKey = (entry: EntryPoint): string =>
+  entry._tag === "Module" ? JSON.stringify(["Module", entry.file]) : JSON.stringify(["Export", entry.file, entry.name]);
+
+export const canonicalizeEntryPoints = (entryPoints: ReadonlyArray<EntryPoint>): ReadonlyArray<EntryPoint> => {
+  const seen = new Set<string>();
+  const unique: Array<EntryPoint> = [];
+  for (const entry of entryPoints) {
+    const key = entryPointSortKey(entry);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(entry);
+  }
+  return Arr.sortWith(unique, entryPointSortKey, Order.String);
+};
+
+export const canonicalizeUnit = (unit: RunnableUnit): RunnableUnit => ({
+  id: unit.id,
+  target: unit.target,
+  entryPoints: canonicalizeEntryPoints(unit.entryPoints),
+  extraDependencies: Arr.sort(Arr.dedupe(unit.extraDependencies), Order.String),
+});
+
+export const canonicalizeChanges = (changes: ReadonlyArray<DeclarationChange>): ReadonlyArray<DeclarationChange> => {
+  const normalized = changes.map((change): DeclarationChange => {
+    if (change.kind._tag !== "Binding") return change;
+    return { declaration: change.declaration, kind: ChangeKind.Binding({ names: Arr.sort(Arr.dedupe(change.kind.names), Order.String) }) };
+  });
+  const seen = new Set<string>();
+  const unique: Array<DeclarationChange> = [];
+  for (const change of normalized) {
+    const key = serializeCanonical({ declaration: canonicalDeclarationId(change.declaration), kind: canonicalChangeKind(change.kind) });
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(change);
+  }
+  return Arr.sortWith(unique, (change) => JSON.stringify([keyOf(change.declaration), change.kind._tag]), Order.String);
+};
+
+export const canonicalizeInputs = (inputs: ReadonlyArray<InputChange>): ReadonlyArray<InputChange> => {
+  const files = Arr.sort(Arr.dedupe(inputs.flatMap((input) => (input._tag === "File" ? [input.path] : []))), Order.String);
+  const packages = Arr.sort(Arr.dedupe(inputs.flatMap((input) => (input._tag === "Packages" ? [...input.names] : []))), Order.String);
+  return [...files.map((path) => InputChange.File({ path })), ...(packages.length > 0 ? [InputChange.Packages({ names: packages })] : [])];
+};
+
+const canonicalizeReasons = (reasons: Arr.NonEmptyReadonlyArray<SelectionReason>): Arr.NonEmptyReadonlyArray<SelectionReason> => {
+  const pairs = reasons.map((reason) => ({ key: serializeCanonical(canonicalReason(reason)), reason }));
+  const sorted = Arr.sortWith(pairs, ({ key }) => key, Order.String);
+  const deduped: Array<SelectionReason> = [];
+  const seen = new Set<string>();
+  for (const pair of sorted) {
+    if (seen.has(pair.key)) continue;
+    seen.add(pair.key);
+    deduped.push(pair.reason);
+  }
+  return Arr.isReadonlyArrayNonEmpty(deduped) ? deduped : reasons;
+};
+
+/** Builds a deterministically ordered `SelectionPlan` with its canonical-JSON SHA-256 `digest`. */
+export function buildSelectionPlan(input: {
+  readonly baseline: Baseline;
+  readonly candidate: SelectionCandidate;
+  readonly changes: ReadonlyArray<DeclarationChange>;
+  readonly inputs: ReadonlyArray<InputChange>;
+  readonly targets: ReadonlyArray<SelectionTargetPlan>;
+}): SelectionPlan {
+  const candidate: SelectionCandidate = {
+    commitSha: input.candidate.commitSha,
+    workingTreeFiles: Arr.sort(Arr.dedupe(input.candidate.workingTreeFiles), Order.String),
+  };
+  const changes = canonicalizeChanges(input.changes);
+  const inputs = canonicalizeInputs(input.inputs);
+  const targets: ReadonlyArray<SelectionTargetPlan> = Arr.sortWith(
+    input.targets.map((targetPlan) => ({
+      target: { id: targetPlan.target.id, moduleSuffixes: [...targetPlan.target.moduleSuffixes] },
+      decisions: Arr.sortWith(
+        targetPlan.decisions.map((decision) =>
+          decision._tag === "Run"
+            ? UnitDecision.Run({ unit: canonicalizeUnit(decision.unit), reasons: canonicalizeReasons(decision.reasons) })
+            : UnitDecision.Skip({ unit: canonicalizeUnit(decision.unit) }),
+        ),
+        (decision) => decision.unit.id,
+        Order.String,
+      ),
+    })),
+    ({ target }) => target.id,
+    Order.String,
+  );
+
+  const canonicalPayload: CanonicalJson = {
+    baseline: canonicalBaseline(input.baseline),
+    candidate: { commitSha: candidate.commitSha, workingTreeFiles: candidate.workingTreeFiles },
+    changes: changes.map((change) => ({ declaration: canonicalDeclarationId(change.declaration), kind: canonicalChangeKind(change.kind) })),
+    inputs: inputs.map(canonicalInputChange),
+    targets: targets.map(({ target, decisions }) => ({
+      target: { id: target.id, moduleSuffixes: target.moduleSuffixes },
+      decisions: decisions.map(canonicalDecision),
+    })),
+  };
+  const digest = createHash("sha256").update(serializeCanonical(canonicalPayload)).digest("hex");
+
+  return {
+    baseline: input.baseline,
+    candidate,
+    changes,
+    inputs,
+    targets,
+    digest,
+  };
+}
+
+/** Builds a full-run `SelectionPlan` where every unit across every target runs with `SelectionReason.FullRun({ why })`. */
+export function buildFullRunPlan(input: {
+  readonly baseline: Baseline;
+  readonly candidate: SelectionCandidate;
+  readonly targets: ReadonlyArray<UnitTarget>;
+  readonly units: ReadonlyArray<RunnableUnit>;
+  readonly inputs: ReadonlyArray<InputChange>;
+  readonly why: string;
+}): SelectionPlan {
+  const reason = SelectionReason.FullRun({ why: input.why });
+  const unitsByTarget = new Map<string, Array<RunnableUnit>>();
+  for (const unit of input.units) {
+    Option.match(Option.fromUndefinedOr(unitsByTarget.get(unit.target)), {
+      onNone: () => {
+        unitsByTarget.set(unit.target, [unit]);
+      },
+      onSome: (existing) => {
+        existing.push(unit);
+      },
+    });
+  }
+  return buildSelectionPlan({
+    baseline: input.baseline,
+    candidate: input.candidate,
+    changes: [],
+    inputs: input.inputs,
+    targets: input.targets.map((target) => {
+      const targetUnits = Option.getOrElse(Option.fromUndefinedOr(unitsByTarget.get(target.id)), () => []);
+      return {
+        target,
+        decisions: targetUnits.map((unit) => UnitDecision.Run({ unit, reasons: [reason] })),
+      };
+    }),
+  });
 }

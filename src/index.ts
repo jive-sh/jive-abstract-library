@@ -76,8 +76,25 @@ export {
   type AuditManifestConfig,
   type AuditPhase,
   type DefineAuditCommandInput,
+  type RegisterUnits,
+  type RegisteredUnits,
   type RunAuditInput,
 } from "./internal/public/audit";
+export {
+  Baseline,
+  ChangeKind,
+  EntryPoint,
+  InputChange,
+  SelectionReason,
+  UnitDecision,
+  type DeclarationChange,
+  type DeclarationId,
+  type RunnableUnit,
+  type SelectionCandidate,
+  type SelectionPlan,
+  type SelectionTargetPlan,
+  type UnitTarget,
+} from "./internal/public/selection";
 export { defineBuildCommand, type DefineBuildCommandInput, type FinishBaseInput } from "./internal/public/build";
 export { CI_STEP_TIMINGS_ENV, recordCiStepTiming, withCiStepTiming, type CiStepOutcome, type CiStepTiming } from "./internal/public/ci-step-timing";
 export {

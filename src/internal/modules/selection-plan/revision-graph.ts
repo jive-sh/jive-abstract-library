@@ -1,4 +1,4 @@
-import { Array as Arr, Data, Effect, Match, Option, pipe } from "effect";
+import { Array as Arr, Data, Effect, Match, Option, Order, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
 import { posix } from "node:path";
 import { type BindingElement, type CallExpression, type Node, NodeFlags, SyntaxKind } from "typescript7/ast";
@@ -88,6 +88,13 @@ export interface Implementation {
   readonly owner: DeclarationKey;
 }
 
+/** A resolved runtime export target of a module, used for `EntryPoint.Export`. */
+export type ExportTarget = Data.TaggedEnum<{
+  Declaration: { readonly key: DeclarationKey };
+  Module: { readonly file: string };
+}>;
+export const ExportTarget = Data.taggedEnum<ExportTarget>();
+
 export interface RevisionGraph {
   readonly declarations: ReadonlyMap<DeclarationKey, DeclarationFacts>;
   readonly declarationsOfFile: ReadonlyMap<string, ReadonlyArray<DeclarationKey>>;
@@ -100,6 +107,8 @@ export interface RevisionGraph {
    * symbol-named ones, and those named by an outside type it extends or implements (Effect's, Node's, Bun's).
    */
   readonly calledByLanguage: ReadonlyMap<DeclarationKey, ReadonlyArray<DeclarationKey>>;
+  /** Resolved runtime exports of each analyzed file, keyed by export name. */
+  readonly exportsOfFile: ReadonlyMap<string, ReadonlyMap<string, ReadonlyArray<ExportTarget>>>;
   /** The code files read, by path from the package root. */
   readonly analyzedFiles: ReadonlySet<string>;
 }
@@ -363,7 +372,10 @@ export function* buildRevisionGraph(input: {
       Effect.gen(function* () {
         const { group, groupIndex, syntax } = entry;
         const { checker } = group;
-        const looked = syntax.declarations.flatMap((declaration) => [...declaration.names, ...declaration.moduleSpecifiers]);
+        const exportNodes = syntax.exports.flatMap((exp) =>
+          exp._tag === "Specifier" ? [exp.node] : exp._tag === "NamespaceReExport" || exp._tag === "StarReExport" ? [exp.specifier] : [],
+        );
+        const looked = [...syntax.declarations.flatMap((declaration) => [...declaration.names, ...declaration.moduleSpecifiers]), ...exportNodes];
         const symbols = looked.length === 0 ? [] : (yield* ask(() => checker.getSymbolAtLocation(looked))).map(Option.fromUndefinedOr);
         const resolvedNodes = yield* Effect.forEach(
           Arr.zip(looked, symbols),
@@ -1045,14 +1057,14 @@ export function* buildRevisionGraph(input: {
       role: item.declaration.role,
       runtimeText: item.declaration.runtimeText,
       fullText: item.declaration.fullText,
-      references: [...item.facts.references],
+      references: Arr.sort([...item.facts.references], Order.String),
       bindings: item.facts.bindings,
-      loads: [...item.facts.loads],
-      wholeFiles: [...item.facts.wholeFiles],
-      readsPaths: [...item.facts.readsPaths],
-      packages: [...item.facts.packages],
-      memberNames: [...item.facts.memberNames],
-      allMembersOf: [...item.facts.allMembersOf],
+      loads: Arr.sort([...item.facts.loads], Order.String),
+      wholeFiles: Arr.sort([...item.facts.wholeFiles], Order.String),
+      readsPaths: Arr.sort([...item.facts.readsPaths], Order.String),
+      packages: Arr.sort([...item.facts.packages], Order.String),
+      memberNames: Arr.sort([...item.facts.memberNames], Order.String),
+      allMembersOf: Arr.sort([...item.facts.allMembersOf], Order.String),
       widenings: item.facts.widenings,
     };
     return { key: item.key, facts: found, maybeSupertypes: item.maybeSupertypes, isLiteralMember: item.isLiteralMember, writtenFor: item.writtenFor };
@@ -1117,7 +1129,56 @@ export function* buildRevisionGraph(input: {
     if (role.isAccessor || LANGUAGE_CALLED.has(role.name) || role.name.startsWith("[") || outsideNames.has(role.name)) addTo(calledByLanguage, owner, key);
   }
 
-  return { declarations, declarationsOfFile, implementations, membersOf, membersNamed, calledByLanguage, analyzedFiles };
+  // Resolve runtime exports per file (direct exports + transitive `export * from "..."`).
+  const directExportsOfFile = new Map<string, Map<string, Array<ExportTarget>>>();
+  const starReExportsOfFile = new Map<string, Array<string>>();
+  for (const { syntax, targetsByNode } of resolvedFiles) {
+    const map = new Map<string, Array<ExportTarget>>();
+    directExportsOfFile.set(syntax.file, map);
+    for (const exp of syntax.exports) {
+      if (exp._tag === "Local") {
+        addTo(map, exp.name, ExportTarget.Declaration({ key: keyOf({ file: syntax.file, path: exp.path }) }));
+      } else if (exp._tag === "Specifier") {
+        for (const target of Option.getOrElse(Option.fromUndefinedOr(targetsByNode.get(exp.node)), () => [])) {
+          if (target._tag === "Declaration") addTo(map, exp.name, ExportTarget.Declaration({ key: target.key }));
+          else if (target._tag === "Module" || target._tag === "File") addTo(map, exp.name, ExportTarget.Module({ file: target.file }));
+        }
+      } else if (exp._tag === "NamespaceReExport") {
+        for (const target of Option.getOrElse(Option.fromUndefinedOr(targetsByNode.get(exp.specifier)), () => [])) {
+          if (target._tag === "Module" || target._tag === "File") addTo(map, exp.name, ExportTarget.Module({ file: target.file }));
+        }
+      } else {
+        for (const target of Option.getOrElse(Option.fromUndefinedOr(targetsByNode.get(exp.specifier)), () => [])) {
+          if (target._tag === "Module" || target._tag === "File") addTo(starReExportsOfFile, syntax.file, target.file);
+        }
+      }
+    }
+  }
+  const exportsOfFile = new Map<string, ReadonlyMap<string, ReadonlyArray<ExportTarget>>>();
+  const collectExports = (file: string, visiting: Set<string>): ReadonlyMap<string, ReadonlyArray<ExportTarget>> => {
+    const maybeCached = Option.fromUndefinedOr(exportsOfFile.get(file));
+    if (Option.isSome(maybeCached)) return maybeCached.value;
+    const merged = new Map<string, ReadonlyArray<ExportTarget>>();
+    const directExports = Option.getOrElse(Option.fromUndefinedOr(directExportsOfFile.get(file)), () => new Map<string, ReadonlyArray<ExportTarget>>());
+    for (const [name, targets] of directExports) {
+      merged.set(name, targets);
+    }
+    if (!visiting.has(file)) {
+      visiting.add(file);
+      for (const reExported of Option.getOrElse(Option.fromUndefinedOr(starReExportsOfFile.get(file)), () => [])) {
+        for (const [name, targets] of collectExports(reExported, visiting)) {
+          if (name !== "default" && !merged.has(name)) merged.set(name, targets);
+        }
+      }
+      visiting.delete(file);
+    }
+    return merged;
+  };
+  for (const { syntax } of resolvedFiles) {
+    exportsOfFile.set(syntax.file, collectExports(syntax.file, new Set()));
+  }
+
+  return { declarations, declarationsOfFile, implementations, membersOf, membersNamed, calledByLanguage, exportsOfFile, analyzedFiles };
 }
 
 /** The member a destructured element takes: `a` of `{ a }` and of `{ a: b }`. */

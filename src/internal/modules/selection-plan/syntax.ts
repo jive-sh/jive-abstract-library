@@ -96,6 +96,19 @@ export interface SyntaxDeclaration {
   readonly maybeObjectLiteral: Option.Option<ObjectLiteralExpression>;
 }
 
+/** One runtime export declared in a file, before symbol resolution. */
+export type SyntaxExport = Data.TaggedEnum<{
+  /** Direct local declaration export: `export function X`, `export const X`, `export default ...`. */
+  Local: { readonly name: string; readonly path: ReadonlyArray<string> };
+  /** Named export specifier: `export { a as X }` or `export { a as X } from "./other"`. */
+  Specifier: { readonly name: string; readonly node: Node };
+  /** Namespace re-export: `export * as ns from "./other"`. */
+  NamespaceReExport: { readonly name: string; readonly specifier: Node };
+  /** Star re-export: `export * from "./other"`. */
+  StarReExport: { readonly specifier: Node };
+}>;
+export const SyntaxExport = Data.taggedEnum<SyntaxExport>();
+
 /** Every declaration of a file. The first is its top level. */
 export interface SyntaxFile {
   readonly file: string;
@@ -103,6 +116,8 @@ export interface SyntaxFile {
   readonly declarations: ReadonlyArray<SyntaxDeclaration>;
   /** Module specifiers of runtime `export ... from "..."` statements, for following barrel re-exports. */
   readonly reExportSpecifiers: ReadonlyArray<Node>;
+  /** Top-level runtime exports of this file, for resolving `EntryPoint.Export`. */
+  readonly exports: ReadonlyArray<SyntaxExport>;
 }
 
 interface Builder {
@@ -446,6 +461,7 @@ export function readSyntax(input: { readonly source: SourceFile; readonly file: 
   const { source, file } = input;
   const builders = new Map<string, Builder>();
   const reExportSpecifiers: Array<Node> = [];
+  const fileExports: Array<SyntaxExport> = [];
   const builderFor = (path: ReadonlyArray<string>, role: DeclarationRole): Builder => {
     const key = JSON.stringify(path);
     const maybeExisting = Option.fromUndefinedOr(builders.get(key));
@@ -600,7 +616,8 @@ export function readSyntax(input: { readonly source: SourceFile; readonly file: 
             : is.isExternalModuleReference(statement.moduleReference)
               ? Option.some(statement.moduleReference.expression)
               : Option.none();
-        for (const specifier of Option.toArray(Option.filter(maybeSpecifier, is.isStringLiteralLikeNode))) {
+        const maybeLiteralSpecifier = Option.filter(maybeSpecifier, is.isStringLiteralLikeNode);
+        for (const specifier of Option.toArray(maybeLiteralSpecifier)) {
           const phase = is.isImportDeclaration(statement)
             ? Option.match(Option.fromUndefinedOr(statement.importClause), { onNone: () => "", onSome: (clause) => detailOf(clause, source) })
             : "";
@@ -611,6 +628,30 @@ export function readSyntax(input: { readonly source: SourceFile; readonly file: 
           moduleBuilder.literals.push(specifier.text);
           if (is.isExportDeclaration(statement)) reExportSpecifiers.push(specifier);
         }
+        if (container.length === 0 && is.isExportDeclaration(statement)) {
+          const maybeExportClause = Option.fromUndefinedOr(statement.exportClause);
+          if (Option.isNone(maybeExportClause)) {
+            for (const specifier of Option.toArray(maybeLiteralSpecifier)) {
+              fileExports.push(SyntaxExport.StarReExport({ specifier }));
+            }
+          } else {
+            let hasSpecifier = false;
+            let maybeNamespaceName = Option.none<Identifier>();
+            maybeExportClause.value.forEachChild((child) => {
+              if (is.isExportSpecifier(child)) {
+                hasSpecifier = true;
+                if (!child.isTypeOnly) {
+                  fileExports.push(SyntaxExport.Specifier({ name: child.name.text, node: child.name }));
+                }
+              } else if (is.isIdentifier(child)) {
+                maybeNamespaceName = Option.some(child);
+              }
+            });
+            if (!hasSpecifier && Option.isSome(maybeNamespaceName) && Option.isSome(maybeLiteralSpecifier)) {
+              fileExports.push(SyntaxExport.NamespaceReExport({ name: maybeNamespaceName.value.text, specifier: maybeLiteralSpecifier.value }));
+            }
+          }
+        }
         if (is.isImportEqualsDeclaration(statement) && !is.isExternalModuleReference(statement.moduleReference)) {
           ownAtLoad(builderFor([...container, statement.name.text], DeclarationRole.Value()), statement);
         }
@@ -618,11 +659,21 @@ export function readSyntax(input: { readonly source: SourceFile; readonly file: 
       }
       if (is.isFunctionDeclaration(statement)) {
         const name = Option.match(Option.fromUndefinedOr(statement.name), { onNone: () => "default", onSome: (identifier) => identifier.text });
-        own(builderFor([...container, name], isTypeOnly(statement) ? DeclarationRole.Type() : DeclarationRole.Value()), statement, nothingOmitted);
+        const typeOnly = isTypeOnly(statement);
+        own(builderFor([...container, name], typeOnly ? DeclarationRole.Type() : DeclarationRole.Value()), statement, nothingOmitted);
+        if (container.length === 0 && !typeOnly && hasModifier(statement, [SyntaxKind.ExportKeyword])) {
+          const exportName = hasModifier(statement, [SyntaxKind.DefaultKeyword]) ? "default" : name;
+          fileExports.push(SyntaxExport.Local({ name: exportName, path: [name] }));
+        }
         continue;
       }
       if (is.isClassDeclaration(statement)) {
         visitClass(statement, container);
+        if (container.length === 0 && !isDeclared(statement) && hasModifier(statement, [SyntaxKind.ExportKeyword])) {
+          const declName = Option.match(Option.fromUndefinedOr(statement.name), { onNone: () => "default", onSome: (identifier) => identifier.text });
+          const exportName = hasModifier(statement, [SyntaxKind.DefaultKeyword]) ? "default" : declName;
+          fileExports.push(SyntaxExport.Local({ name: exportName, path: [declName] }));
+        }
         continue;
       }
       if (is.isInterfaceDeclaration(statement)) {
@@ -648,6 +699,9 @@ export function readSyntax(input: { readonly source: SourceFile; readonly file: 
         );
         if (literalOnly || isDeclared(statement)) own(builder, statement, nothingOmitted);
         else ownAtLoad(builder, statement);
+        if (container.length === 0 && !isDeclared(statement) && hasModifier(statement, [SyntaxKind.ExportKeyword])) {
+          fileExports.push(SyntaxExport.Local({ name: statement.name.text, path: [statement.name.text] }));
+        }
         continue;
       }
       if (is.isModuleDeclaration(statement)) {
@@ -662,16 +716,27 @@ export function readSyntax(input: { readonly source: SourceFile; readonly file: 
           maybeBody = Option.fromUndefinedOr(maybeBody.value.body);
         }
         for (const block of Option.toArray(Option.filter(maybeBody, is.isModuleBlock))) visitStatements(block.statements, namespacePath);
+        if (container.length === 0 && hasModifier(statement, [SyntaxKind.ExportKeyword])) {
+          fileExports.push(SyntaxExport.Local({ name: statement.name.text, path: [statement.name.text] }));
+        }
         continue;
       }
       if (is.isVariableStatement(statement)) {
-        for (const declaration of statement.declarationList.declarations) visitVariable(declaration, container, isDeclared(statement));
+        const declared = isDeclared(statement);
+        const exported = container.length === 0 && !declared && hasModifier(statement, [SyntaxKind.ExportKeyword]);
+        for (const declaration of statement.declarationList.declarations) {
+          visitVariable(declaration, container, declared);
+          if (exported) {
+            for (const id of boundNames(declaration.name)) fileExports.push(SyntaxExport.Local({ name: id.text, path: [id.text] }));
+          }
+        }
         continue;
       }
       if (is.isExportAssignment(statement)) {
         const builder = builderFor([...container, "default"], DeclarationRole.Value());
         if (isPure(statement.expression)) own(builder, statement, nothingOmitted);
         else ownAtLoad(builder, statement);
+        if (container.length === 0) fileExports.push(SyntaxExport.Local({ name: "default", path: ["default"] }));
         continue;
       }
       // Every other statement runs when the file loads, functions written inside it included.
@@ -687,6 +752,7 @@ export function readSyntax(input: { readonly source: SourceFile; readonly file: 
     file,
     source,
     reExportSpecifiers,
+    exports: fileExports,
     declarations: [...builders.values()].map((builder) => ({
       path: builder.path,
       role: builder.role,

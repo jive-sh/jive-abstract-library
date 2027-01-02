@@ -18,6 +18,7 @@ import type { SpawnProcessInput } from "../modules/os-platform/interface";
 import { PackageImpl } from "../modules/package/impl";
 import { GitHubActionsPipelineHistoryImpl } from "../modules/pipeline-history/impl";
 import { SourceChecksImpl } from "../modules/source-checks/impl";
+import { SelectionPlanImpl } from "../modules/selection-plan/impl";
 import { TestSelectionImpl } from "../modules/test-selection/impl";
 import { AuditBuildTargetMode, AuditPhaseTrigger, BaseAuditMode, resolveAuditContext, runAuditSuite } from "./audit";
 import { CI_STEP_TIMINGS_ENV } from "./ci-step-timing";
@@ -160,6 +161,7 @@ function makeLayerForDir(dir: string) {
 
   return pipe(
     SourceChecksImpl.Layer,
+    Layer.provideMerge(SelectionPlanImpl.Layer),
     Layer.provideMerge(TestSelectionImpl.Layer),
     Layer.provideMerge(GitHubActionsPipelineHistoryImpl.Layer),
     Layer.provideMerge(BuilderImpl.Layer),

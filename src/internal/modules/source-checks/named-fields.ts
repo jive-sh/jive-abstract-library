@@ -200,8 +200,7 @@ function* signaturePrescribesTuple(input: {
 }
 
 type GroupingKind =
-  | { readonly kind: "positional"; readonly paramCount: number }
-  | { readonly kind: "tuple"; readonly isRestParam: boolean; readonly tupleLength: number };
+  { readonly kind: "positional"; readonly paramCount: number } | { readonly kind: "tuple"; readonly isRestParam: boolean; readonly tupleLength: number };
 
 /** Whether a contextual type prescribes the grouped inputs of a callback or object-literal method. */
 function* isPrescribedByType(input: { readonly checker: Checker; readonly expected: Type; readonly grouping: GroupingKind }): EffectGen<boolean, string> {
@@ -360,11 +359,7 @@ function positionalFieldName(input: { readonly param: ParameterDeclaration; read
 }
 
 /** Renders the type text for one parameter, preferring the written annotation and falling back to the checker. */
-function* parameterTypeText(input: {
-  readonly file: CheckedFile;
-  readonly param: ParameterDeclaration;
-  readonly paramType: Type;
-}): EffectGen<string, string> {
+function* parameterTypeText(input: { readonly file: CheckedFile; readonly param: ParameterDeclaration; readonly paramType: Type }): EffectGen<string, string> {
   const { file, param, paramType } = input;
   const maybeWritten = Option.fromUndefinedOr(param.type);
   if (Option.isSome(maybeWritten)) return compactText(maybeWritten.value.getText(file.source));

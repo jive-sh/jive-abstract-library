@@ -129,7 +129,7 @@ export function createModuleAliasedTuple(args: ModuleFactoryArgs) {
       column: 17,
       rule: "named-fields",
       message:
-        "Grouped inputs are passed as a tuple: take an object with named fields instead, as in (args: { readonly module: Key<unknown, unknown>; readonly dependencies: ReadonlyArray<Key<unknown, unknown>>; readonly throwsSet: boolean }).",
+        "Grouped inputs are passed as a tuple: take an object with named fields instead, as in (args: { readonly module: Key<unknown, unknown>; readonly dependencies: readonly Key<unknown, unknown>[]; readonly throwsSet: boolean }).",
     },
   ]);
 }, 30_000);
@@ -167,23 +167,28 @@ export function combine(first: string | number, second: string | number) {
   expect(findings.map(({ line, message }) => ({ line, message }))).toEqual([
     {
       line: 3,
-      message: "Grouped inputs are passed positionally: take an object with named fields instead, as in (input: { readonly left: string; readonly right: number }).",
+      message:
+        "Grouped inputs are passed positionally: take an object with named fields instead, as in (input: { readonly left: string; readonly right: number }).",
     },
     {
       line: 4,
-      message: "Grouped inputs are passed as a tuple: take an object with named fields instead, as in (value: { readonly field1: string; readonly field2: number }).",
+      message:
+        "Grouped inputs are passed as a tuple: take an object with named fields instead, as in (value: { readonly field1: string; readonly field2: number }).",
     },
     {
       line: 5,
-      message: "Grouped inputs are passed as a tuple: take an object with named fields instead, as in (args: { readonly field1: string; readonly field2: number }).",
+      message:
+        "Grouped inputs are passed as a tuple: take an object with named fields instead, as in (args: { readonly field1: string; readonly field2: number }).",
     },
     {
       line: 6,
-      message: "Grouped inputs are passed positionally: take an object with named fields instead, as in (input: { readonly name: string; readonly count: number }).",
+      message:
+        "Grouped inputs are passed positionally: take an object with named fields instead, as in (input: { readonly name: string; readonly count: number }).",
     },
     {
       line: 9,
-      message: "Grouped inputs are passed positionally: take an object with named fields instead, as in (input: { readonly name: string; readonly count: number }).",
+      message:
+        "Grouped inputs are passed positionally: take an object with named fields instead, as in (input: { readonly name: string; readonly count: number }).",
     },
     {
       line: 12,
@@ -192,11 +197,13 @@ export function combine(first: string | number, second: string | number) {
     },
     {
       line: 14,
-      message: "Grouped inputs are passed positionally: take an object with named fields instead, as in (input: { readonly host: string; readonly port: number }).",
+      message:
+        "Grouped inputs are passed positionally: take an object with named fields instead, as in (input: { readonly host: string; readonly port: number }).",
     },
     {
       line: 17,
-      message: "Grouped inputs are passed positionally: take an object with named fields instead, as in (input: { readonly host: string; readonly port: number }).",
+      message:
+        "Grouped inputs are passed positionally: take an object with named fields instead, as in (input: { readonly host: string; readonly port: number }).",
     },
     {
       line: 22,

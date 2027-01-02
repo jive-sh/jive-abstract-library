@@ -34,6 +34,8 @@ maxWarnings = 0 # a warning fails the audit too
   { regex = "^(?:@prisma/client|drizzle-orm|typeorm|kysely)(?:/|$)", message = "Query the database with effect-qb." },
 ] }]
 "no-console" = "error" # log with Effect.log, Effect.logWarning or Effect.logError, whose logger formats the line
+# Plain JavaScript has no types, so every reference to fetch is banned here. TypeScript files use the type-aware `no-fetch`
+# rule instead (overridden below), which allows a typed fetch wrapper passed to a library that requires one.
 "no-restricted-globals" = ["error", { globals = [{ name = "fetch", message = "Call HTTP through Effect's HttpClient, from effect/http." }], checkGlobalObject = true }]
 "@typescript-eslint/no-floating-promises" = "error"
 "@typescript-eslint/no-misused-promises" = "error"
@@ -96,9 +98,11 @@ rules = { "no-console" = "off" }
 # JSON and for CommonJS or ES module JavaScript, and plain JavaScript that Node.js runs needs one for every file. A path into
 # a package, as in acme-widgets/config.js, is left alone: it names what the package's exports define, where .js is part of the
 # name. Bun reads pathGroupOverrides only beside "pattern", which is why the extensions are written inside it.
+# In TypeScript, the type-aware `no-fetch` rule checks `fetch` instead of `no-restricted-globals`, so a package may wrap
+# `fetch` for an external library that requires one while direct `fetch` and wrapper bypasses remain refused.
 [[lint.overrides]]
 files = ["*.{ts,tsx,mts,cts}"]
-rules = { "import/extensions" = ["error", "never", { pattern = { json = "always", cjs = "always", mjs = "always" }, pathGroupOverrides = [{ pattern = "[!.]*/**", action = "ignore" }] }] }
+rules = { "no-restricted-globals" = "off", "import/extensions" = ["error", "never", { pattern = { json = "always", cjs = "always", mjs = "always" }, pathGroupOverrides = [{ pattern = "[!.]*/**", action = "ignore" }] }] }
 
 # Bun's defaults, written out so that no other settings file can change them, except the width, which is the one that changes
 # the fewest lines of Jive's own packages, and what would change more than a file's layout.

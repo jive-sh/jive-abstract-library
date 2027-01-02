@@ -3,6 +3,7 @@ import type { EffectGen } from "effective-modules";
 import type { LibraryModules } from "../index";
 import { ConvexQueries } from "./convex-scans";
 import { NoInferredNullish } from "./inferred-nullish";
+import { NoFetch } from "./no-fetch";
 import { NoNullableObject } from "./nullable-objects";
 import { MaybePrefix } from "./option-names";
 import type { PackageFiles } from "./package-files";
@@ -18,6 +19,7 @@ const TYPED_RULES: ReadonlyArray<TypedRule> = [
   new NoFloatingEffect(),
   new YieldStar(),
   new ReturnYieldStar(),
+  new NoFetch(),
 ];
 
 /** The Convex query rules, for a package that declares convex. */

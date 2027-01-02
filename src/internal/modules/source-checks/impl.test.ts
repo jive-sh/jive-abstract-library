@@ -1274,6 +1274,27 @@ export const some = db.query("users").withIndex("by_name").take(10);
 `;
 
 testBuilt(
+  "refuses direct WebCrypto usage in feature code, and passes inside owning crypto modules and for non-SubtleCrypto crypto helpers",
+  () => {
+    const token = `export const digest = (bytes: Uint8Array<ArrayBuffer>) => crypto.subtle.digest("SHA-256", bytes);\n`;
+    const refused = audit(makePackage({ "app/ci-gate/token.ts": token }));
+    expect(refused).toMatchObject({ exitCode: 1 });
+    expect(findingsAt(refused.output, "app/ci-gate/token.ts:1").join()).toContain("no-direct-webcrypto");
+    expect(refused.output).toContain("✗ type-aware rules failed: fix each finding above");
+
+    const allowed = audit(
+      makePackage({
+        "src/internal/modules/crypto/impl.ts": token,
+        "src/crypto.ts": token,
+        "src/feature.ts": `export const randomId = () => crypto.randomUUID();\nexport const theme = { subtle: "#ccc" };\nexport const color = theme.subtle;\n`,
+      }),
+    );
+    expect(allowed).toMatchObject({ exitCode: 0 });
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+testBuilt(
   "runs the Convex query rules on a package that declares convex, and on no other",
   () => {
     const declaring = { "package.json": JSON.stringify({ ...MANIFEST, devDependencies: { convex: "1.52.0" } }) };

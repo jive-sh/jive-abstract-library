@@ -2,6 +2,7 @@ import { Effect, type FileSystem, Option } from "effect";
 import type { EffectGen } from "effective-modules";
 import type { LibraryModules } from "../index";
 import { ConvexQueries } from "./convex-scans";
+import { NoDirectWebCrypto } from "./direct-webcrypto";
 import { NoInferredNullish } from "./inferred-nullish";
 import { NoNullableObject } from "./nullable-objects";
 import { MaybePrefix } from "./option-names";
@@ -18,6 +19,7 @@ const TYPED_RULES: ReadonlyArray<TypedRule> = [
   new NoFloatingEffect(),
   new YieldStar(),
   new ReturnYieldStar(),
+  new NoDirectWebCrypto(),
 ];
 
 /** The Convex query rules, for a package that declares convex. */

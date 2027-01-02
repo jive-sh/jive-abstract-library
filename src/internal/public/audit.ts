@@ -39,6 +39,7 @@ import type { CliError } from "./cli/run";
 import { command, flag, type BooleanFlag, type Command } from "./cli/tree";
 import { runLibraryHookWithEnv } from "./library-hook";
 import { auditPackageManifest, type PackageJsonSchemaSource, type PackageManifestValidator } from "./package-schema";
+import { refuseParentTraversalScriptsIn } from "./package-scripts";
 import { AUDIT_BASE_ENV, AUDIT_FULL_ENV, ChangedFiles, findChangedFiles, isFullAuditRequested } from "./test-selection";
 
 /** Files whose modification alone cannot affect TypeScript type-checking (e.g. documentation or Renovate config). */
@@ -789,7 +790,7 @@ export function runAuditSuite<A, I, R = never>(input: RunAuditInput<A, I, R>): E
     const sourceChecks = yield* libraryModules.SourceChecks;
     const manifestChecks: ReadonlyArray<Effect.Effect<void, string, AuditCoreModules | R>> =
       isDelegatedAudit || Option.isNone(input.maybeManifest)
-        ? []
+        ? [withCiStepTiming("audit:package-scripts", refuseParentTraversalScriptsIn(state.context.rootDir))]
         : (() => {
             const manifestConfig = input.maybeManifest.value;
             return [

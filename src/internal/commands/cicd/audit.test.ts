@@ -241,6 +241,28 @@ test("refuses a setting of the jive block that the package's schema doesn't know
   expect(output).toContain("package.json's jive.library.cop is not a setting: did you mean jive.library.copy?");
 }, 60_000);
 
+test("refuses parent-traversal scripts in package.json on direct and delegated audits, naming the script", async () => {
+  const manifest = JSON.stringify({
+    scripts: {
+      ...BASE_LIBRARY_MANIFEST.scripts,
+      "build:local": "bun ../jive-abstract-library/src/entrypoints/jive-library.ts cicd build",
+    },
+  });
+  const dir = await makePackageOf({ "package.json": manifest });
+
+  const direct = await audit({ dir, launch: FROM_SOURCE });
+  expect({ exitCode: direct.exitCode, output: direct.output }).toMatchObject({ exitCode: 1 });
+  expect(direct.output).toContain(
+    'package.json script "build:local" references a parent directory ("../jive-abstract-library/src/entrypoints/jive-library.ts")',
+  );
+
+  const delegated = await audit({ dir, launch: FROM_SOURCE }, { [DELEGATED_AUDIT_ENV]: "1" });
+  expect({ exitCode: delegated.exitCode, output: delegated.output }).toMatchObject({ exitCode: 1 });
+  expect(delegated.output).toContain(
+    'package.json script "build:local" references a parent directory ("../jive-abstract-library/src/entrypoints/jive-library.ts")',
+  );
+}, 60_000);
+
 const JsonObject = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
 
 /** A package that git tracks, holding only `files`, by path (without default package.json / package.schema.json). */

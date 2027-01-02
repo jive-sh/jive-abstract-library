@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { BunFileSystem } from "@effect/platform-bun";
-import { Effect, Layer, Option, Record, Result, pipe } from "effect";
+import { Effect, Layer, Option, Record, Result, Schema, pipe } from "effect";
 import { FetchHttpClient } from "effect/http";
 import { DELEGATED_AUDIT_ENV, NODE_MODULES_DIR, PACKAGE_SCHEMA_FILE, PACKAGE_SCHEMA_REF, RENOVATE_CONFIG_FILE, RENOVATE_PRESET } from "../common/constants";
 import { currentEnvironment } from "../modules/os-platform/environment";
@@ -22,7 +22,7 @@ import { TestSelectionImpl } from "../modules/test-selection/impl";
 import { AuditBuildTargetMode, AuditPhaseTrigger, BaseAuditMode, resolveAuditContext, runAuditSuite } from "./audit";
 import { CI_STEP_TIMINGS_ENV } from "./ci-step-timing";
 import { listCopyablePaths } from "./copy";
-import { makePackageJsonSchema } from "./manifest";
+import { makeJivePackageJsonSchema, makePackageJsonSchema } from "./manifest";
 import { renderPackageSchema } from "./package-schema";
 import { AUDIT_BASE_ENV, AUDIT_FULL_ENV } from "./test-selection";
 
@@ -394,5 +394,82 @@ describe("extensible audit context, lint extensions, phases, and scratch lifecyc
     expect(context.isFullAudit).toBe(true);
     expect(context.maybeAffectedFiles).toEqual(Option.none());
     expect(context.maybeFullAuditReason).toEqual(Option.some("global audit input custom.config.json changed"));
+  });
+
+  test("runAuditSuite rejects parent-traversal scripts in both InProcess and DelegateToLibraryCli modes", async () => {
+    const CustomSchema = makeJivePackageJsonSchema({
+      custom: Schema.Struct({ enabled: Schema.Boolean }),
+    });
+    const { dir } = await makeLocalGitPackage({ withOriginMain: true });
+    writeFileSync(
+      join(dir, "package.json"),
+      jsonFileText({
+        $schema: PACKAGE_SCHEMA_REF,
+        name: "@acme/custom-pkg",
+        version: "1.0.0",
+        license: "MIT",
+        type: "module",
+        scripts: {
+          "jive:cicd:build:plan": "jive-custom cicd build-plan",
+          "jive:cicd:build": "jive-custom cicd build",
+          "jive:cicd:audit": "jive-custom cicd audit",
+          "jive:cicd:deploy:plan": "jive-custom cicd deploy-plan",
+          "jive:cicd:upload-artifacts": "jive-custom cicd upload-artifacts",
+          "jive:cicd:deploy": "jive-custom cicd deploy",
+          "build:local": "bun ../../jive-abstract-library/src/entrypoints/jive-library.ts cicd build",
+        },
+        jive: { custom: { enabled: true } },
+      }),
+    );
+    writeFileSync(join(dir, PACKAGE_SCHEMA_FILE), renderPackageSchema(CustomSchema));
+
+    const manifestConfig = {
+      schema: CustomSchema,
+      maybeJsonSchema: Option.none(),
+      validate: () => Effect.void,
+    };
+
+    for (const baseAuditMode of [BaseAuditMode.InProcess(), BaseAuditMode.DelegateToLibraryCli()]) {
+      const result = await Effect.runPromise(
+        pipe(
+          runAuditSuite({
+            maybeManifest: Option.some(manifestConfig),
+            globalInputMatchers: [],
+            lintExtensions: [],
+            phases: [],
+            buildTargetMode: AuditBuildTargetMode.LibraryDefault(),
+            baseAuditMode,
+            forceFullAudit: false,
+          }),
+          Effect.provide(makeLayerForDir(dir)),
+          Effect.result,
+        ),
+      );
+      expect(Result.isFailure(result)).toBe(true);
+      expect(Option.getOrThrow(Result.getFailure(result))).toContain(
+        'package.json script "build:local" references a parent directory ("../../jive-abstract-library/src/entrypoints/jive-library.ts")',
+      );
+    }
+
+    // Even when maybeManifest is None, InProcess audit still rejects parent-traversal scripts.
+    const manifestless = await Effect.runPromise(
+      pipe(
+        runAuditSuite({
+          maybeManifest: Option.none(),
+          globalInputMatchers: [],
+          lintExtensions: [],
+          phases: [],
+          buildTargetMode: AuditBuildTargetMode.LibraryDefault(),
+          baseAuditMode: BaseAuditMode.InProcess(),
+          forceFullAudit: false,
+        }),
+        Effect.provide(makeLayerForDir(dir)),
+        Effect.result,
+      ),
+    );
+    expect(Result.isFailure(manifestless)).toBe(true);
+    expect(Option.getOrThrow(Result.getFailure(manifestless))).toContain(
+      'package.json script "build:local" references a parent directory ("../../jive-abstract-library/src/entrypoints/jive-library.ts")',
+    );
   });
 });

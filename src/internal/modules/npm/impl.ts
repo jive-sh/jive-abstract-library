@@ -4,27 +4,12 @@ import { HttpClient } from "effect/http";
 import { effunct, implementing, type EffectGen } from "effective-modules";
 import { resolve } from "node:path";
 import { NPM_PACKAGE_SPEC, NPM_WEBSITE_URL } from "../../common/constants";
-import { currentEnvironment, environmentVariable } from "../os-platform/environment";
+import { environmentVariable } from "../os-platform/environment";
 import { privatePackageLine } from "../package/manifest-file";
 import type { DeployPlan } from "../../public/deploy-plan";
 import { libraryModules } from "../index";
 import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";
-import {
-  Availability,
-  type INpm,
-  type InstallTarballInput,
-  type PackedTarball,
-  type PlanReleaseInput,
-  type PublishInput,
-  type SetupPackageRegistryInput,
-} from "./interface";
-import {
-  DEFAULT_PACKAGE_REGISTRY_SETUP_TIMEOUT_MS,
-  buildPackageRegistrySetupCommand,
-  buildPackageRegistrySetupEnv,
-  redactPackageRegistrySetupText,
-  resolvePackageRegistrySetupContext,
-} from "./package-registry-setup";
+import { Availability, type INpm, type InstallTarballInput, type PackedTarball, type PlanReleaseInput, type PublishInput } from "./interface";
 
 const TARBALL_REQUEST_TIMEOUT = "30 seconds";
 
@@ -91,65 +76,6 @@ export class NpmImpl extends implementing(libraryModules.Npm).uses(libraryModule
     }
     const [{ filename, integrity }] = maybePacked.value;
     return { path: resolve(outDir, filename), integrity };
-  }
-
-  *setupPackageRegistry(input: SetupPackageRegistryInput): EffectGen<void> {
-    const env = yield* Effect.sync(currentEnvironment);
-    const maybeContext = resolvePackageRegistrySetupContext({ ...input, env });
-    if (Option.isNone(maybeContext)) return;
-
-    const context = maybeContext.value;
-    const osPlatform = this.dependencies.OSPlatform;
-    const fs = this.getDependency(FileSystem.FileSystem);
-    const maybeJiveBin = yield* osPlatform.findExecutable("jive");
-    const { command, args } = buildPackageRegistrySetupCommand({ context, maybeJiveBin });
-    const maybeIsolatedJiveHome = yield* Effect.option(fs.makeTempDirectory({ prefix: "jive-package-registry-home-" }));
-    const subprocessEnv = buildPackageRegistrySetupEnv(env, maybeIsolatedJiveHome);
-
-    const cleanup = Option.match(maybeIsolatedJiveHome, {
-      onNone: () => Effect.void,
-      onSome: (dir) =>
-        pipe(
-          fs.remove(dir, { recursive: true, force: true }),
-          Effect.catch(() => Effect.void),
-        ),
-    });
-
-    const ran = yield* Effect.ensuring(
-      Effect.result(
-        effunct(osPlatform.spawnProcess.bind(osPlatform))({
-          ...SPAWN_PROCESS_DEFAULTS,
-          command,
-          args,
-          maybeEnv: Option.some(subprocessEnv),
-          maybeTimeoutMs: Option.some(DEFAULT_PACKAGE_REGISTRY_SETUP_TIMEOUT_MS),
-        }),
-      ),
-      cleanup,
-    );
-
-    if (Result.isFailure(ran)) {
-      const detail = redactPackageRegistrySetupText(ran.failure, env);
-      yield* Effect.logWarning(
-        detail !== ""
-          ? `Skipping npm trusted publishing setup for ${context.packageName}: ${detail}`
-          : `Skipping npm trusted publishing setup for ${context.packageName}: CLI invocation failed`,
-      );
-      return;
-    }
-
-    if (ran.success.exitCode !== 0) {
-      const rawOutput = ran.success.stderr.trim() !== "" ? ran.success.stderr : ran.success.stdout;
-      const detail = redactPackageRegistrySetupText(rawOutput, env);
-      yield* Effect.logWarning(
-        detail !== ""
-          ? `Skipping npm trusted publishing setup for ${context.packageName} (exit code ${ran.success.exitCode}): ${detail}`
-          : `Skipping npm trusted publishing setup for ${context.packageName} (exit code ${ran.success.exitCode})`,
-      );
-      return;
-    }
-
-    yield* Effect.log(`Configured npm trusted publishing for ${context.packageName} via jive org ${context.organization}`);
   }
 
   /**

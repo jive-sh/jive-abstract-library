@@ -15,10 +15,13 @@ import { runEvery } from "../common/run-every";
 import { TSCONFIG_FILE, TYPESCRIPT_FILE, cannotFollowLinks, readTsconfig, typeScriptCompiler } from "../common/typescript";
 import { checkLeftOutFiles } from "../commands/cicd/left-out-files";
 import { checkRenovateConfig } from "../commands/cicd/renovate-config";
+import { checkSingleCopies } from "../commands/cicd/single-copy-packages";
 import { libraryModules, type LibraryModules } from "../modules";
 import { platformBinaryFile } from "../modules/builder/impl";
 import { BASE_PACKAGE_DIR, PLATFORMS, findPlatformById, type Platform } from "../modules/builder/interface";
 import { SPAWN_PROCESS_DEFAULTS, type ProcessResult } from "../modules/os-platform/interface";
+import { listCodeFiles } from "../modules/source-checks/code-files";
+import { refuseRelaxedOptions } from "../modules/source-checks/strict-options";
 import {
   AffectedFiles,
   listExistingPackageFiles,
@@ -608,13 +611,21 @@ function* typeCheck(context: AuditContext): EffectGen<void, string, AuditCoreMod
     const exitCode = yield* runCheck({ command: tscCommand, args: typeChecking });
     if (exitCode !== 0) return yield* Effect.fail(`tsc exited ${exitCode}`);
   });
-  yield* runEvery([included, ...(Option.isSome(maybeTsconfig) ? [Effect.gen(checkLeftOutFiles)] : [])]);
+  const strictness = Effect.gen(() => refuseRelaxedOptions({ rootDir: context.rootDir, tsconfig: resolve(context.rootDir, TSCONFIG_FILE) }));
+  yield* runEvery([included, ...(Option.isSome(maybeTsconfig) ? [strictness, Effect.gen(checkLeftOutFiles)] : [])]);
 }
 
 function* testChanges(state: ResolvedAuditState): EffectGen<void, string, AuditCoreModules> {
   const { context, affected, maybeGraph } = state;
   if (!(yield* hasTestFile(context.rootDir))) {
-    yield* Effect.log("Nothing to test: the package has no test file");
+    const code = yield* listCodeFiles({ rootDir: context.rootDir, trackedFiles: context.trackedFiles });
+    if (code.length > 0) {
+      const shown = code.slice(0, 3).join(", ");
+      return yield* Effect.fail(
+        `The package has code and no test file: add tests beside what they test, in files named *.test.ts, which bun test runs. Its code is ${code.length} file(s), such as ${shown}`,
+      );
+    }
+    yield* Effect.log("Nothing to test: the package has no code");
     return;
   }
   if (affected._tag === "Scoped") {
@@ -810,6 +821,7 @@ export function runAuditSuite<A, I, R = never>(input: RunAuditInput<A, I, R>): E
         Effect.gen(() => testChanges(state)),
       ),
       withCiStepTiming("audit:renovate", Effect.gen(checkRenovateConfig)),
+      withCiStepTiming("audit:single-copies", Effect.gen(checkSingleCopies)),
       Effect.gen(() => sourceChecks.checkSource()),
       ...input.lintExtensions.map((extension) => runLintExtension(extension, state.context)),
       ...input.phases.map((phase) => runAuditPhase(phase, state.context)),

@@ -54,15 +54,8 @@ export function runLibraryHookWithEnv(input: { readonly hook: LibraryHook; reado
       const cli = hasLauncher ? launcher : join(maybePackageDir.value, BIN_DIR, CLI_CMD_NAME);
       yield* Effect.log(`Running ${PACKAGE_NAME}'s ${hook} hook: ${cli} cicd ${hook}`);
       const { os } = yield* osPlatform.getCurrentPlatform();
-      const hasExtraEnv = Object.keys(extraEnv).length > 0;
-      const maybeEnv =
-        hook === "audit" || hasExtraEnv
-          ? Option.some({
-              ...currentEnvironment(),
-              ...(hook === "audit" ? { [DELEGATED_AUDIT_ENV]: "1" } : {}),
-              ...extraEnv,
-            })
-          : Option.none<Readonly<Record<string, string>>>();
+      // Every hook runs for another abstract, whose own checks of package.json the library leaves alone.
+      const maybeEnv = Option.some({ ...currentEnvironment(), [DELEGATED_AUDIT_ENV]: "1", ...extraEnv });
       const { exitCode } = yield* osPlatform.spawnProcess({
         ...SPAWN_PROCESS_DEFAULTS,
         // On Windows the file is always the launcher, a script that Node.js runs.

@@ -9,6 +9,7 @@ import { DELEGATED_AUDIT_ENV, NODE_MODULES_DIR, PACKAGE_SCHEMA_FILE, PACKAGE_SCH
 import { currentEnvironment } from "../common/environment";
 import { jsonFileText } from "../common/json";
 import { BUILD_TARGET_ENV_VAR_NAME } from "../common/pipeline-context";
+import { TSCONFIG_FILE } from "../common/typescript";
 import { BuilderImpl } from "../modules/builder/impl";
 import { DaemonImpl } from "../modules/daemon/impl";
 import { GitImpl } from "../modules/git/impl";
@@ -30,6 +31,8 @@ setDefaultTimeout(60_000);
 const PACKAGE_ROOT = resolve(import.meta.dir, "../../..");
 const ENTRYPOINT = resolve(PACKAGE_ROOT, "src/entrypoints/jive-library.ts");
 const NODE_MODULES = resolve(PACKAGE_ROOT, NODE_MODULES_DIR);
+/** The shared tsconfig, by path, since the package under audit can't reach this package by its name. */
+const SHARED_TSCONFIG = resolve(PACKAGE_ROOT, TSCONFIG_FILE);
 
 const tempDirs: Array<string> = [];
 afterAll(() => {
@@ -80,13 +83,7 @@ async function makeLocalGitPackage(input: { readonly withOriginMain: boolean }):
   writeFileSync(join(dir, ".gitignore"), `node_modules\ndist\n${PACKAGE_SCHEMA_FILE}\n`);
   writeFileSync(join(dir, "package.json"), jsonFileText(BASE_MANIFEST));
   writeFileSync(join(dir, RENOVATE_CONFIG_FILE), `${JSON.stringify({ extends: [RENOVATE_PRESET] })}\n`);
-  writeFileSync(
-    join(dir, "tsconfig.json"),
-    JSON.stringify({
-      compilerOptions: { module: "preserve", moduleResolution: "bundler", noEmit: true, strict: true, skipLibCheck: true, types: ["bun"] },
-      include: ["src"],
-    }),
-  );
+  writeFileSync(join(dir, "tsconfig.json"), JSON.stringify({ extends: SHARED_TSCONFIG, include: ["src"] }));
   writeFileSync(join(dir, "src", "types.ts"), "export interface Alpha {\n  readonly count: number;\n}\n");
   writeFileSync(join(dir, "src", "a.ts"), 'import type { Alpha } from "./types";\nexport const a: Alpha = { count: 1 };\n');
   writeFileSync(join(dir, "src", "b.ts"), "export const b: number = 2;\n");
@@ -226,13 +223,7 @@ describe("local git affected-test selection and full fallback", () => {
 
   test("falls back to full test suite when tsconfig.json changes or no remote base branch exists", async () => {
     const { dir } = await makeLocalGitPackage({ withOriginMain: true });
-    writeFileSync(
-      join(dir, "tsconfig.json"),
-      JSON.stringify({
-        compilerOptions: { module: "preserve", moduleResolution: "bundler", noEmit: true, strict: true, skipLibCheck: true, types: ["bun"] },
-        include: ["src"],
-      }) + "\n",
-    );
+    writeFileSync(join(dir, "tsconfig.json"), JSON.stringify({ extends: SHARED_TSCONFIG, include: ["src"] }) + "\n");
 
     const tsconfigChanged = await runLocalAudit({ dir, extraArgs: [], envOverrides: {} });
     expect({ exitCode: tsconfigChanged.exitCode, output: tsconfigChanged.output }).toMatchObject({ exitCode: 0 });

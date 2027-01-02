@@ -2,7 +2,7 @@ import { Effect, FileSystem, Option, Schema, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
 import { relative, resolve, sep } from "node:path";
 import * as ts from "typescript";
-import { MULTI_CALL_BINARY, OUTDIR, PACKAGE_JSON_FILE, POSTINSTALL_SCRIPT, SOURCE_DIR, WINDOWS_EXECUTABLE_SUFFIX } from "../../common/constants";
+import { BUN_LOCK_FILE, MULTI_CALL_BINARY, OUTDIR, PACKAGE_JSON_FILE, POSTINSTALL_SCRIPT, SOURCE_DIR, WINDOWS_EXECUTABLE_SUFFIX } from "../../common/constants";
 import { ifPresent } from "../../common/if-present";
 import { jsonFileText } from "../../common/json";
 import { TSCONFIG_FILE } from "../../common/typescript";
@@ -16,7 +16,6 @@ export const BUILD_MANIFEST_FILE = ".jive-build-manifest.json";
 
 const TEST_FILE = /\.test\.(?:[cm]?[jt]s|[jt]sx)(?:\.map)?$/;
 const MODULE_FILE = /\.(?:[cm]?[jt]s|[jt]sx)$/;
-const BUN_LOCK_FILE = "bun.lock";
 
 export const BuildManifestSchema = Schema.Struct({
   schemaVersion: Schema.Literal(1),

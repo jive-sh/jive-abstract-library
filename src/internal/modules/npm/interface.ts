@@ -7,6 +7,8 @@ export interface PublishInput {
   readonly tarballPath: string;
   /** npm dist-tag the package is published under. */
   readonly tag: string;
+  /** Target registry URL when the package specifies one; none means npm's configured registry. */
+  readonly registry: Option.Option<string>;
 }
 
 export interface SetupPackageRegistryInput {
@@ -88,8 +90,8 @@ export interface INpm {
    * page. Every package whose deploy publishes to npm plans with this, so a push without a version bump is skipped.
    */
   planRelease(input: PlanReleaseInput): EffectGen<DeployPlan, string>;
-  /** Whether the registry has any version of this package. Fails on anything but found or 404. */
-  packageExists(name: string): EffectGen<boolean, string>;
+  /** Whether `registry` (or npm's configured registry when none) has any version of `name`. Fails on anything but found or 404. */
+  packageExists(input: { readonly name: string; readonly registry: Option.Option<string> }): EffectGen<boolean, string>;
   /**
    * Installs a built tarball into the current workspace under an alias, without recording it in
    * package.json or the lockfile — a persisted file: dependency would break a fresh CI install,

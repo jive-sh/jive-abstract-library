@@ -17,8 +17,8 @@ import { BUILD_TARGET_ENV_VAR_NAME } from "../../public/pipeline-context";
 
 /**
  * This library's integration tests, which its own audit runs after the ordinary platform audit: the tests that need the
- * compiled binary, installs of the built package on macOS and Windows, and shell completion in every shell of the leg. No
- * fixture becomes part of its dist/ artifact.
+ * compiled binary, installs of the built package on Linux, macOS and Windows against an isolated stand-in test registry,
+ * and shell completion in every shell of the leg. No fixture becomes part of its dist/ artifact.
  */
 
 const AUDIT_TEST_FILE = "./src/internal/commands/cicd/audit.test.ts";
@@ -49,7 +49,8 @@ function* runInstallTests(root: string): EffectGen<void, string> {
   const maybeTarget = environmentVariable(BUILD_TARGET_ENV_VAR_NAME);
   if (Option.isNone(maybeTarget)) return;
   const target = maybeTarget.value.trim();
-  if (!["darwin-arm64", "darwin-x64", "windows-x64"].includes(target)) return;
+  if (Option.isNone(findPlatformById(target))) return;
+  const isolateCheckoutArgs = Option.contains(environmentVariable("GITHUB_ACTIONS"), "true") ? ["--isolate-checkout", root] : [];
   const exitCode = yield* Effect.sync(() => {
     const scratch = mkdtempSync(join(tmpdir(), "library-install-"));
     try {
@@ -62,7 +63,7 @@ function* runInstallTests(root: string): EffectGen<void, string> {
         COMSPEC: environmentVariable("COMSPEC"),
         PATHEXT: environmentVariable("PATHEXT"),
       });
-      return Bun.spawnSync([process.execPath, resolve(root, "scripts/audit-package-install.ts"), target], {
+      return Bun.spawnSync([process.execPath, resolve(root, "scripts/audit-package-install.ts"), target, ...isolateCheckoutArgs], {
         cwd,
         env: { ...system, CI: "1", HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, TEMP: home, TMP: home, TMPDIR: home },
         stdout: "inherit",

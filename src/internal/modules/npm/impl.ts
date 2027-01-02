@@ -25,6 +25,13 @@ import {
   redactPackageRegistrySetupText,
   resolvePackageRegistrySetupContext,
 } from "./package-registry-setup";
+import {
+  EXPECTED_PUBLISH_REGISTRY_ENV,
+  configuredNpmRegistry,
+  registryAuthPrefix,
+  resolvePublishDestination,
+  verifyStandInRegistryDestination,
+} from "./registry-destination";
 
 const TARBALL_REQUEST_TIMEOUT = "30 seconds";
 
@@ -161,16 +168,31 @@ export class NpmImpl extends implementing(libraryModules.Npm).uses(libraryModule
    * `ps` and echoed by any shell error. The file is deleted whether or not the publish succeeds. When it can't be,
    * that is logged with its path rather than failing a release that npm has already accepted.
    */
-  *publish({ tarballPath, tag }: PublishInput): EffectGen<void, string> {
+  *publish({ tarballPath, tag, registry }: PublishInput): EffectGen<void, string> {
+    const maybeExpectedRegistry = yield* Effect.sync(() => environmentVariable(EXPECTED_PUBLISH_REGISTRY_ENV));
+    if (Option.isSome(maybeExpectedRegistry)) {
+      const maybeConfiguredRegistry = yield* Effect.sync(configuredNpmRegistry);
+      const destination = resolvePublishDestination({
+        maybeManifestRegistry: registry,
+        maybeConfiguredRegistry,
+      });
+      const verified = yield* verifyStandInRegistryDestination({
+        expectedRegistry: maybeExpectedRegistry.value,
+        maybeResolvedRegistry: destination.maybeRegistry,
+        source: destination.source,
+      });
+      yield* Effect.log(`Verified publish destination ${verified} (${destination.source}) matches stand-in test registry before writing ${tarballPath}`);
+    }
+
     const maybeToken = yield* Effect.sync(() => environmentVariable("NPM_TOKEN"));
-    const publishWith = (configArgs: ReadonlyArray<string>) => effunct(this.publishTarball.bind(this))({ tarballPath, tag, configArgs });
+    const publishWith = (configArgs: ReadonlyArray<string>) => effunct(this.publishTarball.bind(this))({ tarballPath, tag, registry, configArgs });
     yield* Option.match(maybeToken, {
       onNone: () => publishWith([]),
       onSome: (token) =>
         Effect.acquireUseRelease(
           Effect.sync(() => resolve(tmpdir(), `jive-npmrc-${process.pid}-${Date.now()}`)),
           // Written here rather than acquired, so a file whose writing failed halfway is deleted too.
-          (configPath) => Effect.andThen(effunct(this.writeNpmrc.bind(this))({ configPath, token }), publishWith(["--userconfig", configPath])),
+          (configPath) => Effect.andThen(effunct(this.writeNpmrc.bind(this))({ configPath, token, registry }), publishWith(["--userconfig", configPath])),
           (configPath) =>
             pipe(
               this.getDependency(FileSystem.FileSystem).remove(configPath, { force: true }),
@@ -180,7 +202,7 @@ export class NpmImpl extends implementing(libraryModules.Npm).uses(libraryModule
     });
   }
 
-  private *publishTarball({ tarballPath, tag, configArgs }: PublishInput & { readonly configArgs: ReadonlyArray<string> }): EffectGen<void, string> {
+  private *publishTarball({ tarballPath, tag, registry, configArgs }: PublishInput & { readonly configArgs: ReadonlyArray<string> }): EffectGen<void, string> {
     const result = yield* this.dependencies.OSPlatform.spawnProcess({
       ...SPAWN_PROCESS_DEFAULTS,
       command: "bunx",
@@ -194,6 +216,7 @@ export class NpmImpl extends implementing(libraryModules.Npm).uses(libraryModule
         tag,
         "--access",
         "public",
+        ...registryArgs(registry),
         ...configArgs,
       ],
       stdout: "inherit",
@@ -277,20 +300,37 @@ export class NpmImpl extends implementing(libraryModules.Npm).uses(libraryModule
     return { deploy: true, url: `${NPM_WEBSITE_URL}/package/${name}/v/${version}` };
   }
 
-  *packageExists(name: string): EffectGen<boolean, string> {
+  *packageExists(input: { readonly name: string; readonly registry: Option.Option<string> }): EffectGen<boolean, string> {
+    const { name, registry } = input;
     const result = yield* this.dependencies.OSPlatform.spawnProcess({
       ...SPAWN_PROCESS_DEFAULTS,
       command: "bunx",
-      args: [NPM_PACKAGE_SPEC, "view", name, "name", "--json"],
+      args: [NPM_PACKAGE_SPEC, "view", name, "name", "--json", ...registryArgs(registry)],
     });
     if (result.exitCode === 0) return true;
     if (/\bE404\b/.test(result.stderr) || /\bE404\b/.test(result.stdout)) return false;
     return yield* Effect.fail(`npm view failed for ${name}:\n${[result.stdout, result.stderr].join("\n").trim()}`);
   }
 
-  private *writeNpmrc({ configPath, token }: { readonly configPath: string; readonly token: string }): EffectGen<void, string> {
+  private *writeNpmrc({
+    configPath,
+    token,
+    registry,
+  }: {
+    readonly configPath: string;
+    readonly token: string;
+    readonly registry: Option.Option<string>;
+  }): EffectGen<void, string> {
+    const authPrefix = yield* Option.match(registry, {
+      onNone: () => Effect.succeed("//registry.npmjs.org/"),
+      onSome: (url) =>
+        Option.match(registryAuthPrefix(url), {
+          onNone: () => Effect.fail(`Invalid publish registry URL: ${url}`),
+          onSome: (prefix) => Effect.succeed(prefix),
+        }),
+    });
     yield* pipe(
-      this.getDependency(FileSystem.FileSystem).writeFileString(configPath, `//registry.npmjs.org/:_authToken=${token}\n`, { mode: 0o600 }),
+      this.getDependency(FileSystem.FileSystem).writeFileString(configPath, `${authPrefix}:_authToken=${token}\n`, { mode: 0o600 }),
       Effect.mapError((e) => `Cannot write ${configPath}: ${e.message}`),
     );
   }

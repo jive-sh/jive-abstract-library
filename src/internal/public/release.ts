@@ -15,6 +15,9 @@ import { baseDistTag, baseVersion, prereleaseOf } from "../modules/deployer/vers
 import { isEnvironment, LOCAL_ENVIRONMENT } from "./manifest";
 
 const PackageName = Schema.Struct({ name: Schema.NonEmptyString });
+const PublishConfig = Schema.Struct({
+  publishConfig: Schema.OptionFromOptionalKey(Schema.Struct({ registry: Schema.OptionFromOptionalKey(Schema.String) })),
+});
 
 /**
  * Packaging and publishing for any package built by a Jive template, not just this one. A template
@@ -101,8 +104,11 @@ export function publishPackage(target: ReleaseTarget): Effect.Effect<void, strin
           maybeRepository: Option.none(),
         });
       }
+      const maybeRegistry = Option.flatMap(Schema.decodeUnknownOption(PublishConfig)(manifest), ({ publishConfig }) =>
+        Option.flatMap(publishConfig, ({ registry }) => registry),
+      );
       yield* Effect.log(`Publishing ${target.version} under ${target.distTag}`);
-      yield* npm.publish({ tarballPath: tarball.path, tag: target.distTag });
+      yield* npm.publish({ tarballPath: tarball.path, tag: target.distTag, registry: maybeRegistry });
       yield* Effect.log(`Published ${target.version}`);
     })(),
     Effect.provide(layer),

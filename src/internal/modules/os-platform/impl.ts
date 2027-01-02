@@ -1,11 +1,18 @@
-import { Effect, Option, Record } from "effect";
+import { Effect, Option, Record, pipe } from "effect";
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { implementing, type EffectGen } from "effective-modules";
 import { currentEnvironment, environmentVariable } from "./environment";
 import { errorMessage } from "../package/json";
 import { libraryModules } from "../index";
-import type { CompileExecutableInput, DetachedProcessInput, IOSPlatform, ProcessResult, SpawnProcessInput } from "./interface";
+import {
+  SPAWN_PROCESS_DEFAULTS,
+  type CompileExecutableInput,
+  type DetachedProcessInput,
+  type IOSPlatform,
+  type ProcessResult,
+  type SpawnProcessInput,
+} from "./interface";
 
 export class OSPlatformImpl extends implementing(libraryModules.OSPlatform) implements IOSPlatform {
   *spawnProcess(input: SpawnProcessInput): EffectGen<ProcessResult, string> {
@@ -70,11 +77,12 @@ export class OSPlatformImpl extends implementing(libraryModules.OSPlatform) impl
    * gigabytes. A child process gives it all back on exit, and the cost is one spawn per platform.
    */
   *compileExecutable(input: CompileExecutableInput): EffectGen<void, string> {
-    const result = yield* Effect.tryPromise({
-      try: async () => {
-        const proc = Bun.spawn(
-          [
-            "bun",
+    const result = yield* pipe(
+      Effect.gen(() =>
+        this.spawnProcess({
+          ...SPAWN_PROCESS_DEFAULTS,
+          command: "bun",
+          args: [
             "build",
             "--compile",
             "--aot",
@@ -91,18 +99,16 @@ export class OSPlatformImpl extends implementing(libraryModules.OSPlatform) impl
             input.root,
             input.entrypoint,
           ],
-          { stdout: "pipe", stderr: "pipe" },
-        );
-        const [exitCode, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-        return { exitCode, output: [stdout, stderr].join("\n").trim() };
-      },
-      catch: (e) => `Failed to compile ${input.target}: ${errorMessage(e)}`,
-    });
+        }),
+      ),
+      Effect.mapError((reason) => `Failed to compile ${input.target}: ${reason}`),
+    );
     if (result.exitCode !== 0) {
-      return yield* Effect.fail(`Failed to compile ${input.target}:\n${result.output}`);
+      return yield* Effect.fail(formatCompileFailure({ target: input.target, ...result }));
     }
-    if (result.output.length > 0) {
-      yield* Effect.log(result.output);
+    const output = [result.stdout, result.stderr].join("\n").trim();
+    if (output.length > 0) {
+      yield* Effect.log(output);
     }
   }
 
@@ -164,4 +170,15 @@ async function stopProcess(proc: { readonly exited: Promise<number>; kill(signal
 /** `detached` gives the child its own session (setsid), and with it its own process group. */
 function spawnDetached(input: DetachedProcessInput) {
   return spawn(input.command, [...input.args], { cwd: input.cwd, env: input.env, detached: true, stdio: "inherit" });
+}
+
+/** Formats a nonzero compiler exit so the caller sees the target, exact exit code, and both streams separately. */
+function formatCompileFailure(input: { readonly target: string; readonly exitCode: number; readonly stdout: string; readonly stderr: string }): string {
+  const header = `Failed to compile ${input.target} (exit code ${input.exitCode})`;
+  const stdout = input.stdout.trim();
+  const stderr = input.stderr.trim();
+  const streams: Array<string> = [];
+  if (stdout.length > 0) streams.push(`stdout:\n${stdout}`);
+  if (stderr.length > 0) streams.push(`stderr:\n${stderr}`);
+  return streams.length > 0 ? `${header}:\n${streams.join("\n")}` : `${header}: no output`;
 }

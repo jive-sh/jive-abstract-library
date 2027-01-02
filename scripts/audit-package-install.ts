@@ -65,11 +65,7 @@ const baseEnv = pipe(
   Rec.remove(EXPECTED_PUBLISH_REGISTRY_ENV),
 );
 
-async function runAsync(input: {
-  readonly cmd: ReadonlyArray<string>;
-  readonly cwd: string;
-  readonly env: Readonly<Record<string, string>>;
-}): Promise<string> {
+async function runAsync(input: { readonly cmd: ReadonlyArray<string>; readonly cwd: string; readonly env: Readonly<Record<string, string>> }): Promise<string> {
   const proc = Bun.spawn([...input.cmd], { cwd: input.cwd, env: input.env, stdout: "pipe", stderr: "pipe" });
   const [exitCode, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
   assert.equal(exitCode, 0, `${input.cmd.join(" ")} in ${input.cwd}\n${stdout}\n${stderr}`);

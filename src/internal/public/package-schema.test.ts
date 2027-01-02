@@ -1,12 +1,13 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { BunFileSystem } from "@effect/platform-bun";
-import { Effect, FileSystem, Option, Result, Schema, pipe } from "effect";
+import { Effect, FileSystem, Option, Record, Result, Schema, pipe } from "effect";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { jsonFileText } from "../modules/package/json";
-import { makeJivePackageJsonSchema, makePackageJsonSchema, PackageJsonSchema } from "./manifest";
+import { GENERATED_PACKAGE_JSON_FIELDS, makeJivePackageJsonSchema, makePackageJsonSchema, PackageJsonSchema } from "./manifest";
 import { listCopyablePaths, resolveCopyEntries } from "./copy";
+import { loadPackageJsonIn } from "./package-json";
 import {
   PACKAGE_SCHEMA_FILE,
   PACKAGE_SCHEMA_REF,
@@ -83,9 +84,51 @@ const ParsedSchema = Schema.fromJsonString(
   Schema.Struct({
     $schema: Schema.String,
     additionalProperties: Schema.Boolean,
+    required: Schema.OptionFromOptionalKey(Schema.Array(Schema.String)),
     properties: Schema.Record(Schema.String, Schema.Unknown),
   }),
 );
+
+const CloudflareBackendSchema = makeJivePackageJsonSchema({
+  cloudflare: Schema.OptionFromOptionalKey(
+    Schema.Struct({
+      organization: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
+      stage: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
+    }),
+  ),
+});
+
+const validCloudflareManifest = {
+  $schema: PACKAGE_SCHEMA_REF,
+  name: "@acme/sample-cloudflare",
+  version: "0.1.0",
+  license: "MIT",
+  private: true,
+  scripts: {
+    "jive:cicd:build:plan": "jive-backend-cloudflare cicd build-plan",
+    "jive:cicd:build": "jive-backend-cloudflare cicd build",
+    "jive:cicd:audit": "jive-backend-cloudflare cicd audit",
+    "jive:cicd:deploy:plan": "jive-backend-cloudflare cicd deploy-plan",
+    "jive:cicd:upload-artifacts": "jive-backend-cloudflare cicd upload-artifacts",
+    "jive:cicd:deploy": "jive-backend-cloudflare cicd deploy",
+  },
+  jive: {
+    cloudflare: {
+      organization: "acme",
+      stage: "prod",
+    },
+  },
+};
+
+/** Evaluates Draft-07 top-level `properties` (boolean `false` bans) and `additionalProperties` against a candidate manifest. */
+function editorSchemaTopLevelRejections(schemaText: string, candidate: Readonly<Record<string, unknown>>): ReadonlyArray<string> {
+  const parsed = Schema.decodeUnknownSync(ParsedSchema)(schemaText);
+  return Object.keys(candidate).filter((key) => {
+    const maybeProp = Record.get(parsed.properties, key);
+    if (Option.isSome(maybeProp)) return maybeProp.value === false;
+    return !parsed.additionalProperties;
+  });
+}
 
 describe("renderPackageSchema", () => {
   test("renders draft-07 JSON Schema with additionalProperties, banned generated fields, and exact $schema literal", () => {
@@ -247,5 +290,90 @@ describe("buildPackageManifest and auditPackageManifest", () => {
     const message = Option.getOrThrow(Result.getFailure(result));
     expect(message).toContain('"MISSING.md" does not exist');
     expect(message).toContain(`${PACKAGE_SCHEMA_FILE} is out of date`);
+  });
+
+  test("generated editor JSON schema and runtime validation agree on generated fields and npm metadata across library and helper schemas", async () => {
+    const npmMetadata = {
+      description: "Clean metadata",
+      keywords: ["jive"],
+      homepage: "https://example.com",
+      bugs: { url: "https://github.com/acme/repo/issues" },
+      author: "Acme",
+      engines: { bun: ">=1.5.0" },
+    };
+    const variants: ReadonlyArray<{ readonly extra: Readonly<Record<string, unknown>>; readonly rejectedFields: ReadonlyArray<string> }> = [
+      { extra: {}, rejectedFields: [] },
+      { extra: npmMetadata, rejectedFields: [] },
+      { extra: { files: ["dist"] }, rejectedFields: ["files"] },
+      { extra: { exports: { ".": "./dist/index.js" } }, rejectedFields: ["exports"] },
+      { extra: { repository: { type: "git", url: "git+https://github.com/acme/repo.git" } }, rejectedFields: ["repository"] },
+      {
+        extra: { files: ["dist"], exports: { ".": "./dist/index.js" }, repository: "https://github.com/acme/repo" },
+        rejectedFields: [...GENERATED_PACKAGE_JSON_FIELDS],
+      },
+    ];
+
+    async function assertEditorAndRuntimeAgree<A, I>(entry: {
+      readonly schema: Schema.Codec<A, I, never, never>;
+      readonly baseManifest: Readonly<Record<string, unknown>>;
+      readonly enforcesInEffectSchema: boolean;
+    }): Promise<void> {
+      const schemaText = renderPackageSchema(entry.schema);
+      const parsed = Schema.decodeUnknownSync(ParsedSchema)(schemaText);
+      expect(parsed.$schema).toBe("http://json-schema.org/draft-07/schema#");
+      expect(parsed.additionalProperties).toBe(true);
+      for (const field of GENERATED_PACKAGE_JSON_FIELDS) {
+        expect(parsed.properties[field]).toBe(false);
+        expect(Option.getOrElse(parsed.required, () => [])).not.toContain(field);
+      }
+
+      for (const variant of variants) {
+        const candidate = { ...entry.baseManifest, ...variant.extra };
+        const editorRejections = editorSchemaTopLevelRejections(schemaText, candidate);
+        expect(editorRejections).toEqual(variant.rejectedFields);
+        const editorAccepts = editorRejections.length === 0;
+
+        const rootDir = makeDir({
+          "package.json": jsonFileText(candidate),
+          [PACKAGE_SCHEMA_FILE]: schemaText,
+        });
+        const loadResult = await runResult(loadPackageJsonIn({ rootDir, schema: entry.schema }));
+        const auditResult = await runResult(auditPackageManifest({ rootDir, schema: entry.schema, maybeJsonSchema: Option.none() }));
+        const buildResult = await runResult(buildPackageManifest({ rootDir, schema: entry.schema, maybeJsonSchema: Option.none() }));
+
+        expect(Result.isSuccess(loadResult)).toBe(editorAccepts);
+        expect(Result.isSuccess(auditResult)).toBe(editorAccepts);
+        expect(Result.isSuccess(buildResult)).toBe(editorAccepts);
+
+        if (entry.enforcesInEffectSchema) {
+          const directDecode = Effect.runSync(Effect.result(Schema.decodeUnknownEffect(entry.schema, { onExcessProperty: "ignore" })(candidate)));
+          expect(Result.isSuccess(directDecode)).toBe(editorAccepts);
+        }
+
+        if (!editorAccepts) {
+          const loadMessage = Option.getOrThrow(Result.getFailure(loadResult));
+          const auditMessage = Option.getOrThrow(Result.getFailure(auditResult));
+          for (const field of variant.rejectedFields) {
+            expect(loadMessage).toContain(field);
+            expect(auditMessage).toContain(field);
+          }
+          expect(readFileSync(join(rootDir, PACKAGE_SCHEMA_FILE), "utf8")).toBe(schemaText);
+        }
+      }
+    }
+
+    await assertEditorAndRuntimeAgree({ schema: PackageJsonSchema, baseManifest: validLibraryManifest, enforcesInEffectSchema: true });
+    await assertEditorAndRuntimeAgree({
+      schema: makePackageJsonSchema({ copyablePaths: ["README.md"] }),
+      baseManifest: validLibraryManifest,
+      enforcesInEffectSchema: true,
+    });
+    await assertEditorAndRuntimeAgree({ schema: CustomAbstractSchema, baseManifest: validCustomManifest, enforcesInEffectSchema: true });
+    await assertEditorAndRuntimeAgree({ schema: CloudflareBackendSchema, baseManifest: validCloudflareManifest, enforcesInEffectSchema: true });
+    await assertEditorAndRuntimeAgree({
+      schema: Schema.Struct({ $schema: Schema.Literal(PACKAGE_SCHEMA_REF), name: Schema.NonEmptyString, version: Schema.NonEmptyString }),
+      baseManifest: { $schema: PACKAGE_SCHEMA_REF, name: "@acme/plain", version: "0.1.0" },
+      enforcesInEffectSchema: false,
+    });
   });
 });

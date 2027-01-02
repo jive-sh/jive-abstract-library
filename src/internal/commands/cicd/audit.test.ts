@@ -241,6 +241,42 @@ test("refuses a setting of the jive block that the package's schema doesn't know
   expect(output).toContain("package.json's jive.library.cop is not a setting: did you mean jive.library.copy?");
 }, 60_000);
 
+test.each([
+  { field: "files", value: ["dist"] },
+  { field: "exports", value: { ".": "./dist/index.js" } },
+  { field: "repository", value: { type: "git", url: "git+https://github.com/acme/sample.git" } },
+])(
+  "refuses hand-written $field in source package.json on direct and delegated audits, naming the field",
+  async ({ field, value }) => {
+    const dir = await makePackageOf({ "package.json": JSON.stringify({ [field]: value }) });
+
+    const direct = await audit({ dir, launch: FROM_SOURCE });
+    expect({ exitCode: direct.exitCode, output: direct.output }).toMatchObject({ exitCode: 1 });
+    expect(direct.output).toContain(`package.json must not set "${field}"`);
+
+    const delegated = await audit({ dir, launch: FROM_SOURCE }, { [DELEGATED_AUDIT_ENV]: "1" });
+    expect({ exitCode: delegated.exitCode, output: delegated.output }).toMatchObject({ exitCode: 1 });
+    expect(delegated.output).toContain(`package.json must not set "${field}"`);
+  },
+  60_000,
+);
+
+test("passes a clean library package.json with unrelated supported npm metadata", async () => {
+  const dir = await makePackageOf({
+    "package.json": JSON.stringify({
+      description: "Clean library package",
+      keywords: ["jive", "library"],
+      homepage: "https://example.com/sample",
+      bugs: { url: "https://github.com/acme/sample/issues" },
+      author: "Acme Contributors",
+      engines: { bun: ">=1.5.0" },
+      publishConfig: { access: "public" },
+    }),
+  });
+  const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
+  expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+}, 60_000);
+
 const JsonObject = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
 
 /** A package that git tracks, holding only `files`, by path (without default package.json / package.schema.json). */

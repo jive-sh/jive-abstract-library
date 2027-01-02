@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { BunFileSystem } from "@effect/platform-bun";
-import { Effect, Layer, Option, Record, Result, pipe } from "effect";
+import { Effect, Layer, Option, Record, Result, Schema, pipe } from "effect";
 import { FetchHttpClient } from "effect/http";
 import { DELEGATED_AUDIT_ENV, NODE_MODULES_DIR, PACKAGE_SCHEMA_FILE, PACKAGE_SCHEMA_REF, RENOVATE_CONFIG_FILE, RENOVATE_PRESET } from "../common/constants";
 import { currentEnvironment } from "../modules/os-platform/environment";
@@ -22,7 +22,7 @@ import { TestSelectionImpl } from "../modules/test-selection/impl";
 import { AuditBuildTargetMode, AuditPhaseTrigger, BaseAuditMode, resolveAuditContext, runAuditSuite } from "./audit";
 import { CI_STEP_TIMINGS_ENV } from "./ci-step-timing";
 import { listCopyablePaths } from "./copy";
-import { makePackageJsonSchema } from "./manifest";
+import { makeJivePackageJsonSchema, makePackageJsonSchema } from "./manifest";
 import { renderPackageSchema } from "./package-schema";
 import { AUDIT_BASE_ENV, AUDIT_FULL_ENV } from "./test-selection";
 
@@ -394,5 +394,111 @@ describe("extensible audit context, lint extensions, phases, and scratch lifecyc
     expect(context.isFullAudit).toBe(true);
     expect(context.maybeAffectedFiles).toEqual(Option.none());
     expect(context.maybeFullAuditReason).toEqual(Option.some("global audit input custom.config.json changed"));
+  });
+
+  const CloudflareBackendSchema = makeJivePackageJsonSchema({
+    cloudflare: Schema.OptionFromOptionalKey(
+      Schema.Struct({
+        organization: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
+        stage: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
+      }),
+    ),
+  });
+
+  const CLOUDFLARE_MANIFEST = {
+    $schema: PACKAGE_SCHEMA_REF,
+    name: "@acme/cloudflare-backend",
+    version: "1.0.0",
+    license: "MIT",
+    private: true,
+    type: "module",
+    scripts: {
+      "jive:cicd:build:plan": "jive-backend-cloudflare cicd build-plan",
+      "jive:cicd:build": "jive-backend-cloudflare cicd build",
+      "jive:cicd:audit": "jive-backend-cloudflare cicd audit",
+      "jive:cicd:deploy:plan": "jive-backend-cloudflare cicd deploy-plan",
+      "jive:cicd:upload-artifacts": "jive-backend-cloudflare cicd upload-artifacts",
+      "jive:cicd:deploy": "jive-backend-cloudflare cicd deploy",
+    },
+    jive: {
+      cloudflare: {
+        organization: "acme",
+        stage: "prod",
+      },
+    },
+  };
+
+  test.each([
+    { field: "files", value: ["dist"] },
+    { field: "exports", value: { ".": "./dist/index.js" } },
+    { field: "repository", value: { type: "git", url: "git+https://github.com/acme/cloudflare-backend.git" } },
+  ])("inherited runAuditSuite rejects hand-written $field in a Cloudflare helper manifest", async ({ field, value }) => {
+    const { dir } = await makeLocalGitPackage({ withOriginMain: true });
+    writeFileSync(join(dir, "package.json"), jsonFileText({ ...CLOUDFLARE_MANIFEST, [field]: value }));
+    writeFileSync(join(dir, PACKAGE_SCHEMA_FILE), renderPackageSchema(CloudflareBackendSchema));
+
+    const manifestConfig = {
+      schema: CloudflareBackendSchema,
+      maybeJsonSchema: Option.none(),
+      validate: () => Effect.void,
+    };
+
+    for (const baseAuditMode of [BaseAuditMode.InProcess(), BaseAuditMode.DelegateToLibraryCli()]) {
+      const result = await Effect.runPromise(
+        pipe(
+          runAuditSuite({
+            maybeManifest: Option.some(manifestConfig),
+            globalInputMatchers: [],
+            lintExtensions: [],
+            phases: [],
+            buildTargetMode: AuditBuildTargetMode.LibraryDefault(),
+            baseAuditMode,
+            forceFullAudit: false,
+          }),
+          Effect.provide(makeLayerForDir(dir)),
+          Effect.result,
+        ),
+      );
+      expect(Result.isFailure(result)).toBe(true);
+      expect(Option.getOrThrow(Result.getFailure(result))).toContain(`package.json must not set "${field}"`);
+    }
+  });
+
+  test("inherited runAuditSuite accepts a clean Cloudflare helper manifest with unrelated supported npm metadata", async () => {
+    const { dir } = await makeLocalGitPackage({ withOriginMain: true });
+    writeFileSync(
+      join(dir, "package.json"),
+      jsonFileText({
+        ...CLOUDFLARE_MANIFEST,
+        description: "Cloudflare edge backend",
+        keywords: ["cloudflare", "workers"],
+        homepage: "https://example.com/edge",
+        bugs: { url: "https://github.com/acme/cloudflare-backend/issues" },
+        author: "Acme Contributors",
+        engines: { bun: ">=1.5.0" },
+      }),
+    );
+    writeFileSync(join(dir, PACKAGE_SCHEMA_FILE), renderPackageSchema(CloudflareBackendSchema));
+
+    const result = await Effect.runPromise(
+      pipe(
+        runAuditSuite({
+          maybeManifest: Option.some({
+            schema: CloudflareBackendSchema,
+            maybeJsonSchema: Option.none(),
+            validate: () => Effect.void,
+          }),
+          globalInputMatchers: [],
+          lintExtensions: [],
+          phases: [],
+          buildTargetMode: AuditBuildTargetMode.LibraryDefault(),
+          baseAuditMode: BaseAuditMode.InProcess(),
+          forceFullAudit: false,
+        }),
+        Effect.provide(makeLayerForDir(dir)),
+        Effect.result,
+      ),
+    );
+    expect(Result.isSuccess(result)).toBe(true);
   });
 });

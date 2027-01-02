@@ -1302,6 +1302,67 @@ describe("CI command telemetry subprocess integration", () => {
     expect(existsSync(logFile)).toBe(false);
   });
 
+  test("a refused job session skips the flush without a second login or personal fallback", async () => {
+    const dir = join(SCRATCH, "flush-refused-job");
+    const runnerTemp = join(dir, "runner-temp");
+    const home = join(dir, "runner-home");
+    mkdirSync(runnerTemp, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    const personal = join(home, "session.json");
+    const original = '{"token":"fake-personal-token"}';
+    writeFileSync(personal, original);
+    const refusal = "This job has no active CI session for the requested organization.";
+    const { binDir, logFile } = setupFakeJive(dir, 1, refusal);
+    const env = cleanCiBaseEnv(binDir, {
+      ...githubJob,
+      CI: "true",
+      RUNNER_TEMP: runnerTemp,
+      JIVE_HOME: home,
+      JIVE_ORGANIZATION: "jive-sh",
+      ACTIONS_ID_TOKEN_REQUEST_URL: "https://example.invalid/oidc",
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: "fake-request-token",
+    });
+    const spooled = spoolCiCommandTelemetry(
+      {
+        abstraction: "jive-abstract-library",
+        command: "audit",
+        outcome: "failure",
+        startedAtMs: 1_735_200_000_000,
+        durationMs: 500,
+        maybeEnvironment: Option.none(),
+      },
+      {
+        env,
+        nowMs: 1_735_200_000_500,
+        maybeDefaultBranch: Option.some("main"),
+        maybeSubStepTimingsText: Option.none(),
+        maybeSpoolFile: Option.none(),
+      },
+    );
+    expect(spooled.status).toBe("spooled");
+    const spool = Option.getOrThrow(resolveCiTelemetrySpoolFile(env));
+    expect(existsSync(spool)).toBe(true);
+    const flush = Bun.spawn([process.execPath, ENTRYPOINT_PATH, "cicd", "flush-telemetry"], { env, stdout: "pipe", stderr: "pipe" });
+    const [out, err, exit] = await Promise.all([new Response(flush.stdout).text(), new Response(flush.stderr).text(), flush.exited]);
+    expect(exit).toBe(0);
+    expect(out).toBe("");
+    expect(err).toContain("skipped flush for jive-sh");
+    expect(err).toContain(refusal);
+    expect(existsSync(spool)).toBe(false);
+    expect(err).not.toContain("fake-personal-token");
+    expect(err).not.toContain("fake-request-token");
+
+    const invocations = readFileSync(logFile, "utf8").trim().split("\n");
+    expect(invocations).toHaveLength(1);
+    const call = Schema.decodeSync(InvocationRecord)(Option.getOrThrow(Option.fromUndefinedOr(invocations[0])));
+    expect(call.args.slice(0, 4)).toEqual(["org", "jive-sh", "on", "observability.metric"]);
+    expect(call.job).toEqual({ ...githubJob, RUNNER_TEMP: runnerTemp });
+    expect(call.jiveHome).not.toBe(home);
+    expect(call.jiveHomeIsEmpty).toBe(true);
+    expect(existsSync(call.jiveHome)).toBe(false);
+    expect(readFileSync(personal, "utf8")).toBe(original);
+  });
+
   test("spools multiple CI steps with zero per-step CLI calls and flushes once via jive-library cicd flush-telemetry", async () => {
     const dir = join(SCRATCH, "spool-and-flush-cli");
     mkdirSync(dir, { recursive: true });

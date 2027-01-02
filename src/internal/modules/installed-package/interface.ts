@@ -4,6 +4,8 @@ import type { EffectGen } from "effective-modules";
 export const PackageManagerName = Schema.Literals(["bun", "pnpm", "npm", "yarn"]);
 export type PackageManagerName = typeof PackageManagerName.Type;
 
+export type InstallationPolicy = "any" | "global";
+
 /** How a package was installed on this machine, and so how its package manager is run again for it. */
 export interface Install {
   readonly packageManager: PackageManagerName;
@@ -106,5 +108,6 @@ export interface IInstalledPackage {
     readonly install: Install;
     readonly version: string;
     readonly run: InstallRun;
+    readonly policy: InstallationPolicy;
   }): EffectGen<void, string>;
 }

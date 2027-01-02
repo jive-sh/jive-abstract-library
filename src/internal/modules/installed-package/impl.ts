@@ -9,7 +9,7 @@ import { PLATFORMS } from "../builder/interface";
 import { libraryModules } from "../index";
 import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";
 import { detectInstall } from "./detect";
-import type { FileIdentity, IInstalledPackage, Install, InstallRun, PlatformPackage } from "./interface";
+import type { FileIdentity, IInstalledPackage, Install, InstallationPolicy, InstallRun, PlatformPackage } from "./interface";
 import { installSteps, powerShellProgram, shellScript } from "./steps";
 
 const DistTags = Schema.Record(Schema.String, Schema.String);
@@ -109,9 +109,10 @@ export class InstalledPackageImpl
     readonly install: Install;
     readonly version: string;
     readonly run: InstallRun;
+    readonly policy: InstallationPolicy;
   }): EffectGen<void, string> {
     const { install, run } = input;
-    const steps = installSteps(input);
+    const steps = installSteps(input, input.policy);
     const osPlatform = this.dependencies.OSPlatform;
 
     if (run._tag === "AfterExit") {

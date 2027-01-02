@@ -41,6 +41,22 @@ describe("installSteps", () => {
     ]);
   });
 
+  test("only the global upgrade policy pins npm to the validated prefix", () => {
+    const cwd = "/home/a user/.nvm/versions/node/v22.19.0/lib";
+    const install: Install = {
+      packageManager: "npm",
+      scope: "global",
+      cwd,
+      packageDir: `${cwd}/node_modules/${PKG}`,
+      env: { npm_config_prefix: "/other" },
+    };
+    const input = { packageName: PKG, install, version: "1.0.0" };
+    expect(installSteps(input, "global").map((step) => step.argv)).toEqual([
+      ["npm", "install", "-g", "--prefix", "/home/a user/.nvm/versions/node/v22.19.0", `${PKG}@1.0.0`],
+    ]);
+    expect(installSteps(input, "any").map((step) => step.argv)).toEqual([["npm", "install", "-g", `${PKG}@1.0.0`]]);
+  });
+
   test("npm runs install scripts itself, so it is one step", () => {
     expect(
       installSteps({ packageName: PKG, install: { ...BUN_GLOBAL, packageManager: "npm", scope: "local" }, version: "1.0.0" }).map((step) => step.argv),

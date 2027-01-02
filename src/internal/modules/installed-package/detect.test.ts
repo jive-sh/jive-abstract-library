@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Logger, Option, Result, pipe } from "effect";
 import { effunct } from "effective-modules";
-import { detectInstall } from "./detect";
+import { detectInstall, isDirectGlobalInstall, requireGlobalUpgradeAccess, sharedDaemonPackage } from "./detect";
 import type { Install } from "./interface";
 
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "detect-install-test-")));
@@ -12,6 +12,18 @@ afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 const PKG = "@jive-sh/skill-sync";
 const SEARCH_PATH = "/from/the/registration:/usr/bin";
+
+test("only a command in the shared Linux image's package bin directory has the shared layout", () => {
+  const cwd = "/opt/bun-global";
+  const name = "@jive-sh/jive";
+  const packageDir = `${cwd}/node_modules/${name}`;
+  const command = `${packageDir}/bin/jive-ssh-sign`;
+  expect(sharedDaemonPackage(command, name)).toEqual(Option.some({ cwd, packageDir }));
+  expect(sharedDaemonPackage(`/workspace${command}`, name)).toEqual(Option.none());
+  expect(sharedDaemonPackage(`${packageDir}/node_modules/${name}/bin/jive`, name)).toEqual(Option.none());
+  expect(sharedDaemonPackage(`${packageDir}/dist/base/bin/jive`, name)).toEqual(Option.none());
+  expect(sharedDaemonPackage(command, "@jive-sh/another")).toEqual(Option.none());
+});
 
 /** A real directory tree, so detection sees the same realpaths and lockfiles it would on a machine. */
 function tree(files: Record<string, string>): string {
@@ -46,9 +58,88 @@ function detectLogging(
 const detect = (commandPath: string, environment: Record<string, string> = { PATH: "/usr/bin", HOME: "/home/me" }) =>
   detectLogging(commandPath, environment).maybeInstall;
 
+describe("isDirectGlobalInstall", () => {
+  const direct = (command: string) => {
+    const install = Option.getOrThrow(detect(command));
+    expect(install.scope).toBe("global");
+    return Effect.runSync(effunct(isDirectGlobalInstall)({ install, packageName: PKG, commandPath: command }));
+  };
+  const declared = JSON.stringify({ dependencies: { [PKG]: "1.0.0" } });
+
+  test.each([
+    { prefix: "work/pnpm/global/demo" },
+    { prefix: "Library/pnpm/workspace" },
+    { prefix: ".nvm/versions/node/v24.0.0/project" },
+    { prefix: ".bun/bin/project" },
+    { prefix: ".yarn/bin/project" },
+  ])("a project under $prefix never qualifies for an unattended update", ({ prefix }) => {
+    const command = `${prefix}/node_modules/${PKG}/bin/skill-sync`;
+    const root = tree({ [command]: "", [`${prefix}/package.json`]: declared });
+    expect(direct(join(root, command))).toBe(false);
+  });
+
+  test.each([{ prefix: ".bun/install/global" }, { prefix: ".config/yarn/global" }, { prefix: ".local/share/pnpm/global/5" }])(
+    "$prefix requires a direct dependency in the global manifest",
+    ({ prefix }) => {
+      const command = `${prefix}/node_modules/${PKG}/bin/skill-sync`;
+      const root = tree({ [command]: "" });
+      const manifest = join(root, prefix, "package.json");
+      expect(direct(join(root, command))).toBe(false);
+      writeFileSync(manifest, JSON.stringify({ dependencies: { other: "1.0.0" } }));
+      expect(direct(join(root, command))).toBe(false);
+      writeFileSync(manifest, declared);
+      expect(direct(join(root, command))).toBe(true);
+    },
+  );
+
+  test("a direct global npm installation needs no prefix manifest", () => {
+    const command = `.nvm/versions/node/v24.0.0/lib/node_modules/${PKG}/bin/skill-sync`;
+    expect(direct(join(tree({ [command]: "" }), command))).toBe(true);
+  });
+
+  test.skipIf(process.platform === "win32")("refuses npm roots that cannot be passed back to POSIX npm unchanged", () => {
+    for (const root of ["AppData/Roaming/npm", ".nvm/versions/node/v22/LIB", ".nvm/versions/node/v22 /lib", ".nvm/versions/node/${HOME}/lib"]) {
+      const file = `${root}/node_modules/${PKG}/bin/skill-sync`;
+      const commandPath = join(tree({ [file]: "" }), file);
+      const install = Option.getOrThrow(detect(commandPath));
+      expect(direct(commandPath)).toBe(true);
+      const result = Effect.runSync(Effect.result(effunct(requireGlobalUpgradeAccess)({ install, packageName: PKG, commandPath })));
+      expect(result).toEqual(Result.fail("npm cannot safely target the detected global prefix"));
+    }
+  });
+
+  test("a nested copy cannot upgrade a direct installation of the same package", () => {
+    const command = `.bun/install/global/node_modules/${PKG}/node_modules/${PKG}/bin/skill-sync`;
+    const root = tree({ [command]: "", ".bun/install/global/package.json": declared });
+    expect(direct(join(root, command))).toBe(false);
+  });
+
+  test("a top-level npm link to a nested dependency is still a nested installation", () => {
+    const prefix = ".nvm/versions/node/v24.0.0/lib/node_modules";
+    const nested = `${prefix}/other/node_modules/${PKG}`;
+    const root = tree({ [`${nested}/bin/skill-sync`]: "" });
+    mkdirSync(join(root, prefix, "@jive-sh"), { recursive: true });
+    symlinkSync(join(root, nested), join(root, prefix, PKG), "dir");
+    expect(direct(join(root, prefix, PKG, "bin/skill-sync"))).toBe(false);
+  });
+
+  test("the direct pnpm link must resolve to the package that started the daemon", () => {
+    const prefix = "Library/pnpm/global/5";
+    const installed = `${prefix}/node_modules/.pnpm/@jive-sh+skill-sync@1.0.0/node_modules/${PKG}`;
+    const root = tree({ [`${installed}/bin/skill-sync`]: "", [`${prefix}/package.json`]: declared });
+    const command = join(root, installed, "bin/skill-sync");
+    expect(direct(command)).toBe(false);
+    mkdirSync(join(root, prefix, "node_modules/@jive-sh"), { recursive: true });
+    symlinkSync(join(root, installed), join(root, prefix, "node_modules", PKG), "dir");
+    expect(direct(command)).toBe(true);
+  });
+});
+
 describe("detectInstall", () => {
   test("bun global, through the ~/.bun/bin link, runs bun in its global directory with BUN_INSTALL set", () => {
-    const root = tree({ [`.bun/install/global/node_modules/${PKG}/bin/skill-sync`]: "", ".bun/install/global/package.json": "{}" });
+    const root = tree({ [`.bun/install/global/node_modules/${PKG}/bin/skill-sync`]: "" });
+    const manifest = join(root, ".bun/install/global/package.json");
+    writeFileSync(manifest, JSON.stringify({ dependencies: { [PKG]: "1.0.0" } }), { mode: 0o444 });
     mkdirSync(join(root, ".bun/bin"), { recursive: true });
     symlinkSync(join(root, `.bun/install/global/node_modules/${PKG}/bin/skill-sync`), join(root, ".bun/bin/skill-sync"));
     const install = Option.getOrThrow(detect(join(root, ".bun/bin/skill-sync")));
@@ -59,6 +150,8 @@ describe("detectInstall", () => {
       packageDir: join(root, `.bun/install/global/node_modules/${PKG}`),
     });
     expect(install.env).toEqual({ PATH: SEARCH_PATH, HOME: "/home/me", BUN_INSTALL: join(root, ".bun") });
+    const input = { install, packageName: PKG, commandPath: join(root, ".bun/bin/skill-sync") };
+    expect(Effect.runSync(effunct(isDirectGlobalInstall)(input))).toBe(true);
   });
 
   test("npm global under nvm runs in the prefix's lib directory", () => {

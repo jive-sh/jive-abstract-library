@@ -29,6 +29,7 @@ const {
   copyFileSync,
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -97,7 +98,7 @@ const INSTALLED_JSON = "installed.json";
 
 /**
  * Prefix every daemon registration carries, on every platform: the record file name, the launchd label, the systemd unit
- * and the scheduled task are all this same one string.
+ * and the scheduled task all start with this same string. Windows also scopes task names to the home directory.
  *
  * It exists so Jive's own registrations are identifiable without the registry, which is the recovery path for exactly
  * the orphaned-unit problem the registry is there to prevent, and so a command that lists daemons and their statuses
@@ -167,9 +168,10 @@ function jsonFileText(value) {
   return `${JSON.stringify(value, (_key, held) => held, 2)}\n`;
 }
 
-function readManifest(manifestPath) {
+function readPackage(packageDir) {
+  const manifestPath = join(packageDir, "package.json");
   try {
-    return JSON.parse(readFileSync(manifestPath, "utf-8"));
+    return packageAt(packageDir);
   } catch (error) {
     return fail(`Cannot read ${manifestPath}: ${reasonOf(error)}`);
   }
@@ -179,12 +181,12 @@ function readManifest(manifestPath) {
  * The package at `packageDir`, from its package.json: its name, its commands in "bin" order, its platform packages, and
  * the daemons and completion commands the builder put in its "jive" field.
  */
-function readPackage(packageDir) {
+function packageAt(packageDir) {
   const { name, bin, optionalDependencies, jive } = {
     bin: {},
     optionalDependencies: {},
     jive: {},
-    ...readManifest(join(packageDir, "package.json")),
+    ...JSON.parse(readFileSync(join(packageDir, "package.json"), "utf-8")),
   };
   const { daemons, completionCommands } = { daemons: [], completionCommands: [], ...jive };
   return { packageDir, name, commands: Object.keys(bin), platformPackages: Object.keys(optionalDependencies), daemons, completionCommands };
@@ -371,20 +373,20 @@ function setUpMissingCompletion(pkg) {
  * daemon binary cannot register itself: nothing has started it yet.
  */
 
-function jiveHome() {
-  return join(homedir(), DAEMON_HOME_DIR);
+function jiveHome(home = homedir()) {
+  return join(home, DAEMON_HOME_DIR);
 }
 
-function registryDir() {
-  return join(jiveHome(), DAEMON_REGISTRY_SUBDIR);
+function registryDir(home = homedir()) {
+  return join(jiveHome(home), DAEMON_REGISTRY_SUBDIR);
 }
 
-function logDir() {
-  return join(jiveHome(), DAEMON_LOG_SUBDIR);
+function logDir(home = homedir()) {
+  return join(jiveHome(home), DAEMON_LOG_SUBDIR);
 }
 
-function recordPath(id) {
-  return join(registryDir(), `${id}.json`);
+function recordPath(id, home = homedir()) {
+  return join(registryDir(home), `${id}.json`);
 }
 
 /**
@@ -546,17 +548,92 @@ function registerSystemd(input) {
   ].join("\n");
 
   const start = () => {
-    if (!run(["loginctl", "enable-linger", "--no-ask-password"], false)) {
+    // Starting a signing session must not change whether this user's services outlive a login.
+    if (input.installing && !run(["loginctl", "enable-linger", "--no-ask-password"], false)) {
       console.error(`  ${unit} stops whenever you have no session open; \`sudo loginctl enable-linger ${userInfo().username}\` keeps it running`);
     }
     run(["systemctl", "--user", "daemon-reload"], false);
     // Restart rather than `enable --now`, which leaves a running daemon on the executable it started from: after an
     // upgrade that is the old version, held open after its file was replaced.
-    return run(["systemctl", "--user", "enable", unit], false) && run(["systemctl", "--user", "restart", unit], false);
+    const action = input.installing ? "restart" : "start";
+    return run(["systemctl", "--user", "enable", unit], false) && run(["systemctl", "--user", action, unit], false);
   };
   // start, unlike restart, leaves a running daemon alone.
   const keepRunning = () => (run(["systemctl", "--user", "enable", unit], true) && run(["systemctl", "--user", "start", unit], true)) || start();
   return { kind: "systemd", unit, unitFile: { path: unitPath, contents }, files: [unitPath], unregister, start, keepRunning };
+}
+
+function windowsTaskName(id, home = homedir()) {
+  const owner = createHash("sha256").update(home).digest("hex").slice(0, 10);
+  return `${id}.${owner}`;
+}
+
+function isLegacyWindowsTask(record) {
+  return record.kind === "scheduled-task" && typeof record.id === "string" && record.unit === record.id;
+}
+
+function isScopedWindowsTask(record, id, home = homedir()) {
+  const unit = windowsTaskName(id, home);
+  const same = (actual, expected) => Array.isArray(actual) && actual.length === expected.length && expected.every((value, index) => actual[index] === value);
+  return (
+    record.id === id &&
+    record.kind === "scheduled-task" &&
+    record.unit === unit &&
+    record.logPath === join(logDir(home), `${id}.log`) &&
+    same(record.files, [join(registryDir(home), `${unit}.cmd`), recordPath(id, home)]) &&
+    same(record.unregister, ["schtasks", "/Delete", "/F", "/TN", unit])
+  );
+}
+
+function windowsEntry(path) {
+  try {
+    const info = lstatSync(path);
+    return info.isFile() && info.nlink === 1 ? "file" : "uncertain";
+  } catch (error) {
+    return error.code === "ENOENT" ? "missing" : "uncertain";
+  }
+}
+
+function windowsShimState({ id, name, pkg, previous, registration, executable, workingDirectory }) {
+  const { unitFile } = registration;
+  const record = windowsEntry(recordPath(id));
+  const shim = windowsEntry(unitFile.path);
+  if (previous.state === "read" && isLegacyWindowsTask(previous.record)) return "blocked";
+  if (windowsEntry(join(registryDir(), `${id}.cmd`)) !== "missing") return "blocked";
+  if (previous.state === "none") {
+    if (record !== "missing") return "blocked";
+  } else {
+    if (previous.state !== "read" || record !== "file") return "blocked";
+    const saved = previous.record;
+    if (
+      !isScopedWindowsTask(saved, id) ||
+      saved.name !== name ||
+      saved.packageName !== pkg.name ||
+      saved.packageDir !== pkg.packageDir ||
+      saved.workingDirectory !== workingDirectory ||
+      saved.executable !== executable ||
+      typeof saved.executableDigest !== "string" ||
+      !/^[a-f0-9]{64}$/.test(saved.executableDigest)
+    )
+      return "blocked";
+  }
+
+  if (shim === "missing") return "create";
+  // An interrupted first install may have written its complete scoped shim before its record.
+  if (shim === "file" && fileHolds(unitFile.path, unitFile.contents)) return "reuse";
+  return "blocked";
+}
+
+// A missing or corrupt JSON record does not prove that Windows stopped using its command file.
+function windowsShimIds(entries) {
+  const ids = [];
+  for (const entry of entries) {
+    if (!entry.toLowerCase().endsWith(".cmd")) continue;
+    const stem = entry.slice(0, -4);
+    ids.push(stem);
+    if (/\.[0-9a-f]{10}\.[0-9a-f]{10}$/i.test(stem)) ids.push(stem.slice(0, -11));
+  }
+  return ids;
 }
 
 /**
@@ -569,8 +646,8 @@ function registerSystemd(input) {
  */
 function registerScheduledTask(input) {
   const { id, executable, workingDirectory, logPath } = input;
-  const taskName = id;
-  const shimPath = join(registryDir(), `${id}.cmd`);
+  const taskName = windowsTaskName(id);
+  const shimPath = join(registryDir(), `${taskName}.cmd`);
   const unregister = ["schtasks", "/Delete", "/F", "/TN", taskName];
 
   const contents = [
@@ -631,18 +708,14 @@ function contentDigest(path) {
   return hash.digest("hex");
 }
 
-/**
- * Whether the daemon already registered under this id runs exactly what this install would register: the same unit file
- * on disk, and an executable with the same content as when it was registered. The executable is compared by content,
- * not by path or version, because its path stays the same across upgrades and a folder install has no version change.
- */
-function registrationIsCurrent(input) {
-  const { previous, registration, executableDigest } = input;
+/** A client can start the currently installed file without hashing the whole binary on every signature. */
+function registrationMatches({ previous, registration, executable }) {
   return (
     previous.state === "read" &&
     previous.record.kind === registration.kind &&
     previous.record.unit === registration.unit &&
-    previous.record.executableDigest === executableDigest &&
+    previous.record.executable === executable &&
+    typeof previous.record.executableDigest === "string" &&
     fileHolds(registration.unitFile.path, registration.unitFile.contents)
   );
 }
@@ -779,6 +852,16 @@ function removeDaemonLogs(record) {
   }
 }
 
+// A registration written before a failed /Create can name another user's task.
+// The compiled daemon uses this same check before deleting its own files.
+function canRemoveRegistration(record, platform = process.platform, home = homedir()) {
+  if (platform !== "win32") return record.kind !== "scheduled-task";
+  if (isLegacyWindowsTask(record)) return false;
+  if (typeof record.packageName !== "string" || typeof record.packageDir !== "string" || typeof record.name !== "string") return false;
+  const id = daemonId({ name: record.packageName, packageDir: record.packageDir }, record.name);
+  return isScopedWindowsTask(record, id, home);
+}
+
 function removeRegistration(record, reason) {
   console.error(`Removing daemon ${record.id} (${reason})`);
   if (record.unregister.length > 0) {
@@ -811,6 +894,10 @@ function pruneRemovedDaemons(pkg, currentIds) {
 
     const verdict = pruning(pkg, currentIds, read.record);
     if (!verdict.remove) continue;
+    if (!canRemoveRegistration(read.record) || (read.record.kind === "scheduled-task" && path !== recordPath(read.record.id))) {
+      console.error(`Keeping ${path}. Verify the scheduled task's account and command in Task Scheduler before removing it.`);
+      continue;
+    }
 
     removeRegistration(read.record, verdict.reason);
     rmSync(path, { force: true });
@@ -830,6 +917,9 @@ function pruneStaleLogsForPackage(pkg, currentIds) {
   if (!registered.readable) return;
 
   const activeIds = new Set(currentIds);
+  if (process.platform === "win32") {
+    for (const id of windowsShimIds(registered.entries)) activeIds.add(id);
+  }
   for (const entry of registered.entries) {
     if (entry.endsWith(".json")) activeIds.add(entry.slice(0, -".json".length));
   }
@@ -904,16 +994,26 @@ function registerDaemons(pkg, repairOnly) {
     if (pkg.daemons.length > 0) console.error(`${skip.why}: not registering ${pkg.daemons.join(", ")}`);
     return;
   }
-  if (names.length === 0) return;
+  if (names.length > 0) startDaemons({ pkg, names, installing: true });
+}
 
+/** A command may use the linked executable without permission to change its installation. */
+function ensureDaemon({ packageDir, packageName, daemonName }) {
+  if (environmentOr("CI", "") !== "") return false;
+  const pkg = packageAt(packageDir);
+  if (pkg.name !== packageName || !Array.isArray(pkg.daemons) || !pkg.daemons.includes(daemonName) || !pkg.commands.includes(daemonName)) return false;
+  return startDaemons({ pkg, names: [daemonName], installing: false });
+}
+
+function startDaemons({ pkg, names, installing }) {
   if (!Object.keys(DAEMON_REGISTRARS).includes(process.platform)) {
     console.error(`No daemon support for ${process.platform}: ${names.join(", ")} will not start automatically`);
-    return;
+    return false;
   }
   const registrar = DAEMON_REGISTRARS[process.platform];
 
-  mkdirSync(registryDir(), { recursive: true });
-  mkdirSync(logDir(), { recursive: true });
+  mkdirSync(registryDir(), { recursive: true, mode: 0o700 });
+  mkdirSync(logDir(), { recursive: true, mode: 0o700 });
 
   for (const name of names) {
     const id = daemonId(pkg, name);
@@ -922,14 +1022,22 @@ function registerDaemons(pkg, repairOnly) {
     const workingDirectory = installRoot(pkg);
     const executable = commandTarget({ packageDir: pkg.packageDir, command: name });
     const logPath = join(logDir(), `${id}.log`);
+    const registration = registrar({ id, name, packageName: pkg.name, executable, workingDirectory, logPath, previous, installing });
+    const shim = process.platform === "win32" ? windowsShimState({ id, name, pkg, previous, registration, executable, workingDirectory }) : "other";
+    if (shim === "blocked") {
+      if (!installing) return false;
+      console.error(`Skipped ${id}. Verify the task account and action in Task Scheduler and inspect ${path} before retrying.`);
+      continue;
+    }
+    const matches = registrationMatches({ previous, registration, executable });
+    if (!installing && matches) return registration.keepRunning();
     const executableDigest = contentDigest(executable);
-    const registration = registrar({ id, name, packageName: pkg.name, executable, workingDirectory, logPath });
 
     // A package manager reruns this script on installs that have nothing to do with this package (bun reruns a trusted
     // folder dependency's postinstall on every later global install). Re-registering stops and starts the daemon, so
     // that happens only when what it would run has changed; otherwise the daemon is left as it is, and only started if
     // it is not running. The record is left as it is too, since it still describes the running daemon.
-    if (registrationIsCurrent({ previous, registration, executableDigest })) {
+    if (matches && previous.record.executableDigest === executableDigest) {
       console.error(`Keeping daemon ${id} (${name} from ${pkg.name}): its unit file and executable are unchanged`);
       rotateLogFile({ logPath, maxBytes: DAEMON_LOG_MAX_BYTES, maxFiles: DAEMON_LOG_MAX_FILES });
       if (!registration.keepRunning()) {
@@ -938,8 +1046,10 @@ function registerDaemons(pkg, repairOnly) {
       continue;
     }
 
-    if (previous.state === "unreadable") console.error(`Replacing ${path}, which could not be read: ${previous.reason}`);
-    console.error(`${previous.state === "read" ? "Replacing existing" : "Creating"} daemon ${id}` + ` (${name} from ${pkg.name}) in ${workingDirectory}`);
+    if (installing) {
+      if (previous.state === "unreadable") console.error(`Replacing ${path}, which could not be read: ${previous.reason}`);
+      console.error(`${previous.state === "read" ? "Replacing existing" : "Creating"} daemon ${id}` + ` (${name} from ${pkg.name}) in ${workingDirectory}`);
+    }
 
     rotateLogFile({ logPath, maxBytes: DAEMON_LOG_MAX_BYTES, maxFiles: DAEMON_LOG_MAX_FILES });
 
@@ -948,7 +1058,19 @@ function registerDaemons(pkg, repairOnly) {
     // install stopped at any point leaves either the previous record or this one, never one missing the kind and unit a
     // listing command asks the platform about.
     mkdirSync(dirname(registration.unitFile.path), { recursive: true });
-    writeFileSync(registration.unitFile.path, registration.unitFile.contents);
+    if (shim === "create") {
+      try {
+        writeFileSync(registration.unitFile.path, registration.unitFile.contents, { flag: "wx" });
+      } catch (error) {
+        if (error.code !== "EEXIST") throw error;
+        // Never take over an unfinished registration. The next invocation can verify the winner's files.
+        if (!installing) return false;
+        console.error(`Skipped ${id}. Another registration created ${registration.unitFile.path}. Check it before retrying.`);
+        continue;
+      }
+    } else if (shim === "other") {
+      writeFileSync(registration.unitFile.path, registration.unitFile.contents);
+    }
     writeFileSync(
       path,
       jsonFileText({
@@ -976,9 +1098,11 @@ function registerDaemons(pkg, repairOnly) {
     );
 
     if (!registration.start()) {
+      if (!installing) return false;
       console.error(`  ${id} is registered but could not be started; it will start at your next login`);
     }
   }
+  return true;
 }
 
 /**
@@ -1036,7 +1160,10 @@ module.exports = {
   COMPLETION_FLAGS,
   DAEMON_LOG_MAX_BYTES,
   DAEMON_LOG_MAX_FILES,
+  canRemoveRegistration,
+  windowsShimIds,
   commandTarget,
+  ensureDaemon,
   rotateLogFile,
   setUpForRun,
 };

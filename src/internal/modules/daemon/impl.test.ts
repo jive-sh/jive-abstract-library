@@ -1,8 +1,9 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Effect, Layer, Logger, Option, Result, pipe } from "effect";
+import { Array as Arr, Effect, Layer, Logger, Option, Result, pipe } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { effunct, type EffectGen } from "effective-modules";
 import { libraryModules } from "../index";
@@ -56,12 +57,15 @@ const printed = (stdout: string): Answer => Result.succeed({ exitCode: 0, stdout
 const RUNNING = printed("ActiveState=active\nMainPID=4242\n");
 
 /** Runs `use` on a registry holding `records` (file name to contents), with every process answered by `answer`. */
-async function onRegistry<A>(input: {
-  readonly records: (home: string) => Record<string, string>;
-  readonly answer: Answer;
-  readonly executablePath: string;
-  readonly use: (daemon: IDaemon) => EffectGen<A, string>;
-}) {
+async function onRegistry<A>(
+  input: {
+    readonly records: (home: string) => Record<string, string>;
+    readonly answer: Answer;
+    readonly executablePath: string;
+    readonly use: (daemon: IDaemon) => EffectGen<A, string>;
+  },
+  platform: "linux" | "win32" = "linux",
+) {
   const home = mkdtempSync(join(scratch, "home-"));
   const registry = join(home, ".jive", "daemons");
   mkdirSync(registry, { recursive: true });
@@ -70,6 +74,9 @@ async function onRegistry<A>(input: {
   const calls: Array<string> = [];
   const logs: Array<{ readonly level: string; readonly message: string }> = [];
   const osPlatform = OSPlatformImpl.mockLayer({
+    *getCurrentPlatform() {
+      return { os: platform, cpu: process.arch };
+    },
     *getHomeDirectory() {
       return home;
     },
@@ -234,6 +241,91 @@ describe("asking a service manager about a daemon", () => {
 });
 
 describe("removing a registration", () => {
+  test("leaves a legacy scheduled task and its recovery files intact", async () => {
+    const { result, calls, logs } = await onRegistry(
+      {
+        records: () => ({}),
+        answer: RUNNING,
+        executablePath: "/nowhere/self",
+        *use(daemon) {
+          const dir = mkdtempSync(join(scratch, "legacy-"));
+          const unit = COMPLETE.id;
+          const logPath = join(dir, `${unit}.log`);
+          const files = [join(dir, `${unit}.cmd`), join(dir, `${unit}.json`)];
+          const all = [...files, logPath, `${logPath}.1`];
+          const record: DaemonRegistration = {
+            ...COMPLETE,
+            kind: "scheduled-task",
+            unit,
+            files,
+            logPath,
+            unregister: ["schtasks", "/Delete", "/F", "/TN", unit],
+          };
+          for (const path of all) writeFileSync(path, path.endsWith(".json") ? JSON.stringify(record) : "keep");
+          yield* daemon.deregister(record);
+          return all.filter((path) => !existsSync(path));
+        },
+      },
+      "win32",
+    );
+    expect(result).toEqual([]);
+    expect(calls).toEqual([]);
+    expect(logs.map(({ message }) => message)).toEqual([expect.stringContaining("Task Scheduler")]);
+  });
+
+  test.each(["scoped", "backup", "changed", "linked"])("checks the current scheduled task before removal (%s)", async (scenario) => {
+    const digest = (value: string) => createHash("sha256").update(value).digest("hex").slice(0, 10);
+    const registration = (home: string): DaemonRegistration => {
+      const id = `jive-daemon.test.demo.watcher.${digest(COMPLETE.packageDir)}`;
+      const unit = `${id}.${digest(home)}`;
+      const registry = join(home, ".jive", "daemons");
+      return {
+        ...COMPLETE,
+        id,
+        kind: "scheduled-task",
+        unit,
+        logPath: join(home, ".jive", "logs", `${id}.log`),
+        files: [join(registry, `${unit}.cmd`), join(registry, `${id}.json`)],
+        unregister: ["schtasks", "/Delete", "/F", "/TN", unit],
+      };
+    };
+    const { calls, home } = await onRegistry(
+      {
+        records: (home) => {
+          const saved = registration(home);
+          mkdirSync(join(home, ".jive", "logs"));
+          for (const file of [...saved.files, saved.logPath, `${saved.logPath}.1`]) writeFileSync(file, "keep");
+          const canonical = `${saved.id}.json`;
+          const entries: Record<string, string> = {};
+          entries[canonical] = scenario === "backup" ? "broken" : JSON.stringify(saved);
+          if (scenario === "backup") entries["backup.json"] = JSON.stringify(saved);
+          return entries;
+        },
+        answer: RUNNING,
+        executablePath: COMPLETE.executable,
+        *use(daemon) {
+          const maybeCurrent = yield* daemon.currentRegistration();
+          if (scenario === "backup") {
+            expect(maybeCurrent).toEqual(Option.none());
+            return;
+          }
+          const saved = Option.getOrThrow(maybeCurrent);
+          if (scenario === "changed" || scenario === "linked") {
+            const file = Option.getOrThrow(Arr.last(saved.files));
+            if (scenario === "changed") writeFileSync(file, JSON.stringify({ ...saved, unit: saved.id }));
+            else linkSync(file, `${file}.alias`);
+          }
+          yield* daemon.deregister(saved);
+        },
+      },
+      "win32",
+    );
+    const saved = registration(home);
+    expect(calls).toEqual(scenario === "scoped" ? [saved.unregister.join(" ")] : []);
+    for (const file of [...saved.files, saved.logPath, `${saved.logPath}.1`]) expect(existsSync(file)).toBe(scenario !== "scoped");
+    if (scenario === "backup") expect(existsSync(join(home, ".jive", "daemons", "backup.json"))).toBe(true);
+  });
+
   const deregister = (answer: Answer, unregister: ReadonlyArray<string>) =>
     onRegistry({
       records: () => ({}),
@@ -297,6 +389,35 @@ describe("removing a registration", () => {
 });
 
 describe("repairing broken daemon records", () => {
+  test.each(["missing", "malformed", "malformed only", "mismatched"])("preserves Windows recovery evidence with a %s record", async (scenario) => {
+    const id = COMPLETE.id;
+    const shim = scenario === "missing" || scenario === "malformed";
+    const text = scenario === "mismatched" ? JSON.stringify({ ...COMPLETE, id: "jive-daemon.test.demo.other.9999999999" }) : "interrupted";
+    const { calls, home, registry } = await onRegistry(
+      {
+        records: (home) => {
+          const logs = join(home, ".jive", "logs");
+          mkdirSync(logs);
+          writeFileSync(join(logs, `${id}.log`), "active");
+          writeFileSync(join(logs, `${id}.log.1`), "rotated");
+          const entries: Record<string, string> = {};
+          if (shim) entries[`${id}.cmd`] = "legacy";
+          if (scenario !== "missing") entries[`${id}.json`] = text;
+          return entries;
+        },
+        answer: RUNNING,
+        executablePath: "/nowhere/self",
+        use: (daemon) => daemon.repairBrokenRecords(),
+      },
+      "win32",
+    );
+    expect(calls).toEqual([]);
+    expect(existsSync(join(registry, `${id}.cmd`))).toBe(shim);
+    expect(existsSync(join(registry, `${id}.json`))).toBe(scenario !== "missing");
+    if (scenario !== "missing") expect(readFileSync(join(registry, `${id}.json`), "utf8")).toBe(text);
+    expect(readdirSync(join(home, ".jive", "logs")).sort()).toEqual([`${id}.log`, `${id}.log.1`]);
+  });
+
   test("deletes each broken record of an installed package, runs nothing, and warns that the package must be reinstalled", async () => {
     const { result, calls, logs, home, registry } = await statuses({
       repair: true,

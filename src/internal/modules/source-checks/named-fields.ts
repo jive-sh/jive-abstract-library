@@ -352,7 +352,7 @@ function* isConstructorPrescribed(input: {
   return false;
 }
 
-/** Whether a rest parameter forwards an existing callable's parameters via TypeScript's built-in `Parameters<T>`. */
+/** Whether a rest parameter forwards an existing callable's parameters via TypeScript's built-in `Parameters<T>` or `ConstructorParameters<T>`. */
 function* isForwardedParametersRest(input: { readonly checker: Checker; readonly param: ParameterDeclaration }): EffectGen<boolean, string> {
   const { checker, param } = input;
   if (Option.isNone(Option.fromUndefinedOr(param.dotDotDotToken))) return false;
@@ -360,7 +360,7 @@ function* isForwardedParametersRest(input: { readonly checker: Checker; readonly
   if (Option.isNone(maybeType) || !is.isTypeReferenceNode(maybeType.value)) return false;
   const typeName = maybeType.value.typeName;
   const nameNode = is.isQualifiedName(typeName) ? typeName.right : typeName;
-  if (nameNode.text !== "Parameters") return false;
+  if (nameNode.text !== "Parameters" && nameNode.text !== "ConstructorParameters") return false;
   const maybeSymbol = Option.fromUndefinedOr(yield* ask(() => checker.getSymbolAtLocation(nameNode)));
   if (Option.isNone(maybeSymbol)) return false;
   const symbol = (maybeSymbol.value.flags & SymbolFlags.Alias) === 0 ? maybeSymbol.value : yield* ask(() => checker.getAliasedSymbol(maybeSymbol.value));

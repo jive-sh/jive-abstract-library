@@ -601,11 +601,12 @@ parameters) or fixed tuples (two or more fixed elements) can be checked by optin
 `JIVE_STAGED_TYPED_RULES=named-fields` (or `JIVE_STAGED_TYPED_RULES=1`) while repositories measure findings and migrate
 without breaking external contracts. Each finding reports the declaration and shows the corresponding object with named
 fields. Single inputs (including arrays, `NonEmptyReadonlyArray`, and single-element tuples), ambient `declare`
-contracts, forwarded `...args: Parameters<T>` rest signatures, and externally prescribed callback, interface, base-class
-method, and external base-class constructor signatures are accepted. Cases that cannot be classified reliably from the
-declaration alone include standalone named functions later passed to external callbacks without a contextual type
-annotation, symmetric binary comparators or equality predicates, unconstrained variadic external hooks (`(...args: any[]) => any`),
-and local helper functions accepting fixed-arity tuple pairs such as coordinates or `[key, value]` entries.
+contracts, forwarded `...args: Parameters<T>` / `ConstructorParameters<T>` rest signatures, and externally prescribed
+callback, interface, base-class method, and external base-class constructor signatures are accepted. Cases that cannot be
+classified reliably from the declaration alone include standalone named functions later passed to external callbacks
+without a contextual type annotation, symmetric binary comparators or equality predicates, unconstrained variadic external
+hooks (`(...args: any[]) => any`), and local helper functions accepting fixed-arity tuple pairs such as coordinates or
+`[key, value]` entries.
 
 **When a check fails**, the others still run, so one audit reports everything. Each finding shows the line, what is
 wrong, for a banned form what to write instead, the rule, and the place:

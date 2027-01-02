@@ -372,6 +372,12 @@ export const wrappedFetch = Object.assign(
   { tag: "wrapped" },
 );
 
+export class ForwardedSocket extends ExternalDurableObject<{ readonly token: string }> {
+  constructor(...args: ConstructorParameters<typeof ExternalDurableObject<{ readonly token: string }>>) {
+    super(...args);
+  }
+}
+
 // Unannotated callback whose receiver eroded to any is not falsely flagged as author-defined positional inputs.
 declare const untypedList: any;
 export const reducedUntyped = untypedList.reduce((sum, step) => sum + step, 0);

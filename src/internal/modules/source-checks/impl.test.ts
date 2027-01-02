@@ -1317,11 +1317,19 @@ const NESTED = {
 const LEFT_OUT = "The rules that need types leave out";
 
 testBuilt(
-  "leaves a fixture whose dependencies aren't installed out of the rules that need types, says so, and still lints and formats it",
+  "fails explicitly on missing type-check coverage for a fixture with uninstalled dependencies, catches real type errors, and still lints and formats it",
   () => {
-    const clean = audit(makePackage(NESTED));
-    expect(clean).toMatchObject({ exitCode: 0 });
-    expect(clean.output).toContain(`${LEFT_OUT} 2 of the 2 files in test/fixture: they import what isn't there (third-party)\n`);
+    const unchecked = audit(makePackage(NESTED));
+    expect(unchecked).toMatchObject({ exitCode: 1 });
+    expect(unchecked.output).toContain(`${LEFT_OUT} 2 of the 2 files in test/fixture: they import what isn't there (third-party)\n`);
+    expect(unchecked.output).toContain(
+      "✗ 2 TypeScript file(s) in test/fixture can't be type-checked: they import what isn't there (third-party):\n  test/fixture/src/index.ts\n  test/fixture/src/library.ts\nInstall the dependencies of test/fixture",
+    );
+    const mistyped = audit(
+      makePackage({ ...NESTED, "test/fixture/src/index.ts": `${NESTED["test/fixture/src/index.ts"]}export const wrong: number = "one";\n` }),
+    );
+    expect(mistyped).toMatchObject({ exitCode: 1 });
+    expect(Bun.stripANSI(mistyped.output)).toContain("test/fixture/src/index.ts:6:14 - error TS2322");
     const refused = audit(makePackage({ ...NESTED, "test/fixture/src/bad.ts": `import "third-party";\nexport const a = null\n` }));
     expect(refused).toMatchObject({ exitCode: 1 });
     expect(refused.output).toContain("at test/fixture/src/bad.ts:2:18");
@@ -1344,6 +1352,14 @@ const INSTALLED_CONFIG = {
     compilerOptions: { noEmit: true, types: [], target: "esnext", lib: ["esnext"], strict: true, skipLibCheck: true, module: "preserve" },
   }),
 };
+/** A strict config that extends this library's shared tsconfig, so a correctly typed template passes every check. */
+const STRICT_INSTALLED_CONFIG = {
+  "node_modules/third-party/package.json": `{ "name": "third-party" }`,
+  "node_modules/third-party/tsconfig.package.json": JSON.stringify({
+    extends: `${LIBRARY}/tsconfig.json`,
+    compilerOptions: { preserveSymlinks: false },
+  }),
+};
 const FROM_PACKAGE = "third-party/tsconfig.package.json";
 
 testBuilt.each([
@@ -1357,12 +1373,17 @@ testBuilt.each([
     },
   },
 ])(
-  "leaves a template out of the rules that need types when its tsconfig.json extends a package that isn't installed, $way, and says so",
+  "fails explicitly on a template whose tsconfig.json extends an uninstalled package, $way, catches real type errors, and still lints and formats it",
   ({ files }) => {
     const { exitCode, output } = audit(makePackage(files));
-    expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
     expect(output).toContain(`${LEFT_OUT} 2 of the 2 files in test/fixture/template: their tsconfig.json extends what isn't there (third-party)\n`);
-    expect(output).toContain("2 TypeScript file(s) can't be type-checked, as the dependencies of test/fixture/template aren't installed");
+    expect(output).toContain(
+      "✗ 2 TypeScript file(s) in test/fixture/template can't be type-checked: their tsconfig.json extends what isn't there (third-party):\n  test/fixture/template/test/first.ts\n  test/fixture/template/test/helper.ts\nInstall the dependencies of test/fixture/template",
+    );
+    const mistyped = audit(makePackage({ ...files, "test/fixture/template/test/first.ts": 'export const wrong: number = "one";\n' }));
+    expect(mistyped).toMatchObject({ exitCode: 1 });
+    expect(Bun.stripANSI(mistyped.output)).toContain("test/fixture/template/test/first.ts:1:14 - error TS2322");
     const refused = audit(makePackage({ ...files, "test/fixture/template/bad.ts": "export const a = null\n" }));
     expect(refused).toMatchObject({ exitCode: 1 });
     expect(refused.output).toContain("at test/fixture/template/bad.ts:1:18");
@@ -1372,24 +1393,42 @@ testBuilt.each([
 );
 
 testBuilt(
-  "says both reasons for a template that imports what isn't there and extends it",
+  "reports both missing-coverage reasons as failures for a template that imports what isn't there and extends it",
   () => {
     const { exitCode, output } = audit(makePackage({ ...templateExtending(FROM_PACKAGE), "test/fixture/template/src/index.ts": `import "third-party";\n` }));
-    expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
     expect(output).toContain(`${LEFT_OUT} 1 of the 3 files in test/fixture/template: they import what isn't there (third-party)\n`);
     expect(output).toContain(`${LEFT_OUT} 2 of the 3 files in test/fixture/template: their tsconfig.json extends what isn't there (third-party)\n`);
-    expect(output).toContain("3 TypeScript file(s) can't be type-checked, as the dependencies of test/fixture/template aren't installed");
+    expect(output).toContain(
+      "✗ 1 TypeScript file(s) in test/fixture/template can't be type-checked: they import what isn't there (third-party):\n  test/fixture/template/src/index.ts\n",
+    );
+    expect(output).toContain(
+      "✗ 2 TypeScript file(s) in test/fixture/template can't be type-checked: their tsconfig.json extends what isn't there (third-party):\n  test/fixture/template/test/first.ts\n  test/fixture/template/test/helper.ts\n",
+    );
   },
   AUDIT_TIMEOUT_MS,
 );
 
 testBuilt(
-  "checks the types of a template once the package its tsconfig.json extends is installed",
+  "checks the types of a template once the package its tsconfig.json extends is installed, keeping clean fixtures green",
   () => {
     const { exitCode, output } = audit(makePackage({ ...templateExtending(FROM_PACKAGE), ...INSTALLED_CONFIG }));
     expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
     expect(output).not.toContain(LEFT_OUT);
     expect(findingsAt(output, "test/fixture/template/test/first.ts:1").join()).toContain(FROM_UNDEFINED);
+
+    const clean = {
+      ...templateExtending(FROM_PACKAGE),
+      ...STRICT_INSTALLED_CONFIG,
+      "test/fixture/template/test/first.ts": "export const first = (names: ReadonlyArray<string>): number => names.length;\n",
+    };
+    const green = audit(makePackage(clean));
+    expect({ exitCode: green.exitCode, output: green.output }).toMatchObject({ exitCode: 0 });
+    expect(green.output).not.toContain(LEFT_OUT);
+
+    const typeError = audit(makePackage({ ...clean, "test/fixture/template/test/first.ts": 'export const wrong: number = "one";\n' }));
+    expect(typeError).toMatchObject({ exitCode: 1 });
+    expect(Bun.stripANSI(typeError.output)).toContain("test/fixture/template/test/first.ts:1:14 - error TS2322");
   },
   AUDIT_TIMEOUT_MS,
 );

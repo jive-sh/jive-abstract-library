@@ -1,5 +1,6 @@
 import { Array as Arr, Effect, Option, Schema, pipe, type FileSystem } from "effect";
 import type { EffectGen } from "effective-modules";
+import { readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import * as ts from "typescript";
 import type { LibraryModules } from "..";
@@ -41,10 +42,60 @@ export function* typeScriptCompiler(
   return { command: "node", args: [resolve(packageDir, bin.tsc)] };
 }
 
+/** The package itself as its build left it, when a nested tsconfig.json extends it by name. */
+export interface BuiltOwnPackage {
+  readonly rootDir: string;
+  readonly name: string;
+  readonly builtDir: string;
+}
+
+/** Resolves virtual `node_modules/<own>` paths to the built package folder when the package is not installed in `node_modules`. */
+function ownPackageConfigHost(maybeBuiltOwn: Option.Option<BuiltOwnPackage>): {
+  readonly mapPath: (file: string) => string;
+  readonly fileExists: ts.ParseConfigFileHost["fileExists"];
+  readonly readFile: ts.ParseConfigFileHost["readFile"];
+  readonly directoryExists: (directoryName: string) => boolean;
+  readonly realpath: (path: string) => string;
+} {
+  const mapPath = Option.match(maybeBuiltOwn, {
+    onNone: () => (file: string) => file,
+    onSome: ({ rootDir, name, builtDir }) => {
+      const normalize = (file: string) => file.replaceAll("\\", "/");
+      const canonical = (file: string) => (ts.sys.useCaseSensitiveFileNames ? normalize(file) : normalize(file).toLowerCase());
+      const virtualRoot = canonical(join(rootDir, NODE_MODULES_DIR, name));
+      const normalizedBuilt = normalize(builtDir);
+      return (file: string) => {
+        if (ts.sys.fileExists(file) || ts.sys.directoryExists(file)) return file;
+        const normalized = normalize(file);
+        const canon = canonical(normalized);
+        if (canon === virtualRoot) return normalizedBuilt;
+        if (canon.startsWith(`${virtualRoot}/`)) return `${normalizedBuilt}${normalized.slice(virtualRoot.length)}`;
+        return file;
+      };
+    },
+  });
+  const maybeRealpath = Option.fromUndefinedOr(ts.sys.realpath);
+  const readFile: ts.ParseConfigFileHost["readFile"] = (file) => {
+    const mapped = mapPath(file);
+    if (!ts.sys.fileExists(mapped)) return;
+    return readFileSync(mapped, "utf8");
+  };
+  return {
+    mapPath,
+    fileExists: (file) => ts.sys.fileExists(mapPath(file)),
+    readFile,
+    directoryExists: (dir) => ts.sys.directoryExists(mapPath(dir)),
+    realpath: (file) => {
+      const mapped = mapPath(file);
+      return Option.match(maybeRealpath, { onNone: () => mapped, onSome: (fn) => fn(mapped) });
+    },
+  };
+}
+
 /** What a package's tsconfig.json says, with what it extends; none when the package has none. Fails on one TypeScript can't read. */
 export function* readTsconfig(rootDir: string): EffectGen<Option.Option<ts.ParsedCommandLine>, string> {
   const path = resolve(rootDir, TSCONFIG_FILE);
-  return ts.sys.fileExists(path) ? Option.some(yield* parseTsconfig({ path, extendedConfigCache: new Map() })) : Option.none();
+  return ts.sys.fileExists(path) ? Option.some(yield* parseTsconfig({ path, extendedConfigCache: new Map(), maybeBuiltOwn: Option.none() })) : Option.none();
 }
 
 /**
@@ -54,15 +105,21 @@ export function* readTsconfig(rootDir: string): EffectGen<Option.Option<ts.Parse
 export function* parseTsconfig(input: {
   readonly path: string;
   readonly extendedConfigCache: Map<string, ts.ExtendedConfigCacheEntry>;
+  readonly maybeBuiltOwn: Option.Option<BuiltOwnPackage>;
 }): EffectGen<ts.ParsedCommandLine, string> {
-  const { path, extendedConfigCache } = input;
+  const { path, extendedConfigCache, maybeBuiltOwn } = input;
   const problems: Array<string> = [];
+  const { fileExists, readFile, directoryExists, realpath } = ownPackageConfigHost(maybeBuiltOwn);
   const maybeParsed = Option.fromUndefinedOr(
     ts.getParsedCommandLineOfConfigFile(
       path,
       {},
       {
         ...ts.sys,
+        fileExists,
+        readFile,
+        directoryExists,
+        realpath,
         onUnRecoverableConfigFileDiagnostic: ({ messageText }) => {
           problems.push(ts.flattenDiagnosticMessageText(messageText, "\n"));
         },
@@ -87,14 +144,15 @@ export interface TsconfigChain {
   readonly configs: ReadonlyArray<ChainedConfig>;
 }
 
-export function* readTsconfigChain(path: string): EffectGen<TsconfigChain, string> {
+export function* readTsconfigChain(path: string, maybeBuiltOwn: Option.Option<BuiltOwnPackage> = Option.none()): EffectGen<TsconfigChain, string> {
   const extendedConfigCache = new Map<string, ts.ExtendedConfigCacheEntry>();
-  const { options } = yield* parseTsconfig({ path, extendedConfigCache });
+  const { options } = yield* parseTsconfig({ path, extendedConfigCache, maybeBuiltOwn });
+  const { mapPath, readFile } = ownPackageConfigHost(maybeBuiltOwn);
   const paths = [path, ...Array.from(extendedConfigCache.values(), ({ extendedResult }) => extendedResult.fileName)];
   const configs = paths.map((each) => ({
-    path: each,
+    path: mapPath(each),
     writtenOptions: pipe(
-      Option.fromUndefinedOr(ts.sys.readFile(each)),
+      Option.fromUndefinedOr(readFile(each)),
       Option.flatMap((text) => Schema.decodeUnknownOption(WrittenOptions)(ts.parseConfigFileTextToJson(each, text).config)),
       Option.flatMap(({ compilerOptions }) => compilerOptions),
       Option.getOrElse(() => ({})),
@@ -139,7 +197,7 @@ export function packageConfigsOf(tsconfigPath: string): ReadonlyArray<PackageCon
  * them, less what is installed. That leaves out most of what `tsc` loads, so this takes a fraction of its time.
  */
 export function* filesReadBy(tsconfigPath: string): EffectGen<ReadonlySet<string>, string> {
-  const { fileNames, options } = yield* parseTsconfig({ path: tsconfigPath, extendedConfigCache: new Map() });
+  const { fileNames, options } = yield* parseTsconfig({ path: tsconfigPath, extendedConfigCache: new Map(), maybeBuiltOwn: Option.none() });
   return yield* Effect.sync(() => {
     const own: ts.CompilerOptions = { ...options, noLib: true, types: [] };
     const host = ts.createCompilerHost(own);

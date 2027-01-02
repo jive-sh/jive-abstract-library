@@ -16,6 +16,8 @@ export interface UntypedFolder {
   readonly files: ReadonlyArray<string>;
   /** How many of the package's files are in the folder, these included. */
   readonly total: number;
+  /** The missing package or import names behind `reason`. */
+  readonly missing: ReadonlyArray<string>;
   /** What is missing there, as the audit says it. */
   readonly reason: string;
 }
@@ -57,15 +59,28 @@ function* declaredPackages(folder: string): EffectGen<ReadonlyArray<string>, str
 const declaredFor = (input: { readonly specifier: string; readonly declared: ReadonlyArray<string> }): ReadonlyArray<string> =>
   input.declared.filter((each) => input.specifier === each || input.specifier.startsWith(`${each}/`));
 
+/** Whether a declared package is installed from `from` or available as the repository's own built package. */
+const isAvailablePackage = (input: {
+  readonly name: string;
+  readonly from: string;
+  readonly maybeBuiltOwnName: Option.Option<string>;
+}): Effect.Effect<boolean, string, FileSystem.FileSystem> =>
+  Option.contains(input.maybeBuiltOwnName, input.name)
+    ? Effect.succeed(true)
+    : Effect.map(findPackage({ name: input.name, folders: [input.from] }), Option.isSome);
+
 /** The packages whose config a tsconfig.json extends, that the manifest declares and nobody installed. */
 function* missingConfigs(input: {
   readonly tsconfig: string;
   readonly declared: ReadonlyArray<string>;
+  readonly maybeBuiltOwnName: Option.Option<string>;
 }): EffectGen<ReadonlyArray<string>, string, FileSystem.FileSystem> {
   const extended = packageConfigsOf(input.tsconfig).flatMap(({ specifier, from }) =>
     declaredFor({ specifier, declared: input.declared }).map((name) => ({ name, from })),
   );
-  const missing = yield* Effect.filter(extended, ({ name, from }) => Effect.map(findPackage({ name, folders: [from] }), Option.isNone));
+  const missing = yield* Effect.filter(extended, ({ name, from }) =>
+    Effect.map(isAvailablePackage({ name, from, maybeBuiltOwnName: input.maybeBuiltOwnName }), (available) => !available),
+  );
   return missing.map(({ name }) => name);
 }
 
@@ -74,8 +89,9 @@ function* missingImports(input: {
   readonly path: string;
   readonly folder: string;
   readonly declared: ReadonlyArray<string>;
+  readonly maybeBuiltOwnName: Option.Option<string>;
 }): EffectGen<ReadonlyArray<string>, string, FileSystem.FileSystem> {
-  const { folder, declared } = input;
+  const { folder, declared, maybeBuiltOwnName } = input;
   const fs = yield* FileSystem.FileSystem;
   const missing = new Set<string>();
   const reached = new Set([input.path]);
@@ -96,7 +112,7 @@ function* missingImports(input: {
         continue;
       }
       for (const name of declaredFor({ specifier, declared })) {
-        if (Option.isNone(yield* findPackage({ name, folders: [dirname(path)] }))) missing.add(name);
+        if (!(yield* isAvailablePackage({ name, from: dirname(path), maybeBuiltOwnName }))) missing.add(name);
       }
     }
   }
@@ -108,9 +124,9 @@ function* missingImports(input: {
  * then reads them with other settings, under which even an installed package can have no types.
  */
 function* findUnconfigured(
-  input: PackageFiles & { readonly folder: string; readonly declared: ReadonlyArray<string> },
+  input: PackageFiles & { readonly folder: string; readonly declared: ReadonlyArray<string>; readonly maybeBuiltOwnName: Option.Option<string> },
 ): EffectGen<{ readonly files: ReadonlyArray<string>; readonly missing: ReadonlyArray<string> }, string, FileSystem.FileSystem> {
-  const { rootDir, files, folder, declared } = input;
+  const { rootDir, files, folder, declared, maybeBuiltOwnName } = input;
   const covered = (yield* findTsconfigs({ rootDir, files })).flatMap(({ file, maybeTsconfig }) =>
     Option.toArray(Option.map(maybeTsconfig, (tsconfig) => ({ file, tsconfig }))),
   );
@@ -118,7 +134,7 @@ function* findUnconfigured(
   const tsconfigs = Arr.dedupe(covered.map(({ tsconfig }) => tsconfig)).filter((tsconfig) => tsconfig.startsWith(`${folder}/`));
   const incomplete = (yield* Effect.forEach(tsconfigs, (tsconfig) =>
     Effect.gen(function* () {
-      return { tsconfig, missing: yield* missingConfigs({ tsconfig, declared }) };
+      return { tsconfig, missing: yield* missingConfigs({ tsconfig, declared, maybeBuiltOwnName }) };
     }),
   )).filter(({ missing }) => missing.length > 0);
   if (incomplete.length === 0) return { files: [], missing: [] };
@@ -184,7 +200,10 @@ export function* findSecondPackages(input: {
  * So giving a folder of a package's own source a package.json hides nothing in it: source that runs has all it imports, and
  * a file that the package's own tsconfig.json reads is never of the second kind.
  */
-export function* findUntypedFolders(input: PackageFiles): EffectGen<ReadonlyArray<UntypedFolder>, string, FileSystem.FileSystem> {
+export function* findUntypedFolders(
+  input: PackageFiles,
+  maybeBuiltOwnName: Option.Option<string> = Option.none(),
+): EffectGen<ReadonlyArray<UntypedFolder>, string, FileSystem.FileSystem> {
   const { rootDir, files } = input;
   const nested = yield* findNestedPackages(input);
   const found = yield* Effect.forEach(nested, (folder) =>
@@ -198,17 +217,27 @@ export function* findUntypedFolders(input: PackageFiles): EffectGen<ReadonlyArra
       const declared = yield* declaredPackages(folder);
       const imports = yield* Effect.forEach(own, (file) =>
         Effect.gen(function* () {
-          return { file, missing: yield* missingImports({ path: resolve(rootDir, file), folder, declared }) };
+          return { file, missing: yield* missingImports({ path: resolve(rootDir, file), folder, declared, maybeBuiltOwnName }) };
         }),
       );
       const importing = imports.filter((each) => each.missing.length > 0);
       const others = imports.filter((each) => each.missing.length === 0).map(({ file }) => file);
-      const unconfigured = yield* findUnconfigured({ rootDir, files: others, folder, declared });
+      const unconfigured = yield* findUnconfigured({ rootDir, files: others, folder, declared, maybeBuiltOwnName });
       const inFolder = { folder: relative(rootDir, folder).replaceAll("\\", "/"), total: own.length };
-      const missing = Arr.dedupe(importing.flatMap((each) => each.missing)).join(", ");
+      const missingImporting = Arr.dedupe(importing.flatMap((each) => each.missing));
       return [
-        { ...inFolder, files: importing.map(({ file }) => file), reason: `they import what isn't there (${missing})` },
-        { ...inFolder, files: unconfigured.files, reason: `their ${TSCONFIG_FILE} extends what isn't there (${unconfigured.missing.join(", ")})` },
+        {
+          ...inFolder,
+          files: importing.map(({ file }) => file),
+          missing: missingImporting,
+          reason: `they import what isn't there (${missingImporting.join(", ")})`,
+        },
+        {
+          ...inFolder,
+          files: unconfigured.files,
+          missing: unconfigured.missing,
+          reason: `their ${TSCONFIG_FILE} extends what isn't there (${unconfigured.missing.join(", ")})`,
+        },
       ];
     }),
   );

@@ -9,6 +9,7 @@ import type { PackageJsonSchemaGenerator } from "./dev-server";
 import { GENERATED_PACKAGE_JSON_FIELDS } from "./manifest";
 import { refuseUnknownJiveKeys } from "./jive-keys";
 import { loadPackageJsonIn } from "./package-json";
+import { refuseParentTraversalScriptsIn } from "./package-scripts";
 
 export { DELEGATED_AUDIT_ENV, PACKAGE_SCHEMA_FILE, PACKAGE_SCHEMA_REF };
 
@@ -198,13 +199,18 @@ export function auditPackageManifest<A, I>(
       if (loadResult.failure.startsWith(`Cannot read ${PACKAGE_JSON_FILE}:`) || loadResult.failure.startsWith(`${PACKAGE_JSON_FILE} is not valid JSON:`)) {
         return yield* Effect.fail(loadResult.failure);
       }
-      yield* runEvery([Effect.fail(loadResult.failure), verifyPackageSchema({ rootDir: input.rootDir, schema: jsonSchemaSource })]);
+      yield* runEvery([
+        Effect.fail(loadResult.failure),
+        refuseParentTraversalScriptsIn(input.rootDir),
+        verifyPackageSchema({ rootDir: input.rootDir, schema: jsonSchemaSource }),
+      ]);
       return yield* Effect.fail(loadResult.failure);
     }
 
     const manifest = loadResult.success;
     yield* runEvery([
       refuseUnknownJiveKeys({ rootDir: input.rootDir, schema: input.schema }),
+      refuseParentTraversalScriptsIn(input.rootDir),
       validate(manifest),
       verifyPackageSchema({ rootDir: input.rootDir, schema: jsonSchemaSource }),
     ]);

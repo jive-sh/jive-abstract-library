@@ -248,4 +248,30 @@ describe("buildPackageManifest and auditPackageManifest", () => {
     expect(message).toContain('"MISSING.md" does not exist');
     expect(message).toContain(`${PACKAGE_SCHEMA_FILE} is out of date`);
   });
+
+  test("auditPackageManifest rejects parent-traversal scripts alongside stale package.schema.json", async () => {
+    const escapingScripts = {
+      ...validCustomManifest,
+      scripts: {
+        ...validCustomManifest.scripts,
+        "build:local": "bun ../jive-abstract-library/src/entrypoints/jive-library.ts cicd build",
+      },
+    };
+    const rootDir = makeDir({
+      "package.json": jsonFileText(escapingScripts),
+      [PACKAGE_SCHEMA_FILE]: "{}\n",
+    });
+
+    const result = await runResult(
+      auditPackageManifest({
+        rootDir,
+        schema: CustomAbstractSchema,
+        maybeJsonSchema: Option.none(),
+      }),
+    );
+    expect(Result.isFailure(result)).toBe(true);
+    const message = Option.getOrThrow(Result.getFailure(result));
+    expect(message).toContain('package.json script "build:local" references a parent directory ("../jive-abstract-library/src/entrypoints/jive-library.ts")');
+    expect(message).toContain(`${PACKAGE_SCHEMA_FILE} is out of date`);
+  });
 });

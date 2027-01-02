@@ -163,8 +163,28 @@ const returnYieldStarCheck = (file: CheckedFile): Effect.Effect<ReadonlyArray<Fi
   });
 
 /** A statement whose Effect, Stream or generator of Effects nobody yields, returns or assigns: it never runs. */
-export const noFloatingEffect: TypedRule = { name: "no-floating-effect", check: noFloatingEffectCheck };
+export class NoFloatingEffect implements TypedRule {
+  readonly name = "no-floating-effect";
+
+  *check(file: CheckedFile): EffectGen<ReadonlyArray<Finding>, string> {
+    return yield* noFloatingEffectCheck(file);
+  }
+}
+
 /** `yield` without its star of an Effect or a generator of Effects, which hands it back instead of running it. */
-export const yieldStar: TypedRule = { name: "yield-star", check: yieldStarCheck };
+export class YieldStar implements TypedRule {
+  readonly name = "yield-star";
+
+  *check(file: CheckedFile): EffectGen<ReadonlyArray<Finding>, string> {
+    return yield* yieldStarCheck(file);
+  }
+}
+
 /** `yield*` of what can only fail, as a statement with code after it, which TypeScript takes to run on. */
-export const returnYieldStar: TypedRule = { name: "return-yield-star", check: returnYieldStarCheck };
+export class ReturnYieldStar implements TypedRule {
+  readonly name = "return-yield-star";
+
+  *check(file: CheckedFile): EffectGen<ReadonlyArray<Finding>, string> {
+    return yield* returnYieldStarCheck(file);
+  }
+}

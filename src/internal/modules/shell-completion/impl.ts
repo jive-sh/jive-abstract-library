@@ -2,7 +2,7 @@ import { Array as Arr, Effect, FileSystem, Option, Record, Result, pipe } from "
 import { implementing, effunct, type EffectGen } from "effective-modules";
 import { basename, delimiter, dirname, join } from "node:path";
 import { DAEMON_HOME_DIR } from "../../common/constants";
-import { ifPresent } from "../../common/if-present";
+import { ifPresent } from "../os-platform/if-present";
 import { COMPLETION_PROTOCOL, COMPLETION_PROTOCOL_FLAG } from "../../public/cli/parse";
 import { libraryModules } from "../index";
 import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";

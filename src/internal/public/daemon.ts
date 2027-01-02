@@ -1,7 +1,7 @@
 import { type Duration, Effect, FileSystem, Layer, Logger, Option, Result, pipe } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { effunct, type EffectGen } from "effective-modules";
-import { stderrLogger } from "../common/logger";
+import { stderrLogger } from "./cli/logger";
 import type { LibraryModules } from "../modules";
 import { libraryModules } from "../modules";
 import { DaemonImpl } from "../modules/daemon/impl";

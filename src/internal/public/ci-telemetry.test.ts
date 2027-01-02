@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { Option, Record as Rec, Schema } from "effect";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { checkEnvironment, currentEnvironment } from "../common/environment";
+import { checkEnvironment, currentEnvironment } from "../modules/os-platform/environment";
 import { CI_STEP_TIMINGS_ENV } from "./ci-step-timing";
 import {
   CI_TELEMETRY_ACTIVE_ENV,

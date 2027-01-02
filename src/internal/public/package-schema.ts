@@ -1,10 +1,10 @@
 import { Effect, FileSystem, JsonSchema, Option, Predicate, Result, Schema, Struct, pipe } from "effect";
 import { resolve } from "node:path";
 import { DELEGATED_AUDIT_ENV, PACKAGE_JSON_FILE, PACKAGE_SCHEMA_FILE, PACKAGE_SCHEMA_REF } from "../common/constants";
-import { ifPresent } from "../common/if-present";
-import { jsonFileText, parseJson } from "../common/json";
-import { editJsonc } from "../common/jsonc";
-import { runEvery } from "../common/run-every";
+import { ifPresent } from "../modules/os-platform/if-present";
+import { jsonFileText, parseJson } from "../modules/package/json";
+import { editJsonc } from "../modules/package/jsonc";
+import { runEvery } from "./run-every";
 import type { PackageJsonSchemaGenerator } from "./dev-server";
 import { GENERATED_PACKAGE_JSON_FIELDS } from "./manifest";
 import { refuseUnknownJiveKeys } from "./jive-keys";

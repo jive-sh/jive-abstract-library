@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type BunLock, parseBunLock } from "../../modules/test-selection/bun-lock";
 import { BUN_LOCK_FILE } from "../../common/constants";
-import { jsonFileText } from "../../common/json";
+import { jsonFileText } from "../../modules/package/json";
 import { type AllowedCopy, checkSingleCopiesIn, findExtraCopies, formatExtraCopies } from "./single-copy-packages";
 
 /** A `packages` entry as bun.lock writes one: resolution, registry, metadata with dependencies, integrity. */

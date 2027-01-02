@@ -1,7 +1,7 @@
 import { Array as Arr, Effect, FileSystem, Option, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
 import { resolve } from "node:path";
-import { TSCONFIG_FILE } from "../../common/typescript";
+import { TSCONFIG_FILE } from "../typescript/tsconfig";
 
 /** Files of a package, by `/`-separated path from its root. */
 export interface PackageFiles {

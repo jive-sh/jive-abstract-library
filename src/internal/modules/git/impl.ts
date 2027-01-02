@@ -1,6 +1,6 @@
 import { Array as Arr, Effect, Option, Schema } from "effect";
 import { implementing, type EffectGen } from "effective-modules";
-import { namedGroups } from "../../common/named-groups";
+import { namedGroups } from "../os-platform/named-groups";
 import { libraryModules } from "../index";
 import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";
 import { ChangesSince, LocalBaseCommit, type IGit, type Remote } from "./interface";

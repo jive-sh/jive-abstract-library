@@ -5,7 +5,7 @@ import { type Expression, type ForOfStatement, type Node, type PropertyAccessExp
 import * as is from "typescript7/ast/is";
 import type { Checker, Type, Symbol as TypeSymbol } from "typescript7/async";
 import { PACKAGE_JSON_FILE } from "../../common/constants";
-import { readManifestFile } from "../../common/manifest-file";
+import { readManifestFile } from "../package/manifest-file";
 import { type CheckedFile, ask } from "./type-checker";
 import { type Finding, type TypedRule, answerPerType, findingAt, isNode } from "./typed-rule";
 
@@ -272,7 +272,13 @@ function* checkFile(file: CheckedFile): EffectGen<ReadonlyArray<Finding>, string
 }
 
 /** Both Convex query rules, on one file at a time of the program the type-aware rules build. */
-export const convexQueries: TypedRule = { name: "convex-queries", check: (file) => Effect.gen(() => checkFile(file)) };
+export class ConvexQueries implements TypedRule {
+  readonly name = "convex-queries";
+
+  *check(file: CheckedFile): EffectGen<ReadonlyArray<Finding>, string> {
+    return yield* checkFile(file);
+  }
+}
 
 const Dependencies = Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.Unknown));
 const Manifest = Schema.Struct({

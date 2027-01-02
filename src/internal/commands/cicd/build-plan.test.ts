@@ -3,8 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Option, Record, Schema } from "effect";
-import { currentEnvironment } from "../../common/environment";
-import { PIPELINE_CONTEXT_EXAMPLE, PIPELINE_CONTEXT_ENV_VAR_NAME, type PipelineContext } from "../../common/pipeline-context";
+import { currentEnvironment } from "../../modules/os-platform/environment";
+import { PIPELINE_CONTEXT_EXAMPLE, PIPELINE_CONTEXT_ENV_VAR_NAME, type PipelineContext } from "../../public/pipeline-context";
 import { BuildPlan } from "../../public/build-plan";
 import { computeBuildPlan } from "./build-plan";
 

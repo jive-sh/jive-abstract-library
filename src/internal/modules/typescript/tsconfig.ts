@@ -2,11 +2,11 @@ import { Array as Arr, Effect, Option, Schema, pipe, type FileSystem } from "eff
 import type { EffectGen } from "effective-modules";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import * as ts from "typescript";
-import type { LibraryModules } from "../modules";
-import { NODE_MODULES_DIR, PACKAGE_JSON_FILE } from "./constants";
-import { findPackage } from "./find-package";
-import { readManifestFile } from "./manifest-file";
-import { isInstalledIsolated, shippedPackageDir } from "./shipped-package";
+import type { LibraryModules } from "..";
+import { NODE_MODULES_DIR, PACKAGE_JSON_FILE } from "../../common/constants";
+import { findPackage } from "../installed-package/find-package";
+import { readManifestFile } from "../package/manifest-file";
+import { isInstalledIsolated, shippedPackageDir } from "../installed-package/shipped-package";
 
 export const TSCONFIG_FILE = "tsconfig.json";
 

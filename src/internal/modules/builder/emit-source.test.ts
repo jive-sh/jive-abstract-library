@@ -5,7 +5,7 @@ import { dirname, join, relative } from "node:path";
 import { BunFileSystem } from "@effect/platform-bun";
 import { Effect, Layer, Option, Result, Schema, pipe } from "effect";
 import { effunct } from "effective-modules";
-import { currentEnvironment } from "../../common/environment";
+import { currentEnvironment } from "../os-platform/environment";
 import { PackageJsonSchema, REQUIRED_SCRIPTS } from "../../public/manifest";
 import { DaemonImpl } from "../daemon/impl";
 import { GitImpl } from "../git/impl";

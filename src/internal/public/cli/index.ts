@@ -58,4 +58,4 @@ export {
   type Node,
 } from "./tree";
 export { run, CliError } from "./run";
-export { terminalLogger } from "../../common/logger";
+export { terminalLogger } from "./logger";

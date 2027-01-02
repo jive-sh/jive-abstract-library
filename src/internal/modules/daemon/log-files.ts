@@ -2,8 +2,8 @@ import { Effect, FileSystem, Option, Result, Schema, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
 import { basename, dirname, resolve } from "node:path";
 import { DAEMON_ID_PREFIX } from "../../common/constants";
-import { ifPresent } from "../../common/if-present";
-import { namedGroups } from "../../common/named-groups";
+import { ifPresent } from "../os-platform/if-present";
+import { namedGroups } from "../os-platform/named-groups";
 
 /**
  * Bounded rotation and stale-file cleanup for `~/.jive/logs/<daemon-id>.log`.

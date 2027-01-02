@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Option, Result, pipe } from "effect";
 import { effunct, type EffectGen } from "effective-modules";
-import { currentEnvironment } from "../../common/environment";
+import { currentEnvironment } from "./environment";
 import { libraryModules } from "../index";
 import { OSPlatformImpl, PROCESS_STOP_GRACE_MS } from "./impl";
 import { SPAWN_PROCESS_DEFAULTS, type IOSPlatform, type SpawnProcessInput } from "./interface";

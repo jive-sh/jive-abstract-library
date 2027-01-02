@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { Data, Effect, Equal, Layer, Logger, Option, Record, Result, pipe } from "effect";
 import { effunct, type EffectGen } from "effective-modules";
 import { DAEMON_HOME_DIR, DAEMON_LOG_SUBDIR, UPGRADE_LOG_SUBDIR } from "../common/constants";
-import { stderrLogger } from "../common/logger";
+import { stderrLogger } from "./cli/logger";
 import { libraryModules, type LibraryModules } from "../modules";
 import { DaemonImpl } from "../modules/daemon/impl";
 import type { DaemonRegistration } from "../modules/daemon/interface";

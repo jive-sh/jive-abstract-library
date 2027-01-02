@@ -1,7 +1,7 @@
 import { Effect, FileSystem, Schema, SchemaIssue, pipe } from "effect";
 import { resolve } from "node:path";
 import { PACKAGE_JSON_FILE } from "../common/constants";
-import { parseJson } from "../common/json";
+import { parseJson } from "../modules/package/json";
 import { packageRootDir } from "./daemons";
 
 const formatSchemaError = SchemaIssue.makeFormatterDefault();

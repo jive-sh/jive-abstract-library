@@ -8,7 +8,7 @@ import { BunFileSystem } from "@effect/platform-bun";
 import { FetchHttpClient } from "effect/http";
 import { effunct, type EffectGen } from "effective-modules";
 import { libraryModules } from "../index";
-import { currentEnvironment } from "../../common/environment";
+import { currentEnvironment } from "../os-platform/environment";
 import { OSPlatformImpl } from "../os-platform/impl";
 import type { ProcessResult, SpawnProcessInput } from "../os-platform/interface";
 import { NpmImpl } from "./impl";

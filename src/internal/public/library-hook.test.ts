@@ -2,7 +2,7 @@ import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { currentEnvironment } from "../common/environment";
+import { currentEnvironment } from "../modules/os-platform/environment";
 
 /**
  * runLibraryHook as an abstract's hook calls it: a hook made with makeCicdCommandFactory, bundled into an abstract's package

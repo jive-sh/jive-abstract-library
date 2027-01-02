@@ -1,6 +1,6 @@
 import { Effect, type FileSystem, Option, Result } from "effect";
 import type { EffectGen } from "effective-modules";
-import { TYPESCRIPT_FILE } from "../../common/typescript";
+import { TYPESCRIPT_FILE } from "../typescript/tsconfig";
 import { libraryModules, type LibraryModules } from "../index";
 import { declaresConvex } from "./convex-scans";
 import type { PackageFiles } from "./package-files";

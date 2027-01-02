@@ -3,10 +3,10 @@ import type { EffectGen } from "effective-modules";
 import { relative, resolve, sep } from "node:path";
 import type { SourceFile } from "typescript7/ast";
 import { API, type Checker, type Program } from "typescript7/async";
-import { findPackage } from "../../common/find-package";
-import { errorMessage } from "../../common/json";
-import { shippedPackageDir } from "../../common/shipped-package";
-import { TSCONFIG_FILE } from "../../common/typescript";
+import { findPackage } from "../installed-package/find-package";
+import { errorMessage } from "../package/json";
+import { shippedPackageDir } from "../installed-package/shipped-package";
+import { TSCONFIG_FILE } from "../typescript/tsconfig";
 import type { LibraryModules } from "../index";
 import { type PackageFiles, findTsconfigs } from "./package-files";
 

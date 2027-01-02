@@ -1,6 +1,6 @@
 import { Effect } from "effect";
-import { runWithLayer } from "../common/command";
-import { layerLive } from "../common/layer";
+import { runWithLayer } from "../public/cicd-command";
+import { layerLive } from "../modules/layer";
 import { libraryModules } from "../modules";
 import { flag } from "../public/cli";
 import { command } from "../public/cli/tree";

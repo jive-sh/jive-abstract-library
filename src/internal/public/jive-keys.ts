@@ -2,7 +2,7 @@ import { Array as Arr, Effect, FileSystem, Option, Order, Result, Schema, Schema
 import { resolve } from "node:path";
 import { name as PACKAGE_NAME } from "../../../package.json";
 import { PACKAGE_JSON_FILE } from "../common/constants";
-import { parseJson } from "../common/json";
+import { parseJson } from "../modules/package/json";
 
 /** Settings earlier versions had, which nothing reads any more: a package still setting one deletes it. */
 const OBSOLETE_KEYS: ReadonlyArray<string> = ["daemons", "provisionWithJive"];
@@ -10,7 +10,7 @@ const OBSOLETE_KEYS: ReadonlyArray<string> = ["daemons", "provisionWithJive"];
 /**
  * The block jive-abstract-abstraction's template step reads from this library's own package.json. This library is built with
  * that step, and can't use that abstract's schema for it, since the two are built one release behind each other: its own
- * scripts/build-template.ts decodes the block instead. So in this library's own package.json alone the block is known.
+ * build (commands/cicd/library-template.ts) decodes the block instead. So in this library's own package.json alone the block is known.
  */
 const OWN_TEMPLATE_BLOCK = "abstract";
 

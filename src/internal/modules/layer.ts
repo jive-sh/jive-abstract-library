@@ -1,19 +1,19 @@
 import { Layer, pipe } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { FetchHttpClient } from "effect/http";
-import { BuilderImpl } from "../modules/builder/impl";
-import { DaemonImpl } from "../modules/daemon/impl";
-import { DeployerImpl } from "../modules/deployer/impl";
-import { GitImpl } from "../modules/git/impl";
-import { InstalledPackageImpl } from "../modules/installed-package/impl";
-import { JsonSchemaImpl } from "../modules/json-schema/impl";
-import { NpmImpl } from "../modules/npm/impl";
-import { OSPlatformImpl } from "../modules/os-platform/impl";
-import { PackageImpl } from "../modules/package/impl";
-import { ShellCompletionImpl } from "../modules/shell-completion/impl";
-import { GitHubActionsPipelineHistoryImpl } from "../modules/pipeline-history/impl";
-import { TestSelectionImpl } from "../modules/test-selection/impl";
-import { SourceChecksImpl } from "../modules/source-checks/impl";
+import { BuilderImpl } from "./builder/impl";
+import { DaemonImpl } from "./daemon/impl";
+import { DeployerImpl } from "./deployer/impl";
+import { GitImpl } from "./git/impl";
+import { InstalledPackageImpl } from "./installed-package/impl";
+import { JsonSchemaImpl } from "./json-schema/impl";
+import { NpmImpl } from "./npm/impl";
+import { OSPlatformImpl } from "./os-platform/impl";
+import { PackageImpl } from "./package/impl";
+import { ShellCompletionImpl } from "./shell-completion/impl";
+import { GitHubActionsPipelineHistoryImpl } from "./pipeline-history/impl";
+import { TestSelectionImpl } from "./test-selection/impl";
+import { SourceChecksImpl } from "./source-checks/impl";
 
 /**
  * Every module this package owns, composed most-dependent first. Commands and daemons are small enough

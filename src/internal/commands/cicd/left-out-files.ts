@@ -2,10 +2,10 @@ import { Array as Arr, Effect, Equal, FileSystem, Option, Schema, pipe } from "e
 import type { EffectGen } from "effective-modules";
 import { relative, resolve, sep } from "node:path";
 import { OUTDIR, PACKAGE_JSON_FILE } from "../../common/constants";
-import { checkEnvironment } from "../../common/environment";
-import { readManifestFile } from "../../common/manifest-file";
-import { runEvery } from "../../common/run-every";
-import { TSCONFIG_FILE, TYPESCRIPT_FILE, filesReadBy, typeScriptDir } from "../../common/typescript";
+import { checkEnvironment } from "../../modules/os-platform/environment";
+import { readManifestFile } from "../../modules/package/manifest-file";
+import { runEvery } from "../../public/run-every";
+import { TSCONFIG_FILE, TYPESCRIPT_FILE, filesReadBy, typeScriptDir } from "../../modules/typescript/tsconfig";
 import { libraryModules, type LibraryModules } from "../../modules";
 import { PLATFORMS } from "../../modules/builder/interface";
 import { SPAWN_PROCESS_DEFAULTS } from "../../modules/os-platform/interface";

@@ -1,6 +1,6 @@
 import type { Option } from "effect";
 import type { EffectGen } from "effective-modules";
-import type { Repository } from "../../common/pipeline-context";
+import type { Repository } from "../../public/pipeline-context";
 import type { DeployPlan } from "../../public/deploy-plan";
 
 export interface DeployInput {

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { resolve } from "node:path";
 import { Effect, Option } from "effect";
 import { JsxEmit, type CompilerOptions } from "typescript";
-import { TSCONFIG_FILE, readTsconfigChain } from "../../common/typescript";
+import { TSCONFIG_FILE, readTsconfigChain } from "../typescript/tsconfig";
 import { findRelaxedOptions } from "./strict-options";
 
 const { options: shared } = Effect.runSync(Effect.gen(() => readTsconfigChain(resolve(import.meta.dir, "../../../..", TSCONFIG_FILE))));

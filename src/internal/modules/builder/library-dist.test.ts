@@ -16,7 +16,7 @@ const emitted = join(root, "dist", "base", "dist");
 const built = existsSync(emitted);
 if (!built && "CI" in process.env) throw new Error(`${emitted} is missing: CI runs the build before this test`);
 
-const EMBEDDED = { POSTINSTALL_SOURCE: "internal/common/postinstall.cjs", COMMAND_LAUNCHER_SOURCE: "internal/common/command-launcher.cjs" };
+const EMBEDDED = { POSTINSTALL_SOURCE: "internal/common/postinstall.cjs", COMMAND_LAUNCHER_SOURCE: "internal/modules/builder/command-launcher.cjs" };
 /** What the build itself runs, embedded the same way. */
 const EMIT_SOURCE = "internal/modules/builder/emit-source.cjs";
 const Embedded = Schema.Struct({ POSTINSTALL_SOURCE: Schema.String, COMMAND_LAUNCHER_SOURCE: Schema.String });

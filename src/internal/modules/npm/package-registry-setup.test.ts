@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Option } from "effect";
 import { CI_TELEMETRY_DISABLED_ENV } from "../../common/constants";
-import { DEPLOY_ENVIRONMENT_ENV_VAR_NAME, PIPELINE_CONTEXT_ENV_VAR_NAME } from "../../common/pipeline-context";
+import { DEPLOY_ENVIRONMENT_ENV_VAR_NAME, PIPELINE_CONTEXT_ENV_VAR_NAME } from "../../public/pipeline-context";
 import {
   buildPackageRegistrySetupCommand,
   buildPackageRegistrySetupEnv,

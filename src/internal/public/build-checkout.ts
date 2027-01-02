@@ -1,10 +1,10 @@
 import { Effect, FileSystem, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
-import { LOCK_RETRY_BUDGET, retryWhileBrieflyLocked } from "../common/briefly-locked";
-import { acquireUseCleanUp } from "../common/clean-up";
+import { LOCK_RETRY_BUDGET, retryWhileBrieflyLocked } from "../modules/os-platform/briefly-locked";
+import { acquireUseCleanUp } from "../modules/os-platform/clean-up";
 import { NODE_MODULES_DIR } from "../common/constants";
-import { runEvery } from "../common/run-every";
+import { runEvery } from "./run-every";
 
 /** Beside the checkout so even a killed audit leaves the original files on the same volume, at a predictable path. */
 export const OUT_OF_REACH_SUFFIX = ".out-of-reach-for-jive-audit";

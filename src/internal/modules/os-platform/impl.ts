@@ -2,8 +2,8 @@ import { Effect, Option, Record } from "effect";
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { implementing, type EffectGen } from "effective-modules";
-import { currentEnvironment, environmentVariable } from "../../common/environment";
-import { errorMessage } from "../../common/json";
+import { currentEnvironment, environmentVariable } from "./environment";
+import { errorMessage } from "../package/json";
 import { libraryModules } from "../index";
 import type { CompileExecutableInput, DetachedProcessInput, IOSPlatform, ProcessResult, SpawnProcessInput } from "./interface";
 

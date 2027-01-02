@@ -57,8 +57,8 @@ export { isPlatformTarget } from "./internal/modules/builder/interface";
 export { BuildPlan, BuildPlanTask, PlanOrdering, RunsOn } from "./internal/public/build-plan";
 export { DeployPlan, UnifiedDeployPlan, UnifiedDeployPlanTask } from "./internal/public/deploy-plan";
 
-export { makeCicdCommandFactory, type CicdCommand, type CicdCommandFactory, type CicdCommandFactoryOptions } from "./internal/common/command";
-export { readOptionalPipelineContext, type PipelineContext } from "./internal/common/pipeline-context";
+export { makeCicdCommandFactory, type CicdCommand, type CicdCommandFactory, type CicdCommandFactoryOptions } from "./internal/public/cicd-command";
+export { readOptionalPipelineContext, type PipelineContext } from "./internal/public/pipeline-context";
 
 export { runLibraryHook, runLibraryHookWithEnv, type LibraryHook } from "./internal/public/library-hook";
 export {
@@ -165,7 +165,7 @@ export type { DaemonRegistration, DaemonStatus, DaemonUnitKind } from "./interna
 
 export * as Cli from "./internal/public/cli";
 
-export { currentEnvironment } from "./internal/common/environment";
+export { currentEnvironment } from "./internal/modules/os-platform/environment";
 export {
   OSPlatform,
   OSPlatformImpl,

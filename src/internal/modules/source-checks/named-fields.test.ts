@@ -33,6 +33,11 @@ export interface ExternalHost {
 export declare class ExternalBase {
   transform(chunk: string, encoding: string): string;
 }
+export interface DurableState { readonly id: string; }
+export declare class ExternalDurableObject<Env = unknown> {
+  constructor(ctx: DurableState, env: Env);
+}
+export declare function externalFetch(input: string, init: { readonly method: string }): Promise<string>;
 `,
 };
 
@@ -161,6 +166,11 @@ export function combine(first: number, second: number): number;
 export function combine(first: string | number, second: string | number) {
   return typeof first === "string" && typeof second === "string" ? first + second : Number(first) + Number(second);
 }
+export class CustomReasonError extends Error {
+  constructor(readonly reason: string, message: string) {
+    super(message);
+  }
+}
 `;
   const dir = makeFixture({ "src/shapes.ts": code });
   const findings = await run(findNamedFieldsProblems({ rootDir: dir, files: ["src/shapes.ts"] }));
@@ -215,12 +225,17 @@ export function combine(first: string | number, second: string | number) {
       message:
         "Grouped inputs are passed positionally: take an object with named fields instead, as in (input: { readonly first: number; readonly second: number }).",
     },
+    {
+      line: 28,
+      message:
+        "Grouped inputs are passed positionally: take an object with named fields instead, as in (input: { readonly reason: string; readonly message: string }).",
+    },
   ]);
 }, 30_000);
 
 test("accepts named-field objects, single inputs, non-empty arrays, ambient contracts, and externally prescribed callbacks", async () => {
   const code = `import { Array as Arr, Effect, HashMap, Record } from "effect";
-import { createServer, defineQuery, ExternalBase, type ExternalHost, forwardRef, memo, useReducer, watch } from "external-contracts";
+import { createServer, defineQuery, type DurableState, ExternalBase, ExternalDurableObject, externalFetch, type ExternalHost, forwardRef, memo, useReducer, watch } from "external-contracts";
 
 export interface Key<I, S> {
   readonly key: string;
@@ -339,6 +354,27 @@ export class CustomTransform extends ExternalBase {
     return \`\${chunk}:\${encoding}\`;
   }
 }
+
+export class CustomDurableObject extends ExternalDurableObject<{ readonly token: string }> {
+  constructor(ctx: DurableState, env: { readonly token: string }) {
+    super(ctx, env);
+  }
+}
+
+export class StandardError extends Error {
+  constructor(message: string, options: ErrorOptions) {
+    super(message, options);
+  }
+}
+
+export const wrappedFetch = Object.assign(
+  async (...[input, ...init]: Parameters<typeof externalFetch>) => externalFetch(input, ...init),
+  { tag: "wrapped" },
+);
+
+// Unannotated callback whose receiver eroded to any is not falsely flagged as author-defined positional inputs.
+declare const untypedList: any;
+export const reducedUntyped = untypedList.reduce((sum, step) => sum + step, 0);
 `;
   const dir = makeFixture({ "src/accepted.ts": code });
   const findings = await run(findNamedFieldsProblems({ rootDir: dir, files: ["src/accepted.ts"] }));

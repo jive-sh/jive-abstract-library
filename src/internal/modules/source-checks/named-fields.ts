@@ -24,7 +24,7 @@ import {
   type TypeNode,
 } from "typescript7/ast";
 import * as is from "typescript7/ast/is";
-import { type Checker, ElementFlags, type Signature, type TupleType, type TupleTypeReference, type Type } from "typescript7/async";
+import { type Checker, ElementFlags, type Signature, SymbolFlags, type TupleType, type TupleTypeReference, type Type, TypeFlags } from "typescript7/async";
 import { type CheckedFile, ask } from "./type-checker";
 import { type Finding, type TypedRule, findingAt, partsOf } from "./typed-rule";
 
@@ -312,6 +312,83 @@ function* isObjectLiteralMemberPrescribed(input: {
   return false;
 }
 
+/** Whether a class constructor matches an external base class's construct signature (e.g. Cloudflare DurableObject or Error). */
+function* isConstructorPrescribed(input: {
+  readonly checker: Checker;
+  readonly classDecl: ClassLikeDeclaration;
+  readonly params: ReadonlyArray<ParameterDeclaration>;
+}): EffectGen<boolean, string> {
+  const { checker, classDecl, params } = input;
+  const clauses = Option.getOrElse(Option.fromUndefinedOr(classDecl.heritageClauses), () => []);
+  const extendsTargets = clauses.flatMap((clause) =>
+    clause.token === SyntaxKind.ExtendsKeyword
+      ? clause.types.map((heritageType) => (is.isExpressionWithTypeArguments(heritageType) ? heritageType.expression : heritageType))
+      : [],
+  );
+  if (extendsTargets.length === 0) return false;
+  const paramTypes = yield* ask(() => checker.getTypeAtLocation(params));
+  for (const target of extendsTargets) {
+    const baseCtorType = yield* ask(() => checker.getTypeAtLocation(target));
+    const signatures = yield* ask(() => baseCtorType.getConstructSignatures());
+    for (const signature of signatures) {
+      if (!isExternalSignature(signature)) continue;
+      if (!(yield* signaturePrescribesPositional({ checker, signature, paramCount: params.length }))) continue;
+      const matches = yield* Effect.forEach(
+        paramTypes.entries(),
+        ([index, paramType]) =>
+          Effect.gen(function* () {
+            const expectedType = yield* ask(() => checker.getParameterType(signature, index));
+            if (expectedType.isTypeParameter()) {
+              const maybeConstraint = Option.fromUndefinedOr(yield* ask(() => checker.getBaseConstraintOfType(expectedType)));
+              return Option.isNone(maybeConstraint) ? true : yield* ask(() => checker.isTypeAssignableTo(paramType, maybeConstraint.value));
+            }
+            return yield* ask(() => checker.isTypeAssignableTo(paramType, expectedType));
+          }),
+        { concurrency: "unbounded" },
+      );
+      if (matches.every((ok) => ok)) return true;
+    }
+  }
+  return false;
+}
+
+/** Whether a rest parameter forwards an existing callable's parameters via TypeScript's built-in `Parameters<T>`. */
+function* isForwardedParametersRest(input: { readonly checker: Checker; readonly param: ParameterDeclaration }): EffectGen<boolean, string> {
+  const { checker, param } = input;
+  if (Option.isNone(Option.fromUndefinedOr(param.dotDotDotToken))) return false;
+  const maybeType = Option.fromUndefinedOr(param.type);
+  if (Option.isNone(maybeType) || !is.isTypeReferenceNode(maybeType.value)) return false;
+  const typeName = maybeType.value.typeName;
+  const nameNode = is.isQualifiedName(typeName) ? typeName.right : typeName;
+  if (nameNode.text !== "Parameters") return false;
+  const maybeSymbol = Option.fromUndefinedOr(yield* ask(() => checker.getSymbolAtLocation(nameNode)));
+  if (Option.isNone(maybeSymbol)) return false;
+  const symbol = (maybeSymbol.value.flags & SymbolFlags.Alias) === 0 ? maybeSymbol.value : yield* ask(() => checker.getAliasedSymbol(maybeSymbol.value));
+  return symbol.declarations.some(({ path }) => EXTERNAL_SOURCE.test(path));
+}
+
+const isInCallbackPosition = (node: ArrowFunction | FunctionExpression): boolean => {
+  const { parent } = node;
+  if (is.isCallExpression(parent)) return parent.arguments.some((arg) => arg === node);
+  if (is.isNewExpression(parent)) return Option.exists(Option.fromUndefinedOr(parent.arguments), (args) => args.some((arg) => arg === node));
+  if (is.isPropertyAssignment(parent)) return parent.initializer === node;
+  return false;
+};
+
+/** Whether a callback has no written annotations or defaults and its contextual type eroded to `any` or an error type. */
+const isUnannotatedErodedCallback = (input: {
+  readonly declaration: CallableDeclaration;
+  readonly params: ReadonlyArray<ParameterDeclaration>;
+  readonly paramTypes: ReadonlyArray<Type>;
+}): boolean => {
+  const { declaration, params, paramTypes } = input;
+  if (!is.isArrowFunction(declaration) && !is.isFunctionExpression(declaration)) return false;
+  if (!isInCallbackPosition(declaration)) return false;
+  const allUnannotated = params.every((param) => Option.isNone(Option.fromUndefinedOr(param.type)) && Option.isNone(Option.fromUndefinedOr(param.initializer)));
+  if (!allUnannotated) return false;
+  return paramTypes.every((paramType) => (paramType.flags & TypeFlags.Any) !== 0 || paramType.isErrorType());
+};
+
 /** Whether `declaration` has its signature prescribed by a contextual type, base class, or interface. */
 function* isPrescribed(input: {
   readonly checker: Checker;
@@ -322,6 +399,9 @@ function* isPrescribed(input: {
   if (is.isArrowFunction(declaration) || is.isFunctionExpression(declaration)) {
     const maybeExpected = Option.fromUndefinedOr(yield* ask(() => checker.getContextualType(declaration)));
     return Option.isSome(maybeExpected) ? yield* isPrescribedByType({ checker, expected: maybeExpected.value, grouping }) : false;
+  }
+  if (is.isConstructorDeclaration(declaration) && is.isClassLikeDeclaration(declaration.parent) && grouping.kind === "positional") {
+    return yield* isConstructorPrescribed({ checker, classDecl: declaration.parent, params: realParameters(declaration) });
   }
   if (is.isMethodDeclaration(declaration) || is.isSetAccessorDeclaration(declaration)) {
     if (is.isClassLikeDeclaration(declaration.parent)) {
@@ -483,6 +563,7 @@ function* checkDeclaration(input: { readonly file: CheckedFile; readonly declara
   if (params.length >= 2) {
     if (yield* isPrescribed({ checker, declaration, grouping: { kind: "positional", paramCount: params.length } })) return Option.none();
     const paramTypes = yield* ask(() => checker.getTypeAtLocation(params));
+    if (isUnannotatedErodedCallback({ declaration, params, paramTypes })) return Option.none();
     const message = yield* positionalMessage({ file, params, paramTypes });
     return Option.some(findingAt({ rule: RULE_NAME, file, node: reportNode(declaration), message }));
   }
@@ -490,6 +571,7 @@ function* checkDeclaration(input: { readonly file: CheckedFile; readonly declara
   const maybeSingle = Arr.head(params);
   if (Option.isNone(maybeSingle)) return Option.none();
   const single = maybeSingle.value;
+  if (yield* isForwardedParametersRest({ checker, param: single })) return Option.none();
   const singleType = yield* ask(() => checker.getTypeAtLocation(single));
   const maybeTuple = yield* findGroupedTuple({ checker, type: singleType, seen: new Set() });
   if (Option.isNone(maybeTuple)) return Option.none();

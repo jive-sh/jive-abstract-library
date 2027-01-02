@@ -596,6 +596,17 @@ fixture whose dependencies aren't installed. What Convex generates is left out t
 (`*.test.*`, `*.spec.*`), since a test reads a whole table of its own test database on purpose. An organization's Convex
 code, which its build generates, is checked by jive-abstract-organization's own audit.
 
+**Staged type-aware rule: `named-fields`.** Grouped inputs passed as positional parameter lists (two or more non-`this`
+parameters) or fixed tuples (two or more fixed elements) can be checked by opting in with
+`JIVE_STAGED_TYPED_RULES=named-fields` (or `JIVE_STAGED_TYPED_RULES=1`) while repositories measure findings and migrate
+without breaking external contracts. Each finding reports the declaration and shows the corresponding object with named
+fields. Single inputs (including arrays, `NonEmptyReadonlyArray`, and single-element tuples), ambient `declare`
+contracts, forwarded `...args: Parameters<T>` rest signatures, and externally prescribed callback, interface, base-class
+method, and external base-class constructor signatures are accepted. Cases that cannot be classified reliably from the
+declaration alone include standalone named functions later passed to external callbacks without a contextual type
+annotation, symmetric binary comparators or equality predicates, unconstrained variadic external hooks (`(...args: any[]) => any`),
+and local helper functions accepting fixed-arity tuple pairs such as coordinates or `[key, value]` entries.
+
 **When a check fails**, the others still run, so one audit reports everything. Each finding shows the line, what is
 wrong, for a banned form what to write instead, the rule, and the place:
 

@@ -69,7 +69,7 @@ abstract. Each line is what the audit (or the build) names, and the simplest fix
 | Code and no test file | Add a test beside what it tests, in a file named `*.test.ts` |
 | Two versions of `effect` or `convex` in `bun.lock` | Make every dependency take the same version, then run `bun install` |
 | `no-floating-promises`, `no-misused-promises` | `await` the promise, or handle its failure; pass a function that returns nothing where nothing is awaited |
-| `fetch`, `axios`, `got`, `node-fetch`, `undici` | Call HTTP through Effect's `HttpClient`, from `effect/http`. Code only tests use, such as a file that replaces `fetch`, goes in a folder named `test` or `e2e` (from 0.41.1) |
+| `fetch`, `axios`, `got`, `node-fetch`, `undici` | Call HTTP through Effect's `HttpClient`, from `effect/http`. Code only tests use, such as a file that replaces `fetch`, goes in a folder named `test` or `e2e` (from 0.41.1). To pass a custom `fetch` to an external library that requires one, wrap it in a function whose parameters are typed `Parameters<typeof fetch>` and that returns `Promise<Response>` |
 | `zod`, `yup`, `io-ts` | Decode with Effect's `Schema` |
 | Prisma, Drizzle, TypeORM, Kysely | Query the database with effect-qb |
 | `console` | `Effect.log` |
@@ -439,16 +439,16 @@ Including a folder in the package's `tsconfig.json` still helps an editor, and s
 
 After the type check and the tests, the audit runs [`bun lint`](https://bun.com/docs/lint) and
 [`bun fmt`](https://bun.com/docs/format), Bun's own linter and formatter, with the settings in this package's
-[`bunfig.toml`](bunfig.toml), and between them six rules of its own that need types: `no-inferred-nullish`,
-`no-nullable-object` and `maybe-prefix` for values that can be absent, and `no-floating-effect`, `yield-star` and
-`return-yield-star` for Effects that never run. A package that declares `convex` gets two more, for its Convex queries
-(below).
+[`bunfig.toml`](bunfig.toml), and between them seven rules of its own that need types: `no-inferred-nullish`,
+`no-nullable-object` and `maybe-prefix` for values that can be absent, `no-floating-effect`, `yield-star` and
+`return-yield-star` for Effects that never run, and `no-fetch` for HTTP through `fetch`. A package that declares
+`convex` gets two more, for its Convex queries (below).
 
 **A package turns this on by running the audit**, with no setting to add: its `jive:cicd:audit` script is
 `jive-library cicd audit`, as [above](#a-package-built-with-it), and the lint comes with the version of
 `jive-abstract-library` it installs. A package of another abstract gets it when that abstract's audit runs
 [`runLibraryHook("audit")`](#for-abstracts-extending-this-one). Both tools run via `bun` on `PATH` (Bun 1.5.0 or later),
-and the six rules on the TypeScript 7.1 this package installs, so a package's own version of TypeScript doesn't matter.
+and the seven rules on the TypeScript 7.1 this package installs, so a package's own version of TypeScript doesn't matter.
 A new version of `jive-abstract-library` can bring new rules.
 
 **`null` and `undefined` are banned**, in every written form. A value that may be absent is an Effect
@@ -544,7 +544,7 @@ not.
 | the same of `zod`, `yup` or `io-ts` | Effect's `Schema` | `no-restricted-imports` |
 | the same of `@prisma/client`, `drizzle-orm`, `typeorm` or `kysely` | `effect-qb` | `no-restricted-imports` |
 | `console.log` and every other use of `console` | `Effect.log`, `Effect.logWarning` or `Effect.logError`, whose logger formats the line | `no-console` |
-| `fetch(…)`, `globalThis.fetch(…)` | Effect's `HttpClient`, from `effect/http` | `no-restricted-globals` |
+| `fetch(…)`, `globalThis.fetch(…)` | Effect's `HttpClient`, from `effect/http` (in TypeScript, allowed inside a typed `fetch` wrapper passed to an external library) | `no-fetch` (TypeScript), `no-restricted-globals` (JavaScript) |
 | a promise nobody awaits or returns | `await` it, or run the work as an Effect | `@typescript-eslint/no-floating-promises` |
 | a promise used as a condition, spread, or passed where a callback returns nothing, as in `forEach(async …)` | `await` it first, or an Effect | `@typescript-eslint/no-misused-promises` |
 | an interface method that returns `Effect.Effect<A, E, R>` | a generator its callers `yield*`, returning `Effect.fn.Return<A, E, R>`, or `EffectGen<A, E, R>` with `effective-modules` | `no-restricted-syntax` |
@@ -559,9 +559,21 @@ a launcher that runs before Effect is loaded, may write with `console`; and `imp
 since plain JavaScript that Node.js runs needs every extension. TypeScript keeps the extension of a JSON file and of
 `.cjs` and `.mjs` JavaScript, which it needs.
 
+**Giving a custom `fetch` to a library that requires one:** in TypeScript, `no-fetch` allows calling global `fetch(…)`
+inside a function whose signature matches `typeof fetch` (`(...request: Parameters<typeof fetch>) => Promise<Response>`
+or `ReturnType<typeof fetch>`) or inside a helper function that takes `Parameters<typeof fetch>` (directly or as an
+object property) and returns `Promise<Response>` (including a nested local closure inside such a function). Package code
+cannot use that wrapper as a substitute for `HttpClient`: calling a `fetch` wrapper or helper outside another `fetch`
+wrapper (directly, through `.call`/`.apply`/`.bind`, or through `Reflect.apply`) is refused, and passing or assigning
+one where a narrower non-`fetch` callable type is expected (such as `Promise.then(wrapper)` or `pipe(url, wrapper)`) is
+refused too. Plain JavaScript has no types, so `no-restricted-globals` refuses every use of `fetch` there outside tests
+and `test`/`e2e` folders.
+
 These get past those rules:
 
 - `fetch` in code a package ships from a folder named `test` or `e2e`, which is for code only tests use;
+- `fetch` in an untyped TypeScript file that the type-aware rules leave out (such as a fixture with uninstalled
+  dependencies);
 - `require()` and `import()` of a library Effect replaces, which `no-restricted-imports` doesn't read;
 - an interface property whose type is a function that returns an `Effect.Effect`, since a data interface holds such
   functions too, and `Effect` imported under another name;
@@ -646,7 +658,7 @@ prints no patch.
 **What is checked** is every JavaScript and TypeScript file a person writes, in any folder: source, tests, scripts,
 templates and fixtures. Files a tool writes are left out in one of two ways: the package's `.gitignore` lists them, as
 it does `dist` or a fixture's built site, or `bunfig.toml` here names them, as it does the files Convex generates.
-The six type-aware rules check each TypeScript file with the options of the nearest `tsconfig.json`, whether or not its
+The seven type-aware rules check each TypeScript file with the options of the nearest `tsconfig.json`, whether or not its
 `include` lists the file, and always with `strictNullChecks` and `noUncheckedIndexedAccess` on.
 
 **Script code lives in files the lint reads.** A page file git tracks (`.astro`, `.vue`, `.svelte`, `.mdx`, `.html` or
@@ -692,11 +704,11 @@ those rules. The other is a package whose dependencies have no types until it tu
 node_modules/jive-abstract-library/bin/jive-library lint
 ```
 
-It runs `bun lint`, the six type-aware rules and, for a package that declares `convex`, the Convex query rules, with the audit's
+It runs `bun lint`, the seven type-aware rules and, for a package that declares `convex`, the Convex query rules, with the audit's
 own code, so it finds what the audit's lint finds. The audit lints
 after the build and the tests, so if those write files that change a type, run them first. `--fix` first writes the fixes `bun lint`
 knows. No other flag of `bun lint` is taken, since some of them leave out rules.
-**Don't use `bun lint` itself for this, even with the settings here:** it can't run the six type-aware rules or the Convex query rules, and doesn't say that
+**Don't use `bun lint` itself for this, even with the settings here:** it can't run the seven type-aware rules or the Convex query rules, and doesn't say that
 it left them out.
 
 **To format a package**, run this in its folder. The audit prints the command when a file needs it:
@@ -881,7 +893,7 @@ release took to download. Neither is a command of the `jive-library` every packa
 
 The audit lints and formats this package with the `bun` that runs it, which must be 1.5.0 or later. `bun fmt` typed in its
 folder uses the same settings, since `bunfig.toml` is its own. To lint it, run `bun src/entrypoints/jive-library.ts lint`: `bun lint`
-has the settings too, but not the six type-aware rules or the Convex query rules.
+has the settings too, but not the seven type-aware rules or the Convex query rules.
 
 Run tests and builds on a person's machine with `HOME` set to a scratch folder inside the package (`.scratch/` is
 gitignored): a build's local install sets up Tab completion in the home folder's shell files.

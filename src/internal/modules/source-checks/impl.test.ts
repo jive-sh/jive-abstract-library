@@ -1289,6 +1289,139 @@ testBuilt(
   AUDIT_TIMEOUT_MS,
 );
 
+const CONVEX_HTTP = {
+  "node_modules/convex/package.json": JSON.stringify({
+    name: "convex",
+    exports: { "./browser": { types: "./dist/browser.d.ts", default: "./dist/browser.js" } },
+  }),
+  "node_modules/convex/dist/browser.d.ts": `export interface ConvexHttpClientOptions {
+  readonly fetch?: typeof fetch;
+}
+export declare class ConvexHttpClient {
+  constructor(address: string, options?: ConvexHttpClientOptions);
+}
+`,
+  "node_modules/convex/dist/browser.js": `export class ConvexHttpClient {
+  constructor(_address, _options) {}
+}
+`,
+};
+
+const FETCH_WITHIN_MODULE = `import { Data, Option } from "effect";
+
+export class NoAnswerInTime extends Data.TaggedError("NoAnswerInTime") {}
+
+const GAVE_UP = 408;
+
+export async function fetchWithin({ limitMs, request }: { readonly limitMs: number; readonly request: Parameters<typeof fetch> }): Promise<Response> {
+  const cancelling = new AbortController();
+  const late = new Promise<never>((_, reject) => {
+    setTimeout(() => {
+      reject(new NoAnswerInTime());
+      cancelling.abort();
+    }, limitMs);
+  });
+  const readAnswer = async () => {
+    const init = Option.getOrElse(Option.fromUndefinedOr(request[1]), () => ({}));
+    const response = await fetch(request[0], { ...init, signal: cancelling.signal });
+    if (response.status === GAVE_UP) throw new NoAnswerInTime();
+    return new Response(await response.text(), { status: response.status });
+  };
+  return await Promise.race([readAnswer(), late]);
+}
+`;
+
+const FETCH_FOR_CONVEX_MODULE = `import { ConvexHttpClient } from "convex/browser";
+import { fetchWithin } from "./fetchWithin";
+
+export interface AnswerLimits {
+  readonly runMs: number;
+  readonly actionMs: number;
+}
+
+const fetchForConvex = ({ runMs, actionMs }: AnswerLimits) =>
+  Object.assign((...request: Parameters<typeof fetch>) => fetchWithin({ limitMs: String(request[0]).endsWith("/api/action") ? actionMs : runMs, request }), {
+    preconnect: () => {},
+  });
+
+export const createCoreClient = (url: string, limits: AnswerLimits) => new ConvexHttpClient(url, { fetch: fetchForConvex(limits) });
+`;
+
+const FETCH_FACTORY_MODULE = `import { ConvexHttpClient } from "convex/browser";
+import { Option } from "effect";
+
+export function createTimedFetch(limitMs: number): (...request: Parameters<typeof fetch>) => ReturnType<typeof fetch> {
+  return async (...request: Parameters<typeof fetch>): Promise<Response> => {
+    const cancelling = new AbortController();
+    const timer = setTimeout(() => cancelling.abort(), limitMs);
+    const readAnswer = async () => {
+      const init = Option.getOrElse(Option.fromUndefinedOr(request[1]), () => ({}));
+      const response = await fetch(request[0], { ...init, signal: cancelling.signal });
+      return new Response(await response.text(), { status: response.status });
+    };
+    try {
+      return await readAnswer();
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+export const client = new ConvexHttpClient("https://example.convex.cloud", {
+  fetch: Object.assign(createTimedFetch(5000), { preconnect: () => {} }),
+});
+`;
+
+testBuilt(
+  "passes typed fetch wrappers and fetchWithin helpers passed to an external client, and refuses direct fetch and wrapper bypasses",
+  () => {
+    const clean = audit(
+      makePackage({
+        ...CONVEX_HTTP,
+        "src/fetchWithin.ts": FETCH_WITHIN_MODULE,
+        "src/coreServer.ts": FETCH_FOR_CONVEX_MODULE,
+        "src/factory.ts": FETCH_FACTORY_MODULE,
+      }),
+    );
+    expect({ exitCode: clean.exitCode, output: clean.output }).toMatchObject({ exitCode: 0 });
+    expect(clean.output).toContain("0 problem(s) in 5 files");
+
+    const refused = audit(
+      makePackage({
+        ...CONVEX_HTTP,
+        "src/fetchWithin.ts": FETCH_WITHIN_MODULE,
+        "src/factory.ts": FETCH_FACTORY_MODULE,
+        "src/direct.ts": 'export const answer = fetch("https://example.com");\n',
+        "src/untyped.ts": "export const load = (url: string) => fetch(url);\n",
+        "src/bypass-wrapper.ts": [
+          `import { pipe } from "effect";`,
+          `import { createTimedFetch } from "./factory";`,
+          `import { fetchWithin } from "./fetchWithin";`,
+          ``,
+          `const myFetch = (...request: Parameters<typeof fetch>): Promise<Response> => fetch(...request);`,
+          `export const sameFile = myFetch("https://example.com");`,
+          `export const factoryCall = createTimedFetch(1000)("https://example.com");`,
+          `export const helperCall = fetchWithin({ limitMs: 1000, request: ["https://example.com"] });`,
+          `export const viaThen = Promise.resolve("https://example.com").then(myFetch);`,
+          `export const viaPipe = pipe("https://example.com", myFetch);`,
+          ``,
+        ].join("\n"),
+        "src/plain.js": 'export const plain = fetch("https://example.com");\n',
+      }),
+    );
+    expect({ exitCode: refused.exitCode, output: refused.output }).toMatchObject({ exitCode: 1 });
+    expect(findingsAt(refused.output, "src/fetchWithin.ts:17")).toEqual([]);
+    expect(findingsAt(refused.output, "src/factory.ts:10")).toEqual([]);
+    expect(findingsAt(refused.output, "src/direct.ts:1").join("\n")).toContain("no-fetch");
+    expect(findingsAt(refused.output, "src/untyped.ts:1").join("\n")).toContain("no-fetch");
+    for (const line of [6, 7, 8, 9, 10]) {
+      expect(findingsAt(refused.output, `src/bypass-wrapper.ts:${line}`).join("\n")).toContain("no-fetch");
+    }
+    expect(findingsAt(refused.output, "src/plain.js:1").join("\n")).toContain(HTTP);
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
 testBuilt(
   "refuses script code in a page the lint can't read, and passes a page that imports its code",
   () => {

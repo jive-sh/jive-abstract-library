@@ -745,7 +745,7 @@ describe("npm trusted publishing setup during deploy", () => {
       );
       return { result, commands, logs };
     } finally {
-      server.stop(true);
+      await server.stop(true);
     }
   }
 

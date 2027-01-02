@@ -47,9 +47,8 @@ function capturedLogs() {
 const host = (status: number) => Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("", { status }) });
 const missing = host(404);
 const served = host(200);
-afterAll(() => {
-  missing.stop(true);
-  served.stop(true);
+afterAll(async () => {
+  await Promise.all([missing.stop(true), served.stop(true)]);
   rmSync(scratch, { recursive: true, force: true });
 });
 

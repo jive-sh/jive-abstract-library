@@ -34,6 +34,7 @@ import {
 import { currentEnvironment, environmentVariable } from "../../common/environment";
 import { jsonFileText } from "../../common/json";
 import { BUILD_TARGET_ENV_VAR_NAME } from "../../common/pipeline-context";
+import { TSCONFIG_FILE } from "../../common/typescript";
 import { platformBinaryFile } from "../../modules/builder/impl";
 import { BASE_PACKAGE_DIR, PLATFORMS } from "../../modules/builder/interface";
 import { OUT_OF_REACH_SUFFIX } from "../../public/build-checkout";
@@ -63,6 +64,9 @@ if (Option.isNone(maybeCompiled) && "CI" in process.env && !isBaseBuildTarget) {
 /** This package's own dependencies, which give the package under audit its `tsc` and Bun's types. */
 const NODE_MODULES = resolve(PACKAGE_ROOT, NODE_MODULES_DIR);
 
+/** The shared tsconfig, by path, since the package under audit can't reach this package by its name. */
+const SHARED_TSCONFIG = resolve(PACKAGE_ROOT, TSCONFIG_FILE);
+
 /** GitHub's run history as the fake API serves it: the commit the last passed run tested, if any. */
 let maybeLastPassedCommit = Option.none<string>();
 const api = Bun.serve({
@@ -74,8 +78,8 @@ const api = Bun.serve({
     }),
 });
 const packageDirs: string[] = [];
-afterAll(() => {
-  api.stop(true);
+afterAll(async () => {
+  await api.stop(true);
   packageDirs.forEach((dir) => rmSync(dir, { recursive: true, force: true }));
 });
 
@@ -123,13 +127,7 @@ async function makePackage(): Promise<{ readonly dir: string; readonly firstComm
   writeFileSync(join(dir, ".gitignore"), `node_modules\n${PACKAGE_SCHEMA_FILE}\n`);
   writeFileSync(join(dir, "package.json"), jsonFileText(BASE_LIBRARY_MANIFEST));
   writeFileSync(join(dir, RENOVATE_CONFIG_FILE), `${JSON.stringify({ extends: [RENOVATE_PRESET] })}\n`);
-  writeFileSync(
-    join(dir, "tsconfig.json"),
-    JSON.stringify({
-      compilerOptions: { module: "preserve", moduleResolution: "bundler", noEmit: true, strict: true, skipLibCheck: true, types: ["bun"] },
-      include: ["src"],
-    }),
-  );
+  writeFileSync(join(dir, "tsconfig.json"), JSON.stringify({ extends: SHARED_TSCONFIG, include: ["src"] }));
   writeFileSync(join(dir, "src", "a.ts"), "export const a: number = 1;\n");
   writeFileSync(join(dir, "src", "b.ts"), "export const b: number = 2;\n");
   writeFileSync(
@@ -224,15 +222,23 @@ test("runs every test when no run has passed on the branch", async () => {
   expect(output).toContain("Ran 2 tests across 2 files.");
 }, 60_000);
 
-test("passes a package that has no test files, saying so and printing no error", async () => {
+test("refuses a package that has code and no test file, saying how much code", async () => {
   const { dir } = await makePackage();
   maybeLastPassedCommit = Option.none();
   rmSync(join(dir, "src", "a.test.ts"));
   rmSync(join(dir, "src", "b.test.ts"));
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
-  expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
-  expect(output).toContain("Nothing to test: the package has no test file");
-  expect(output).not.toContain("error:");
+  expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+  expect(output).toContain(
+    "✗ The package has code and no test file: add tests beside what they test, in files named *.test.ts, which bun test runs. Its code is 2 file(s), such as src/a.ts, src/b.ts",
+  );
+}, 60_000);
+
+test("refuses a setting of the jive block that the package's schema doesn't know, naming the one meant", async () => {
+  const manifest = JSON.stringify({ jive: { library: { copy: [], cop: [] } } });
+  const { output, exitCode } = await audit({ dir: await makePackageOf({ "package.json": manifest }), launch: FROM_SOURCE });
+  expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+  expect(output).toContain("package.json's jive.library.cop is not a setting: did you mean jive.library.copy?");
 }, 60_000);
 
 const JsonObject = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
@@ -265,22 +271,22 @@ async function makePackageOf(files: Readonly<Record<string, string>>): Promise<s
   await writeFreshPackageSchema(dir);
   return dir;
 }
-const COVERS_SRC = JSON.stringify({ compilerOptions: { noEmit: true, types: [] }, include: ["src"] });
+const COVERS_SRC = JSON.stringify({ extends: SHARED_TSCONFIG, compilerOptions: { types: [] }, include: ["src"] });
 
 test.each([
   { holding: "no code at all", files: { "README.md": "# Text\n" }, said: ["Nothing to lint or format: the package has no JavaScript or TypeScript file"] },
   { holding: "no code and a tsconfig.json", files: { "tsconfig.json": COVERS_SRC }, said: ["Nothing to lint or format"] },
   {
-    holding: "only JavaScript",
-    files: { "tsconfig.json": COVERS_SRC, "src/index.js": "export const answer = 42;\n" },
-    said: ["No problems in 1 file", "Nothing for these rules to check: no TypeScript file whose types are known"],
+    holding: "only the code Convex generates",
+    files: { "convex/_generated/api.js": "export const api = {};\n" },
+    said: ["Nothing to lint or format: the package has no JavaScript or TypeScript file"],
   },
 ])(
   "passes a package with $holding, saying what there was nothing to check",
   async ({ files, said }) => {
     const { output, exitCode } = await audit({ dir: await makePackageOf(files), launch: FROM_SOURCE });
     expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
-    for (const text of ["Nothing to type-check: the package has no TypeScript file", "Nothing to test: the package has no test file", ...said]) {
+    for (const text of ["Nothing to type-check: the package has no TypeScript file", "Nothing to test: the package has no code", ...said]) {
       expect(output).toContain(text);
     }
     expect(output).not.toContain("error");
@@ -320,6 +326,8 @@ const PARTLY_READ = {
   "fixture/package.json": FIXTURE,
   "fixture/index.ts": 'export { third } from "third-party";\n',
   "fixture/theme.ts": "export const theme = 1;\n",
+  // In JavaScript, which needs no types of Bun's, as tsconfig.json gives none.
+  "test/sum.test.js": 'import { expect, test } from "bun:test";\n\ntest("adds", () => {\n  expect(1 + 1).toBe(2);\n});\n',
 };
 const failuresIn = (output: string): ReadonlyArray<string> => output.split("\n").filter((line) => line.startsWith("✗ "));
 const LEFT_OUT = "✗ the type check of files that tsconfig.json leaves out exited 2, with the options of";
@@ -365,23 +373,21 @@ test("lists the failures of every part of the type check, and an error in a file
 }, 60_000);
 
 test("checks each file with the options nearest to it, whatever those say of the output", async () => {
-  const strict = {
+  const withDom = {
     extends: "../tsconfig.json",
-    compilerOptions: { strict: true, lib: ["ESNext", "DOM"], composite: true, noEmit: false, outDir: "out", rootDir: "src" },
+    compilerOptions: { lib: ["ESNext", "DOM"], composite: true, noEmit: false, outDir: "out", rootDir: "src" },
     include: ["src"],
   };
-  const files = {
-    ...PARTLY_READ,
-    "design/tsconfig.json": JSON.stringify(strict),
-    "design/page.ts": "export const page = [document.title];\nexport const first = (names: ReadonlyArray<string>) => names;\n",
-  };
+  // Kept whole, as unknown: where the options lack the DOM, the lint's no-unsafe-member-access refuses `document.title` too, as
+  // "a type that cannot be resolved", and this is about the type check alone.
+  const page = "export const page: unknown = document;\nexport const first = (names: ReadonlyArray<string>) => names;\n";
+  const files = { ...PARTLY_READ, "design/tsconfig.json": JSON.stringify(withDom), "design/page.ts": page };
   expect(await audit({ dir: await makePackageOf(files), launch: FROM_SOURCE })).toMatchObject({ exitCode: 0 });
-  const loose = "export const loose = (name) => [typeof name];\n";
-  const { output, exitCode } = await audit({ dir: await makePackageOf({ ...files, "design/page.ts": loose, "test/hooks.ts": loose }), launch: FROM_SOURCE });
+  const { output, exitCode } = await audit({ dir: await makePackageOf({ ...files, "test/hooks.ts": page }), launch: FROM_SOURCE });
   expect(exitCode).toBe(1);
-  // Only design's options ask for a type here.
-  expect(failuresIn(output)).toEqual([`${LEFT_OUT} design/tsconfig.json`]);
-  expect(output).toContain("TS7006");
+  // Only design's options have the DOM.
+  expect(failuresIn(output)).toEqual([`${LEFT_OUT} tsconfig.json`]);
+  expect(output).toContain("Cannot find name 'document'");
 }, 60_000);
 
 test("finds the package's own name where the build left the package, by what that exports", async () => {
@@ -394,7 +400,7 @@ test("finds the package's own name where the build left the package, by what tha
     "dist/demo/package.json": '{ "name": "acme-demo" }',
     "dist/published/package.json": '{ "name": "acme-widgets", "exports": { "./config.js": { "types": "./src/config.ts" } } }',
     "dist/published/src/config.ts": "export type Size = number;\n",
-    "example/tsconfig.json": '{ "compilerOptions": { "types": [], "module": "preserve", "strict": true }, "include": ["."] }',
+    "example/tsconfig.json": '{ "extends": "../tsconfig.json", "include": ["."] }',
   };
   const using = (path: string, value: string) => ({
     ...PARTLY_READ,
@@ -420,7 +426,7 @@ test.each([
       ...left,
       "package.json": '{ "name": "acme-widgets" }',
       ".gitignore": "node_modules\ndist\n",
-      "example/tsconfig.json": '{ "compilerOptions": { "types": [], "module": "preserve", "strict": true }, "include": ["."] }',
+      "example/tsconfig.json": '{ "extends": "../tsconfig.json", "include": ["."] }',
       "example/app.ts": 'import type { Size } from "acme-widgets/config.js";\nexport const own: Size = 1;\n',
       "design/page.ts": 'export const wrong: number = "one";\n',
     };
@@ -444,13 +450,112 @@ test("fails on a tsconfig.json of a folder that can't be read", async () => {
 }, 60_000);
 
 test("type-checks JavaScript that the tsconfig.json asks for", async () => {
-  const tsconfig = JSON.stringify({ compilerOptions: { noEmit: true, types: [], checkJs: true }, include: ["src"] });
+  const tsconfig = JSON.stringify({ extends: SHARED_TSCONFIG, compilerOptions: { types: [], checkJs: true }, include: ["src"] });
   const { output, exitCode } = await audit({
     dir: await makePackageOf({ "tsconfig.json": tsconfig, "src/index.js": "export const answer = 42 * {};\n" }),
     launch: FROM_SOURCE,
   });
   expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
   expect(output).toContain("✗ tsc exited 2");
+}, 60_000);
+
+const RELAXED = "type-checks less than jive-abstract-library/tsconfig.json, with what it extends:";
+/** A package whose one file passes every option of the shared tsconfig, with `tsconfig` as its own. */
+/** A package with code has a test: in JavaScript, which needs no types of Bun's, as these tsconfig.json files give none. */
+const ANSWER_TEST = 'import { expect, test } from "bun:test";\n\ntest("answers", () => {\n  expect(40 + 2).toBe(42);\n});\n';
+const checkedWith = (tsconfig: object, files: Readonly<Record<string, string>>) =>
+  makePackageOf({
+    "tsconfig.json": JSON.stringify({ include: ["src"], ...tsconfig }),
+    "src/index.ts": "export const answer = 42;\n",
+    "test/answer.test.js": ANSWER_TEST,
+    ...files,
+  });
+
+test.each([
+  {
+    way: "turns one off",
+    tsconfig: { extends: SHARED_TSCONFIG, compilerOptions: { noImplicitReturns: false } },
+    files: {},
+    said: ["noImplicitReturns is false in tsconfig.json, where jive-abstract-library/tsconfig.json has true"],
+  },
+  {
+    way: "extends a config that turns one off",
+    tsconfig: { extends: "./configs/base.json" },
+    files: {
+      "configs/base.json": JSON.stringify({ extends: SHARED_TSCONFIG, compilerOptions: { noFallthroughCasesInSwitch: false, allowUnreachableCode: true } }),
+    },
+    said: [
+      "allowUnreachableCode is true in configs/base.json, where jive-abstract-library/tsconfig.json has false",
+      "noFallthroughCasesInSwitch is false in configs/base.json, where jive-abstract-library/tsconfig.json has true",
+    ],
+  },
+  {
+    way: "extends nothing",
+    tsconfig: { compilerOptions: { strict: true, noEmit: true, types: [] } },
+    files: {},
+    said: [
+      "allowUnreachableCode is unset, where jive-abstract-library/tsconfig.json has false",
+      "allowUnusedLabels is unset, where jive-abstract-library/tsconfig.json has false",
+      "exactOptionalPropertyTypes is unset, where jive-abstract-library/tsconfig.json has true",
+      "noFallthroughCasesInSwitch is unset, where jive-abstract-library/tsconfig.json has true",
+      "noImplicitOverride is unset, where jive-abstract-library/tsconfig.json has true",
+      "noImplicitReturns is unset, where jive-abstract-library/tsconfig.json has true",
+      "noPropertyAccessFromIndexSignature is unset, where jive-abstract-library/tsconfig.json has true",
+      "noUncheckedIndexedAccess is unset, where jive-abstract-library/tsconfig.json has true",
+      "noUncheckedSideEffectImports is unset, where jive-abstract-library/tsconfig.json has true",
+    ],
+  },
+  {
+    way: "keeps strict and turns off what it turns on",
+    tsconfig: { extends: SHARED_TSCONFIG, compilerOptions: { strict: true, strictNullChecks: false } },
+    files: {},
+    said: ["strictNullChecks is false in tsconfig.json, where jive-abstract-library/tsconfig.json has true"],
+  },
+  {
+    way: "turns strict off",
+    tsconfig: { extends: SHARED_TSCONFIG, compilerOptions: { strict: false, noImplicitAny: true } },
+    files: {},
+    said: ["strict is false in tsconfig.json, where jive-abstract-library/tsconfig.json has true"],
+  },
+])(
+  "refuses a tsconfig.json that $way, naming each option, its value and the config that sets it",
+  async ({ tsconfig, files, said }) => {
+    const { output, exitCode } = await audit({ dir: await checkedWith(tsconfig, files), launch: FROM_SOURCE });
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    const refusal = output.split("\n").findIndex((line) => line === `✗ tsconfig.json ${RELAXED}`);
+    expect(refusal).toBeGreaterThan(-1);
+    const lines = output.split("\n").slice(refusal + 1, refusal + 2 + said.length);
+    expect(lines).toEqual([
+      ...said.map((line) => `    ${line}`),
+      "    Extend jive-abstract-library/tsconfig.json, or the tsconfig.json of the abstract the package is built with, and take out what turns these off",
+    ]);
+  },
+  60_000,
+);
+
+test("refuses the tsconfig.json of a folder that type-checks less, as the package's own", async () => {
+  const design = JSON.stringify({ extends: "../tsconfig.json", compilerOptions: { exactOptionalPropertyTypes: false }, include: ["."] });
+  const { output, exitCode } = await audit({ dir: await makePackageOf({ ...PARTLY_READ, "design/tsconfig.json": design }), launch: FROM_SOURCE });
+  expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+  expect(failuresIn(output)).toEqual([`✗ design/tsconfig.json ${RELAXED}`]);
+  expect(output).toContain("    exactOptionalPropertyTypes is false in design/tsconfig.json, where jive-abstract-library/tsconfig.json has true");
+}, 60_000);
+
+test("passes a tsconfig.json that turns off the checks of unused names, which the lint makes instead", async () => {
+  const tsconfig = { extends: SHARED_TSCONFIG, compilerOptions: { types: [], noUnusedLocals: false, noUnusedParameters: false } };
+  const { output, exitCode } = await audit({ dir: await checkedWith(tsconfig, {}), launch: FROM_SOURCE });
+  expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+  expect(output).not.toContain(RELAXED);
+}, 60_000);
+
+test("passes a tsconfig.json that only adds its own paths, types, libraries and JSX settings to the shared one", async () => {
+  const tsconfig = {
+    extends: SHARED_TSCONFIG,
+    compilerOptions: { types: [], lib: ["ESNext", "DOM"], jsx: "react-jsx", jsxImportSource: "react", paths: { "@/*": ["./src/*"] } },
+  };
+  const { output, exitCode } = await audit({ dir: await checkedWith(tsconfig, {}), launch: FROM_SOURCE });
+  expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+  expect(output).not.toContain(RELAXED);
 }, 60_000);
 
 test("runs the tests without the token it reads the run history with", async () => {
@@ -1126,6 +1231,8 @@ test.skipIf(Option.isNone(maybeCompiled))(
     linkSync(Option.getOrThrow(maybeCompiled), command);
     const distBunfig = resolve(PACKAGE_ROOT, OUTDIR, BASE_PACKAGE_DIR, BUNFIG_FILE);
     copyFileSync(existsSync(distBunfig) ? distBunfig : resolve(PACKAGE_ROOT, BUNFIG_FILE), join(installed, BUNFIG_FILE));
+    // And the shared tsconfig beside them, which the type check compares the package's with.
+    copyFileSync(SHARED_TSCONFIG, join(installed, TSCONFIG_FILE));
     // The multi-call binary runs the command it is invoked as.
     const { output, exitCode } = await audit({ dir, launch: { cmd: [command, "cicd", "audit"], argv0: CLI_CMD_NAME } });
     expect({ exitCode, output }).toMatchObject({ exitCode: 0 });

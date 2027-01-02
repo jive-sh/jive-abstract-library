@@ -93,7 +93,8 @@ test("a reserved environment name is rejected for every abstract, not only the l
   expect(() => Schema.decodeUnknownSync(OtherAbstractSchema)(withLocal)).toThrow(/reserved/);
 });
 
-test("a legacy library package.json with excess daemons or provisionWithJive keys still decodes cleanly", async () => {
+// The build and the audit refuse both keys (jive-keys.test.ts); every other hook reads such a package.json as before.
+test("the loader reads a legacy library package.json with excess daemons or provisionWithJive keys without them", async () => {
   const legacyLibraryManifest = JSON.stringify({
     $schema: manifest.$schema,
     name: manifest.name,

@@ -132,6 +132,47 @@ function* findUnconfigured(
   };
 }
 
+/** The packages inside this one: each folder the files are in, below the package's root, that holds a package.json of its own. */
+function* findNestedPackages(input: PackageFiles): EffectGen<ReadonlyArray<string>, string, FileSystem.FileSystem> {
+  const { rootDir, files } = input;
+  const fs = yield* FileSystem.FileSystem;
+  const folders = Arr.dedupe(files.flatMap((file) => foldersOf({ rootDir, file }))).filter((folder) => folder !== rootDir);
+  return yield* pipe(
+    Effect.filter(folders, (folder) => fs.exists(resolve(folder, PACKAGE_JSON_FILE)), { concurrency: "unbounded" }),
+    Effect.mapError((e) => e.message),
+  );
+}
+
+/** An abstract's template, and that template's own template. */
+const TEMPLATE_FOLDER = /^src\/template(?:\/src\/template)?$/;
+/** A test fixture: a package in a folder named fixture or fixtures, or below one. The package can't change what counts. */
+const FIXTURE_FOLDER = /(?:^|\/)fixtures?(?:\/|$)/;
+/**
+ * A GitHub Action of the repository's own pipeline: GitHub runs an action from the folder its action.yml is in, so one that
+ * installs dependencies needs a package.json there, and it is never published.
+ */
+const ACTION_FOLDER = /^\.github\/actions\/[^/]+$/;
+const ALLOWED_FOLDERS: ReadonlyArray<RegExp> = [TEMPLATE_FOLDER, FIXTURE_FOLDER, ACTION_FOLDER];
+
+/**
+ * Each package.json git tracks below the package's root that is no template, test fixture or GitHub Action, by `/`-separated
+ * path from the root: a repository holds one package. A package.json git doesn't track, such as one a build or a test writes,
+ * is left alone.
+ */
+export function* findSecondPackages(input: {
+  readonly rootDir: string;
+  readonly trackedFiles: ReadonlyArray<string>;
+}): EffectGen<ReadonlyArray<string>, string, FileSystem.FileSystem> {
+  const { rootDir, trackedFiles } = input;
+  const tracked = new Set(trackedFiles);
+  const nested = yield* findNestedPackages({ rootDir, files: trackedFiles });
+  return nested
+    .map((folder) => relative(rootDir, folder).replaceAll("\\", "/"))
+    .filter((folder) => tracked.has(`${folder}/${PACKAGE_JSON_FILE}`) && !ALLOWED_FOLDERS.some((allowed) => allowed.test(folder)))
+    .map((folder) => `${folder}/${PACKAGE_JSON_FILE}`)
+    .sort();
+}
+
 /**
  * The files whose types can't be known because the folder they are in is a package of its own, a fixture or a template,
  * whose dependencies nobody installed. There are two kinds:
@@ -145,12 +186,7 @@ function* findUnconfigured(
  */
 export function* findUntypedFolders(input: PackageFiles): EffectGen<ReadonlyArray<UntypedFolder>, string, FileSystem.FileSystem> {
   const { rootDir, files } = input;
-  const fs = yield* FileSystem.FileSystem;
-  const folders = Arr.dedupe(files.flatMap((file) => foldersOf({ rootDir, file }))).filter((folder) => folder !== rootDir);
-  const nested = yield* pipe(
-    Effect.filter(folders, (folder) => fs.exists(resolve(folder, PACKAGE_JSON_FILE)), { concurrency: "unbounded" }),
-    Effect.mapError((e) => e.message),
-  );
+  const nested = yield* findNestedPackages(input);
   const found = yield* Effect.forEach(nested, (folder) =>
     Effect.gen(function* () {
       const own = files.filter((file) =>

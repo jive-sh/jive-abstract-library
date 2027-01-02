@@ -1,5 +1,14 @@
 import { Array as Arr, Data, Option, Schema } from "effect";
 import { parse as parseJsonc, type ParseError } from "jsonc-parser";
+import {
+  LOCKFILE_WORKSPACE_DEPENDENCY_FIELDS,
+  extractLockfilePackageDeps,
+  extractWorkspaceDirectDeps,
+  resolveLockfilePackageKey,
+  resolveWorkspaceDependency,
+  splitLockfilePackageKey,
+  workspaceName,
+} from "./bun-lock";
 
 /**
  * Pure package metadata fields in `package.json` whose modification cannot alter runtime code,
@@ -63,18 +72,6 @@ const LOCKFILE_ANALYZED_TOP_FIELDS: ReadonlySet<string> = new Set(["workspaces",
 
 /** Workspace entry fields in `bun.lock` that carry only package metadata (no dependency graph impact). */
 const LOCKFILE_WORKSPACE_METADATA_FIELDS: ReadonlySet<string> = new Set(["name", "version"]);
-
-/** Workspace entry dependency maps in `bun.lock`. */
-const LOCKFILE_WORKSPACE_DEPENDENCY_FIELDS: ReadonlySet<string> = new Set([
-  "dependencies",
-  "devDependencies",
-  "peerDependencies",
-  "optionalDependencies",
-  "optionalPeers",
-]);
-
-/** Package metadata dependency maps inside a `bun.lock` `packages` tuple. */
-const LOCKFILE_PACKAGE_DEPENDENCY_FIELDS = ["dependencies", "optionalDependencies", "peerDependencies"] as const;
 
 /** Result of structurally diffing a `package.json` or `bun.lock` file between base and current commits. */
 export type DependencyDiffResult = Data.TaggedEnum<{
@@ -282,77 +279,6 @@ export function diffPackageJson(input: {
   });
 }
 
-/** Splits a Bun lockfile `packages` key (such as `"@scope/a/@other/b"` or `"a/b"`) into npm package-name segments. */
-function splitLockfilePackageKey(key: string): ReadonlyArray<string> {
-  const parts = key.split("/");
-  const segments: Array<string> = [];
-  let index = 0;
-  while (index < parts.length) {
-    const maybePart = Arr.get(parts, index);
-    if (Option.isNone(maybePart)) break;
-    const part = maybePart.value;
-    if (part.startsWith("@")) {
-      const maybeNext = Arr.get(parts, index + 1);
-      if (Option.isSome(maybeNext)) {
-        segments.push(`${part}/${maybeNext.value}`);
-        index += 2;
-        continue;
-      }
-    }
-    segments.push(part);
-    index += 1;
-  }
-  return segments;
-}
-
-/** Resolves a dependency `depName` declared by `parentKey` against Bun's hoisted/nested `packages` map. */
-function resolveLockfilePackageKey(input: {
-  readonly parentKey: string;
-  readonly depName: string;
-  readonly packages: Readonly<Record<string, unknown>>;
-}): Option.Option<string> {
-  const segments = splitLockfilePackageKey(input.parentKey);
-  for (let len = segments.length; len >= 1; len -= 1) {
-    const candidate = `${segments.slice(0, len).join("/")}/${input.depName}`;
-    if (Object.prototype.hasOwnProperty.call(input.packages, candidate)) {
-      return Option.some(candidate);
-    }
-  }
-  if (Object.prototype.hasOwnProperty.call(input.packages, input.depName)) {
-    return Option.some(input.depName);
-  }
-  return Option.none();
-}
-
-/** Extracts all dependency names declared by a single `bun.lock` `packages[key]` tuple. */
-function extractLockfilePackageDeps(entry: unknown): ReadonlyArray<string> {
-  if (!Schema.is(UnknownArray)(entry)) return [];
-  const deps = new Set<string>();
-  for (const element of entry) {
-    if (!isPlainRecord(element)) continue;
-    for (const field of LOCKFILE_PACKAGE_DEPENDENCY_FIELDS) {
-      if (!Object.prototype.hasOwnProperty.call(element, field)) continue;
-      const map = element[field];
-      if (!isPlainRecord(map)) continue;
-      for (const depName of Object.keys(map)) deps.add(depName);
-    }
-  }
-  return [...deps];
-}
-
-/** Extracts direct dependency names declared by a `bun.lock` `workspaces[wsPath]` entry. */
-function extractWorkspaceDirectDeps(wsEntry: Readonly<Record<string, unknown>>): ReadonlyArray<string> {
-  const deps = new Set<string>();
-  for (const field of LOCKFILE_WORKSPACE_DEPENDENCY_FIELDS) {
-    if (!Object.prototype.hasOwnProperty.call(wsEntry, field)) continue;
-    const map = wsEntry[field];
-    if (isPlainRecord(map)) {
-      for (const depName of Object.keys(map)) deps.add(depName);
-    }
-  }
-  return [...deps];
-}
-
 interface LockfileGraph {
   /** Reverse dependency edges: resolved package key -> set of parent package keys that depend on it. */
   readonly reverseEdges: Map<string, Set<string>>;
@@ -396,18 +322,11 @@ function indexLockfileGraph(input: {
 
   for (const [wsPath, wsValue] of Object.entries(workspaces)) {
     if (!isPlainRecord(wsValue)) continue;
-    const maybeWsName =
-      Object.prototype.hasOwnProperty.call(wsValue, "name") && typeof wsValue["name"] === "string" ? Option.some(wsValue["name"]) : Option.none<string>();
+    const maybeWsName = workspaceName(wsValue);
     const maybeWsPkgKey = Option.filter(maybeWsName, (wsName) => Object.prototype.hasOwnProperty.call(packages, wsName));
 
     for (const depName of extractWorkspaceDirectDeps(wsValue)) {
-      // A workspace's direct dependency resolves either nested under the workspace path/name or hoisted at top level.
-      const candidates = [
-        ...(wsPath.length > 0 ? [`${wsPath}/${depName}`] : []),
-        ...(Option.isSome(maybeWsName) ? [`${maybeWsName.value}/${depName}`] : []),
-        depName,
-      ];
-      const maybeKey = Arr.findFirst(candidates, (candidate) => Object.prototype.hasOwnProperty.call(packages, candidate));
+      const maybeKey = resolveWorkspaceDependency({ wsPath, maybeWsName, depName, packages });
       if (Option.isSome(maybeKey)) {
         addToMapSet(graph.directDepByKey, maybeKey.value, depName);
         if (Option.isSome(maybeWsPkgKey) && maybeWsPkgKey.value !== maybeKey.value) {

@@ -132,10 +132,8 @@ function makePackage(files: Readonly<Record<string, string>>): string {
     "package.json": JSON.stringify(MANIFEST),
     "renovate.json": JSON.stringify({ extends: ["github>jive-sh/.github"] }),
     ".gitignore": "node_modules\n",
-    "tsconfig.json": JSON.stringify({
-      compilerOptions: { noEmit: true, types: ["bun"], target: "esnext", lib: ["esnext"], skipLibCheck: true, module: "preserve" },
-      files: ["src/greeting.ts"],
-    }),
+    // Links are followed, as in an isolated install, which makeIsolatedPackage lays out.
+    "tsconfig.json": JSON.stringify({ extends: `${LIBRARY}/tsconfig.json`, compilerOptions: { preserveSymlinks: false }, files: ["src/greeting.ts"] }),
     "src/greeting.ts": CLEAN,
     "src/greeting.test.ts": `import { expect, test } from "bun:test";\n\ntest("runs", () => {\n  expect(1).toBe(1);\n});\n`,
     ...files,
@@ -147,10 +145,10 @@ function makePackage(files: Readonly<Record<string, string>>): string {
   mkdirSync(join(dir, "node_modules", ".bin"), { recursive: true });
   symlinkSync(join(installed, LIBRARY), join(dir, "node_modules", LIBRARY));
   symlinkSync(join(installed, LIBRARY, "bin", CLI_CMD_NAME), join(dir, "node_modules", ".bin", CLI_CMD_NAME));
-  for (const dependency of ["effect", "@types", "bun-types", "typescript"])
+  for (const dependency of ["effect", "effective-modules", "@types", "bun-types", "typescript"])
     symlinkSync(join(root, "node_modules", dependency), join(dir, "node_modules", dependency));
   // Forced, as a package that tracks a file its .gitignore lists did.
-  const tracked = Object.keys(all).filter((path) => !path.startsWith("../") && !path.includes("node_modules/third-party/"));
+  const tracked = Object.keys(all).filter((path) => !path.startsWith("../") && !/node_modules\/(?:third-party|convex)\//.test(path));
   expect(run({ cmd: ["git", "init", "--quiet"], cwd: dir })).toMatchObject({ exitCode: 0 });
   expect(run({ cmd: ["git", "add", "--force", "--", ...tracked], cwd: dir })).toMatchObject({ exitCode: 0 });
   return dir;
@@ -182,9 +180,29 @@ testBuilt(
       // Files a tool writes: a build's are in .gitignore, Convex's are in the shipped settings.
       ".gitignore": "node_modules\ntest/fixture/dist\n",
       "convex/_generated/api.d.ts": "export const generated = null as any\n",
+      // A launcher that runs before Effect loads writes with console, and a test may call its fake server with fetch.
+      "src/launcher.cjs": `console.log("starting");\n`,
+      "src/greeting.test.ts": `import { expect, test } from "bun:test";\n\ntest("runs", () => {\n  expect(typeof fetch).toBe("function");\n});\n`,
       "src/allowed.ts": [
-        `import type { Data } from "effect";`,
+        `import { Schema, type Data, type Effect } from "effect";`,
+        `import { name } from "../package.json";`,
         ``,
+        `export { HttpClient } from "effect/http";`,
+        `export { greeting } from "./greeting";`,
+        `export const packageName = name;`,
+        `export interface Runs {`,
+        `  run(): Effect.fn.Return<void>;`,
+        `}`,
+        `export const label = (status: "open" | "closed") => {`,
+        `  switch (status) {`,
+        `    case "open":`,
+        `      return 1;`,
+        `    case "closed":`,
+        `      return 2;`,
+        `  }`,
+        `};`,
+        `export const UserName = Schema.String;`,
+        `export const decodeUserNameStruct = Schema.decodeUnknownSync(Schema.Struct({ name: UserName }));`,
         `export const region = ["us", "eu"] as const;`,
         `export const checked = "a" satisfies string;`,
         `export const named = (label: string = "a") => label;`,
@@ -199,6 +217,31 @@ testBuilt(
         `export function* nothingToYield() {`,
         `  return 1;`,
         `}`,
+        // Unused names TypeScript's noUnusedLocals and noUnusedParameters accept, which the lint accepts too.
+        `export const second = (_first: number, index: number) => index;`,
+        `export const withoutPassword = ({ password, ...rest }: { readonly password: string; readonly name: string }) => rest;`,
+        `const [_skipped, kept] = ["a", "b"] as const;`,
+        `const { a: _renamed, b } = { a: 1, b: 2 };`,
+        `export const used = [kept, b];`,
+        `export function pick(label: string): string;`,
+        `export function pick(label: number): number;`,
+        `export function pick(label: string | number) {`,
+        `  return label;`,
+        `}`,
+        `export declare function later(label: string): void;`,
+        `export type Handler = (event: string) => void;`,
+        `export interface Greeter {`,
+        `  greet(name: string): string;`,
+        `}`,
+        `export abstract class Shape {`,
+        `  #sides = 3;`,
+        `  private readonly scale = 2;`,
+        `  constructor(private readonly label: string) {}`,
+        `  abstract area(factor: number): number;`,
+        `  describe() {`,
+        `    return [this.label, this.#sides * this.scale];`,
+        `  }`,
+        `}`,
         ``,
       ].join("\n"),
     });
@@ -206,11 +249,25 @@ testBuilt(
     writeFileSync(join(dir, "test", "fixture", "dist", "site.js"), "export const built = null\n");
     const { exitCode, output } = audit(dir);
     expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
-    expect(output).toContain("No problems in 3 files");
+    expect(output).toContain("No problems in 4 files");
     expect(output).not.toContain("own lint script");
     expect(output).not.toContain("own fmt script");
     expect(output).not.toContain(CHANGE_HEADER);
     expect(output).not.toContain("diff --git");
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+testBuilt(
+  "passes an unused private member where tsconfig.json turns noUnusedLocals off, the one unused name nothing then refuses",
+  () => {
+    // The lint finds an unused #private member only, since typescript-eslint's rule for private ones refuses every member a
+    // module reads through Effect.gen({ self: this }, ...). Where noUnusedLocals is on, as the shared tsconfig has it, tsc refuses this.
+    const options = { preserveSymlinks: false, noUnusedLocals: false, noUnusedParameters: false };
+    const tsconfig = JSON.stringify({ extends: `${LIBRARY}/tsconfig.json`, compilerOptions: options, files: ["src/greeting.ts", "src/counter.ts"] });
+    const counter = "export class Counter {\n  private readonly hits = 0;\n}\n";
+    const { exitCode, output } = audit(makePackage({ "tsconfig.json": tsconfig, "src/counter.ts": counter }));
+    expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
   },
   AUDIT_TIMEOUT_MS,
 );
@@ -228,6 +285,10 @@ const DEFINITE = "A ! after a name hides that it may be undefined: give it a val
 const HIDDEN_TYPE_ERROR = "Comments that hide type errors are banned: fix the type, or decode the value with Effect's Schema.";
 const HIDDEN_FINDING = "Comments that hide lint findings are banned: fix the code.";
 const HIDDEN_FORMAT = "Comments that hide code from the formatter are banned: let it format the code.";
+const HTTP = "Call HTTP through Effect's HttpClient, from effect/http.";
+const EFFECT_RETURNED =
+  "An interface method is a generator its callers yield*: return Effect.fn.Return<A, E, R>, or EffectGen<A, E, R> with effective-modules, not Effect.Effect.";
+const SCHEMA_NAME = "Name a schema for the domain concept alone, without Struct, Encoded or Decoded at the end.";
 
 /** Every banned form, on the last line of `code` unless `line` says otherwise. */
 const BANNED: ReadonlyArray<{ readonly form: string; readonly code: string; readonly line: number; readonly refusal: string }> = [
@@ -331,6 +392,46 @@ const BANNED: ReadonlyArray<{ readonly form: string; readonly code: string; read
   { form: "rule-setting-comment", code: `/* eslint no-restricted-syntax: "off" */\nexport const a = null;`, line: 1, refusal: HIDDEN_FINDING },
   { form: "null-under-rule-setting-comment", code: `/* eslint no-restricted-syntax: "off" */\nexport const a = null;`, line: 2, refusal: NULL },
   { form: "prettier-ignore", code: "// prettier-ignore\nexport const a   =   1;", line: 1, refusal: HIDDEN_FORMAT },
+  { form: "http-library", code: `export { default as axios } from "axios";`, line: 1, refusal: HTTP },
+  { form: "validation-library-subpath", code: `export { z } from "zod/v4";`, line: 1, refusal: "Decode with Effect's Schema." },
+  { form: "database-library", code: `export { drizzle } from "drizzle-orm/bun-sqlite";`, line: 1, refusal: "Query the database with effect-qb." },
+  { form: "console", code: `console.log("done");\nexport const a = 1;`, line: 1, refusal: "no-console" },
+  { form: "console-in-a-test.test", code: `import { test } from "bun:test";\n\ntest("a", () => {\n  console.log("a");\n});`, line: 4, refusal: "no-console" },
+  { form: "fetch", code: `export const a = fetch("https://example.com");`, line: 1, refusal: HTTP },
+  { form: "fetch-through-globalThis", code: `export const a = globalThis.fetch("https://example.com");`, line: 1, refusal: HTTP },
+  { form: "floating-promise", code: "Promise.resolve(1);\nexport const a = 1;", line: 1, refusal: "@typescript-eslint/no-floating-promises" },
+  { form: "promise-as-condition", code: "export const a = Promise.resolve(true) ? 1 : 2;", line: 1, refusal: "@typescript-eslint/no-misused-promises" },
+  {
+    form: "interface-method-returns-effect",
+    code: `import type { Effect } from "effect";\nexport interface A {\n  run(): Effect.Effect<void>;\n}`,
+    line: 3,
+    refusal: EFFECT_RETURNED,
+  },
+  {
+    form: "switch-with-a-default-for-a-case",
+    code: `export const a = (status: "open" | "closed") => {\n  switch (status) {\n    case "open":\n      return 1;\n    default:\n      return 2;\n  }\n};`,
+    line: 2,
+    refusal: "@typescript-eslint/switch-exhaustiveness-check",
+  },
+  { form: "relative-import-extension", code: `export { greeting } from "./greeting.ts";`, line: 1, refusal: "import/extensions" },
+  {
+    form: "schema-name-suffix",
+    code: `import { Schema } from "effect";\nexport const UserStruct = Schema.Struct({ name: Schema.String });`,
+    line: 2,
+    refusal: SCHEMA_NAME,
+  },
+  // What TypeScript's noUnusedLocals and noUnusedParameters find, which the audit leaves to the lint.
+  { form: "unused-local", code: "export function a() {\n  const b = 1;\n}", line: 2, refusal: "@typescript-eslint/no-unused-vars" },
+  { form: "unused-last-parameter", code: "export const a = (label: string) => 1;", line: 1, refusal: "@typescript-eslint/no-unused-vars" },
+  {
+    form: "unused-earlier-parameter",
+    code: "export const a = (value: number, index: number) => index;",
+    line: 1,
+    refusal: "@typescript-eslint/no-unused-vars",
+  },
+  // Bun's default finds an unused #private member only: see the clean package for an unused `private` one.
+  { form: "unused-hash-private-member", code: "export class A {\n  #hits = 0;\n}", line: 2, refusal: "no-unused-private-class-members" },
+  { form: "unused-type-parameter", code: "export function a<T>(label: string) {\n  return label;\n}", line: 1, refusal: "@typescript-eslint/no-unused-vars" },
   { form: "a-default-rule", code: "debugger;\nexport const a = 1;", line: 1, refusal: "no-debugger" },
   { form: "a-default-rule-that-warns", code: "let a = 1;\nexport const b = a;", line: 1, refusal: "prefer-const" },
 ];
@@ -667,6 +768,535 @@ testBuilt(
   AUDIT_TIMEOUT_MS,
 );
 
+const SECOND_PACKAGE = "give this package a repository of its own, or make its code a module of this one";
+
+testBuilt(
+  "refuses a package.json git tracks below the root, naming each and what to do",
+  () => {
+    const { exitCode, output } = audit(
+      makePackage({
+        "tools/helper/package.json": `{ "name": "helper" }`,
+        "tools/helper/index.ts": "export const helper = 1;\n",
+        "src/template/nested/package.json": `{ "name": "not-a-template" }`,
+        "test/fixtures-of-old/package.json": `{ "name": "not-a-fixture" }`,
+        ".github/actions/release/tools/package.json": `{ "name": "not-an-action" }`,
+      }),
+    );
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    expect(output).toContain("✗ A repository holds one package, and only an abstract's src/template, a test fixture");
+    const refused = Arr.getSomes([...output.matchAll(/^ {2}(\S+): give this package/gm)].map((match) => Option.fromUndefinedOr(match[1])));
+    expect(refused).toEqual([
+      ".github/actions/release/tools/package.json",
+      "src/template/nested/package.json",
+      "test/fixtures-of-old/package.json",
+      "tools/helper/package.json",
+    ]);
+    expect(output).toContain(`tools/helper/package.json: ${SECOND_PACKAGE}`);
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+testBuilt.each([
+  {
+    kind: "an abstract's template and its template's own template",
+    files: { "src/template/package.json": `{ "name": "template" }`, "src/template/src/template/package.json": `{ "name": "template-of-template" }` },
+  },
+  {
+    kind: "test fixtures, in a folder named fixture or fixtures or below one",
+    files: {
+      "test/fixture/package.json": `{ "name": "fixture" }`,
+      "src/fixtures/site/package.json": `{ "name": "site" }`,
+      "design/test/fixture/packages/@acme/server/package.json": `{ "name": "@acme/server" }`,
+    },
+  },
+  {
+    kind: "a GitHub Action of the repository's own pipeline, which GitHub runs from its folder under .github/actions",
+    files: { ".github/actions/release/package.json": `{ "name": "release", "private": true }`, ".github/actions/release/action.yml": "name: Release\n" },
+  },
+])(
+  "allows $kind",
+  ({ files }) => {
+    const { exitCode, output } = audit(makePackage(files));
+    expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+    expect(output).not.toContain(SECOND_PACKAGE);
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+testBuilt(
+  "leaves alone a package.json git doesn't track, such as one a build or a test writes",
+  () => {
+    const dir = makePackage({});
+    mkdirSync(join(dir, "tools", "helper"), { recursive: true });
+    writeFileSync(join(dir, "tools", "helper", "package.json"), `{ "name": "helper" }`);
+    const { exitCode, output } = audit(dir);
+    expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+    expect(output).not.toContain(SECOND_PACKAGE);
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+const NOT_RUN_EFFECT = "Nothing runs this Effect: write yield* in front of it, or return it or assign it.";
+const NOT_RUN_GENERATOR = "Nothing runs this generator, whose steps are Effects: write yield* in front of it, or return it or assign it.";
+const NOT_RUN_STREAM = "Nothing runs this Stream: yield* one of Stream's run functions on it, such as Stream.runDrain, or return it or assign it.";
+const HANDED_BACK_EFFECT = "yield hands this Effect back without running it: write yield*, which runs it and gives its result.";
+const HANDED_BACK_GENERATOR = "yield hands this generator back without running it: write yield*, which runs it and gives its result.";
+const NEVER_SUCCEEDS = "This never succeeds, so the code after it never runs, but TypeScript doesn't know that: write return yield* instead.";
+const UNRUN_RULES: ReadonlyArray<string> = ["no-floating-effect", "yield-star", "return-yield-star"];
+
+/** Two effective-modules modules, and the tag of one as a plain Effect service. */
+const UNRUN_HEAD = `import { Context, Effect, Stream } from "effect";
+import { implementing, interfaces, type EffectGen } from "effective-modules";
+
+export interface IStore {
+  save(key: string): EffectGen<void>;
+}
+export interface IJobs {
+  run(input: { readonly count: number }): EffectGen<number, string>;
+}
+export enum Modules {
+  store = "store",
+  jobs = "jobs",
+}
+export const modules = interfaces<Modules, { store: IStore; jobs: IJobs }>(Modules);
+export class Store extends Context.Service<Store, IStore>()("Store") {}
+export const used = [Effect.void, Stream.empty, implementing];
+`;
+const MODULE_CLASS = "export class JobsImpl extends implementing(modules.jobs).uses(modules.store) implements IJobs {";
+const MODULE_METHOD = "  *run(input: { readonly count: number }): EffectGen<number, string> {";
+const PLAIN_METHOD = "  *run(input: { readonly count: number }): Effect.fn.Return<number, string> {";
+
+/** Each mistake in Effect.gen, Effect.fn, an effective-modules method and a plain class's method, found at `line` of `code`. */
+const UNRUN: ReadonlyArray<{
+  readonly form: string;
+  readonly code: string;
+  readonly line: number;
+  readonly column: number;
+  readonly rule: string;
+  readonly refusal: string;
+}> = [
+  {
+    form: "effect-in-gen",
+    code: `export const a = Effect.gen(function* () {\n  Effect.log("never runs");\n});`,
+    line: 2,
+    column: 3,
+    rule: "no-floating-effect",
+    refusal: NOT_RUN_EFFECT,
+  },
+  {
+    form: "generator-in-gen",
+    code: `export const a = Effect.gen(function* () {\n  const store = yield* modules.store;\n  store.save("never saved");\n});`,
+    line: 3,
+    column: 3,
+    rule: "no-floating-effect",
+    refusal: NOT_RUN_GENERATOR,
+  },
+  {
+    form: "effect-in-fn",
+    code: `export const a = Effect.fn(function* () {\n  Effect.log("never runs");\n});`,
+    line: 2,
+    column: 3,
+    rule: "no-floating-effect",
+    refusal: NOT_RUN_EFFECT,
+  },
+  {
+    form: "generator-in-module-method",
+    code: `${MODULE_CLASS}\n${MODULE_METHOD}\n    this.dependencies.store.save("never saved");\n    return input.count;\n  }\n}`,
+    line: 3,
+    column: 5,
+    rule: "no-floating-effect",
+    refusal: NOT_RUN_GENERATOR,
+  },
+  {
+    form: "effect-in-module-method",
+    code: `${MODULE_CLASS}\n${MODULE_METHOD}\n    Effect.log("never runs");\n    return input.count;\n  }\n}`,
+    line: 3,
+    column: 5,
+    rule: "no-floating-effect",
+    refusal: NOT_RUN_EFFECT,
+  },
+  {
+    form: "generator-in-plain-method",
+    code: `export class JobsLive implements IJobs {\n  constructor(private readonly store: IStore) {}\n${PLAIN_METHOD}\n    this.store.save("never saved");\n    return input.count;\n  }\n}`,
+    line: 4,
+    column: 5,
+    rule: "no-floating-effect",
+    refusal: NOT_RUN_GENERATOR,
+  },
+  {
+    form: "stream",
+    code: `export const a = Effect.gen(function* () {\n  Stream.make(1, 2);\n});`,
+    line: 2,
+    column: 3,
+    rule: "no-floating-effect",
+    refusal: NOT_RUN_STREAM,
+  },
+  { form: "top-level", code: `Effect.log("never runs");`, line: 1, column: 1, rule: "no-floating-effect", refusal: NOT_RUN_EFFECT },
+  {
+    form: "bare-yield-in-gen",
+    code: "export const a = Effect.gen(function* () {\n  const value = yield Effect.succeed(1);\n  return value;\n});",
+    line: 2,
+    column: 17,
+    rule: "yield-star",
+    refusal: HANDED_BACK_EFFECT,
+  },
+  {
+    form: "bare-yield-in-fn",
+    code: "export const a = Effect.fn(function* () {\n  const value = yield Effect.succeed(1);\n  return value;\n});",
+    line: 2,
+    column: 17,
+    rule: "yield-star",
+    refusal: HANDED_BACK_EFFECT,
+  },
+  {
+    form: "bare-yield-in-module-method",
+    code: `${MODULE_CLASS}\n${MODULE_METHOD}\n    yield this.dependencies.store.save("saved");\n    return input.count;\n  }\n}`,
+    line: 3,
+    column: 5,
+    rule: "yield-star",
+    refusal: HANDED_BACK_GENERATOR,
+  },
+  {
+    form: "bare-yield-in-plain-method",
+    code: `export class JobsLive implements IJobs {\n${PLAIN_METHOD}\n    yield Effect.log("handed back");\n    return input.count;\n  }\n}`,
+    line: 3,
+    column: 5,
+    rule: "yield-star",
+    refusal: HANDED_BACK_EFFECT,
+  },
+  {
+    form: "failure-ends-branch-in-gen",
+    code: `export const a = (input: { readonly count: number }) =>\n  Effect.gen(function* () {\n    if (input.count < 0) {\n      yield* Effect.fail("negative");\n    }\n    return input.count;\n  });`,
+    line: 4,
+    column: 7,
+    rule: "return-yield-star",
+    refusal: NEVER_SUCCEEDS,
+  },
+  {
+    form: "failure-followed-in-fn",
+    code: `export const a = Effect.fn(function* () {\n  yield* Effect.fail("always");\n  yield* Effect.log("never runs");\n});`,
+    line: 2,
+    column: 3,
+    rule: "return-yield-star",
+    refusal: NEVER_SUCCEEDS,
+  },
+  {
+    form: "failure-ends-branch-in-module-method",
+    code: `${MODULE_CLASS}\n${MODULE_METHOD}\n    if (input.count < 0) {\n      yield* Effect.fail("negative");\n    }\n    return input.count;\n  }\n}`,
+    line: 4,
+    column: 7,
+    rule: "return-yield-star",
+    refusal: NEVER_SUCCEEDS,
+  },
+  {
+    form: "failing-generator-in-plain-method",
+    code: `export class JobsLive implements IJobs {\n${PLAIN_METHOD}\n    if (input.count < 0) {\n      yield* this.refuse("negative");\n    }\n    return input.count;\n  }\n  *refuse(reason: string): Effect.fn.Return<never, string> {\n    return yield* Effect.fail(reason);\n  }\n}`,
+    line: 4,
+    column: 7,
+    rule: "return-yield-star",
+    refusal: NEVER_SUCCEEDS,
+  },
+  {
+    form: "failure-in-loop",
+    code: "export const a = (names: ReadonlyArray<string>) =>\n  Effect.gen(function* () {\n    for (const name of names) {\n      yield* Effect.fail(name);\n    }\n  });",
+    line: 4,
+    column: 7,
+    rule: "return-yield-star",
+    refusal: NEVER_SUCCEEDS,
+  },
+];
+
+let maybeUnrunOutput = Option.none<string>();
+testBuilt(
+  "fails a package on every Effect nothing runs, in Effect.gen, Effect.fn, effective-modules methods and plain class methods alike",
+  () => {
+    const { exitCode, output } = audit(makePackage(Object.fromEntries(UNRUN.map(({ form, code }) => [`src/${form}.ts`, `${UNRUN_HEAD}${code}\n`]))));
+    maybeUnrunOutput = Option.some(output);
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    expect(output).toContain("✗ type-aware rules failed");
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+/** The line that says what a finding is and names its rule. */
+const headline = (finding: string): string => Option.getOrElse(Arr.head(finding.split("\n")), () => "");
+
+testBuilt.each([...UNRUN])("reports $form once, with $rule and what to write instead", ({ form, line, column, rule, refusal }) => {
+  const found = Option.getOrThrow(maybeUnrunOutput)
+    .split(/\n(?=error: )/)
+    .filter((finding) => finding.includes(`at src/${form}.ts:`) && UNRUN_RULES.some((each) => headline(finding).endsWith(`  ${each}`)))
+    .map((finding) => finding.replace(/^error: ([^\n]*)\n +at [^:]*:(\d+):(\d+)[^]*$/, "$2:$3 $1"));
+  expect(found).toEqual([`${UNRUN_HEAD.split("\n").length - 1 + line}:${column} ${refusal}  ${rule}`]);
+});
+
+/**
+ * Effects and generators that are run, forked, returned, assigned and yielded later or handed to Effect.gen, a yield* whose
+ * value is unused, failures that end their function, an iterator dropped and read, a fiber a statement starts, and tests.
+ */
+const UNRUN_KEPT = `${MODULE_CLASS}
+${MODULE_METHOD}
+    yield* this.dependencies.store.save("saved");
+    if (input.count < 0) {
+      return yield* Effect.fail("negative");
+    }
+    return input.count;
+  }
+}
+export class JobsLive implements IJobs {
+  constructor(private readonly store: IStore) {}
+${PLAIN_METHOD}
+    yield* this.store.save("saved");
+    return input.count;
+  }
+}
+export const forked = Effect.gen(function* () {
+  yield* Effect.forkScoped(Effect.log("in the background"));
+  const fiber = yield* Effect.forkScoped(Effect.log("kept"));
+  yield* Effect.succeed(1);
+  const later = Effect.log("run below");
+  yield* later;
+  return fiber;
+});
+function* greet() {
+  return yield* Effect.succeed("hello");
+}
+export const greeted = Effect.gen(() => greet());
+export const returned = () => Effect.log("returned");
+export const last = Effect.gen(function* () {
+  yield* Effect.log("first");
+  yield* Effect.fail("last");
+});
+export const lastBranch = (flag: boolean) =>
+  Effect.gen(function* () {
+    if (flag) {
+      yield* Effect.fail("flagged");
+    }
+  });
+export const drained = Effect.gen(function* () {
+  yield* Stream.runDrain(Stream.make(1, 2));
+});
+function* numbers() {
+  yield 1;
+  yield 2;
+}
+export const counted = () => {
+  numbers();
+  return [...numbers()];
+};
+export const started = () => {
+  Effect.runFork(Effect.log("started"));
+};
+`;
+const UNRUN_KEPT_TEST = `import { expect, test } from "bun:test";
+import { Effect } from "effect";
+
+test("runs an Effect", async () => {
+  expect(await Effect.runPromise(Effect.succeed(1))).toBe(1);
+});
+
+test("runs a generator", async () => {
+  function* doubled(input: { readonly count: number }) {
+    return yield* Effect.succeed(input.count * 2);
+  }
+  expect(await Effect.runPromise(Effect.gen(() => doubled({ count: 2 })))).toBe(4);
+});
+`;
+
+testBuilt(
+  "reports no Effect that is run, forked, returned or handed to Effect.gen, no iterator, and no failure that ends its function",
+  () => {
+    const { exitCode, output } = audit(makePackage({ "src/kept.ts": `${UNRUN_HEAD}${UNRUN_KEPT}`, "src/kept.test.ts": UNRUN_KEPT_TEST }));
+    expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
+    expect(output).toContain("0 problem(s) in 4 files");
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+const OPTION_WORD_CASES = `import { Effect, Option } from "effect";
+declare const maybeName: Option.Option<string>;
+export const repoAccessOption = maybeName;
+export const maybeRepoOption = maybeName;
+export function getRepoAccessOption() {
+  return maybeName;
+}
+export const findUserOption = (id: string) => Option.some(id);
+export interface Repos {
+  readonly count: number;
+  loadRepoOption(id: string): Effect.Effect<Option.Option<string>>;
+}
+export class Store {
+  *readLabelOption(): Generator<never, Option.Option<string>> {
+    return maybeName;
+  }
+  fetchOption(): Promise<Option.Option<string>> {
+    return Promise.resolve(maybeName);
+  }
+}
+export const option = Option.some(1);
+export interface MenuOption {
+  readonly label: string;
+}
+declare const choices: ReadonlyArray<MenuOption>;
+export const firstOption = Option.fromUndefinedOr(choices[0]);
+`;
+/**
+ * Options of other kinds, an Option of one whose own name says option, words that only start like it, properties, and names of
+ * what neither holds nor returns an Option.
+ */
+const OPTION_WORD_KEPT = `import { Option } from "effect";
+export interface CliOption {
+  readonly name: string;
+}
+export const cliOption: CliOption = { name: "a" };
+export const menuOptions = ["a", "b"];
+export function parseOption(flag: string): CliOption {
+  return { name: flag };
+}
+export const readOptions = () => [Option.some("a")];
+export const maybeOptional = Option.some(1);
+export class Parser {
+  getOption(name: string): string {
+    return name;
+  }
+}
+export const settings = { pickOption: () => Option.some(1) };
+export interface MenuOption {
+  readonly label: string;
+}
+declare const choices: ReadonlyArray<MenuOption>;
+export const maybeSelectedOption = Option.fromUndefinedOr(choices[0]);
+export const matchMenuOption = (label: string) => Option.fromUndefinedOr(choices.find((choice) => choice.label === label));
+`;
+
+testBuilt(
+  "reports the word Option in the name of what holds or returns an Option, with the better name, and no option of another kind",
+  () => {
+    const { exitCode, output } = audit(makePackage({ "src/named.ts": OPTION_WORD_CASES, "src/other.ts": OPTION_WORD_KEPT }));
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    const found = [...output.matchAll(/^error: (This (?:holds|returns) an Option: .*)\n +at (.*)$/gm)].map(([finding]) => finding.replace(/\n +at /, " "));
+    const holds = "This holds an Option: start its name with maybe, without the word Option";
+    const returns = "This returns an Option: name it for what it returns, without the word Option";
+    const expected = [
+      { place: "3:14", message: `${holds}, as in maybeRepoAccess.` },
+      { place: "4:14", message: `${holds}, as in maybeRepo.` },
+      { place: "5:17", message: `${returns}, as in getRepoAccess.` },
+      { place: "8:14", message: `${returns}, as in findUser.` },
+      { place: "11:3", message: `${returns}, as in loadRepo.` },
+      { place: "14:4", message: `${returns}, as in readLabel.` },
+      // What is left, fetch, names no thing to suggest.
+      { place: "17:3", message: `${returns}.` },
+      { place: "21:14", message: `${holds}.` },
+      // The word is MenuOption's, so it stays.
+      { place: "26:14", message: "This holds an Option: start its name with maybe, as in maybeFirstOption." },
+    ];
+    expect(found).toEqual(expected.map(({ place, message }) => `error: ${message}  maybe-prefix src/named.ts:${place}`));
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+/** An option type of another module, a Schema's, whose alias TypeScript doesn't keep: `Option<ConnectOption>` reads as `Option<{ readonly id: string }>`. */
+const OPTION_TYPE_MODULES = {
+  "src/options.ts": `import { Schema } from "effect";\n\nexport const ConnectOption = Schema.Struct({ id: Schema.String });\nexport type ConnectOption = typeof ConnectOption.Type;\n`,
+  "src/reexport.ts": `export { ConnectOption } from "./options";\n`,
+  // Imported directly, as the value and the type have the one name.
+  "src/direct.ts": `import { Array as Arr, type Option } from "effect";
+import { ConnectOption } from "./options";
+
+export const matchConnectOption = (options: ReadonlyArray<ConnectOption>, id: string): Option.Option<ConnectOption> =>
+  Arr.findFirst(options, (option) => option.id === id);
+export const maybeMatchedOption = matchConnectOption([], "a");
+`,
+  // A module that reads an option through a function of another, and names no option type itself.
+  "src/caller.ts": `import { matchConnectOption } from "./direct";\n\nexport const maybeCalledOption = matchConnectOption([], "b");\n`,
+  "src/type-only.ts": `import { Array as Arr } from "effect";
+import type { ConnectOption } from "./options";
+
+declare const items: ReadonlyArray<ConnectOption>;
+export const maybeFirstOption = Arr.head(items);
+`,
+  "src/reexported.ts": `import { Option } from "effect";
+import type { ConnectOption } from "./reexport";
+
+export const maybeSelectedOption = Option.none<ConnectOption>();
+`,
+  // The same forms with a type that isn't an option: the word is Effect's Option, and goes.
+  "src/repos.ts": `import { Schema } from "effect";\n\nexport const Repo = Schema.Struct({ name: Schema.String });\nexport type Repo = typeof Repo.Type;\n`,
+  "src/control.ts": `import { Array as Arr } from "effect";
+import type { Repo } from "./repos";
+
+declare const repos: ReadonlyArray<Repo>;
+export const maybeRepoOption = Arr.head(repos);
+`,
+};
+
+testBuilt(
+  "keeps the word Option for an Option of an option type of another module, imported directly, as a type or through a re-export",
+  () => {
+    const { output } = audit(makePackage(OPTION_TYPE_MODULES));
+    const found = [...output.matchAll(/^error: (This (?:holds|returns) an Option: .*)\n +at (.*)$/gm)].map(([finding]) => finding.replace(/\n +at /, " "));
+    expect(found).toEqual([
+      "error: This holds an Option: start its name with maybe, without the word Option, as in maybeRepo.  maybe-prefix src/control.ts:5:14",
+    ]);
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+/** Convex's query types, as few of them as a query needs. convex-scans.test.ts holds the whole set, with every form. */
+const CONVEX = {
+  "node_modules/convex/package.json": JSON.stringify({ name: "convex", exports: { "./server": { types: "./dist/server.d.ts" } } }),
+  // Under dist, where the rules know Convex's own declarations from.
+  "node_modules/convex/dist/server.d.ts": `export interface Query<T> {
+  take(n: number): Promise<Array<T>>;
+}
+export interface QueryInitializer<T> extends Query<T> {
+  withIndex(indexName: string): Query<T>;
+}
+export interface GenericDatabaseReader {
+  query(tableName: string): QueryInitializer<{ readonly name: string }>;
+}
+`,
+};
+const USERS = `import type { GenericDatabaseReader } from "convex/server";
+declare const db: GenericDatabaseReader;
+export const everyone = db.query("users").take(10);
+export const some = db.query("users").withIndex("by_name").take(10);
+`;
+
+testBuilt(
+  "runs the Convex query rules on a package that declares convex, and on no other",
+  () => {
+    const declaring = { "package.json": JSON.stringify({ ...MANIFEST, devDependencies: { convex: "1.52.0" } }) };
+    const refused = audit(makePackage({ ...CONVEX, ...declaring, "src/users.ts": USERS }));
+    expect(refused).toMatchObject({ exitCode: 1 });
+    expect(findingsAt(refused.output, "src/users.ts:3").join()).toContain("no-convex-full-table-scan");
+    expect(findingsAt(refused.output, "src/users.ts:4")).toEqual([]);
+    expect(refused.output).toContain("✗ Convex query rules failed: fix each finding above");
+    const other = audit(makePackage({ ...CONVEX, "src/users.ts": USERS }));
+    expect(other).toMatchObject({ exitCode: 0 });
+    expect(other.output).toContain("Nothing for the Convex query rules to check: package.json declares no convex");
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+testBuilt(
+  "refuses script code in a page the lint can't read, and passes a page that imports its code",
+  () => {
+    const refused = audit(makePackage({ "src/pages/index.astro": '---\nconst title = "Home";\n---\n<h1>{title}</h1>\n' }));
+    expect(refused).toMatchObject({ exitCode: 1 });
+    expect(refused.output).toContain(
+      "Every script the audit checks is in a file the lint reads, so it refuses:\n  src/pages/index.astro:2: script code in a page",
+    );
+    const moved = audit(
+      makePackage({
+        "src/pages/index.astro": '---\nimport { title } from "./title";\n---\n<h1>{title}</h1>\n',
+        "src/pages/title.ts": 'export const title = "Home";\n',
+      }),
+    );
+    expect(moved).toMatchObject({ exitCode: 0 });
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
 /** A fixture that is a package of its own and imports a library through another of its files. */
 const NESTED = {
   "test/fixture/package.json": `{ "name": "fixture", "dependencies": { "third-party": "1.0.0" } }`,
@@ -691,10 +1321,10 @@ testBuilt(
 
 /** A template: a package of its own whose tsconfig.json extends `extended`, with a finding that needs types and an import of what the package around it has. */
 const templateExtending = (extended: string) => ({
-  "test/template/package.json": `{ "name": "template", "dependencies": { "effect": "4.0.0", "third-party": "1.0.0" } }`,
-  "test/template/tsconfig.json": JSON.stringify({ extends: extended }),
-  "test/template/test/first.ts": "export const first = (names: ReadonlyArray<string>) => [names[0]];\n",
-  "test/template/test/helper.ts": `import { Option, pipe } from "effect";\n\nexport const length = pipe(\n  Option.some("a"),\n  Option.map((name) => name.length),\n  Option.getOrElse(() => 0),\n);\n`,
+  "test/fixture/template/package.json": `{ "name": "template", "dependencies": { "effect": "4.0.0", "third-party": "1.0.0" } }`,
+  "test/fixture/template/tsconfig.json": JSON.stringify({ extends: extended }),
+  "test/fixture/template/test/first.ts": "export const first = (names: ReadonlyArray<string>) => [names[0]];\n",
+  "test/fixture/template/test/helper.ts": `import { Option, pipe } from "effect";\n\nexport const length = pipe(\n  Option.some("a"),\n  Option.map((name) => name.length),\n  Option.getOrElse(() => 0),\n);\n`,
 });
 /** The config a package publishes for others to extend, as an install of it would leave it. */
 const INSTALLED_CONFIG = {
@@ -711,8 +1341,8 @@ testBuilt.each([
     way: "through one beside it",
     files: {
       ...templateExtending("./base"),
-      "test/template/base.json": JSON.stringify({ extends: ["./more.json", FROM_PACKAGE] }),
-      "test/template/more.json": "{}",
+      "test/fixture/template/base.json": JSON.stringify({ extends: ["./more.json", FROM_PACKAGE] }),
+      "test/fixture/template/more.json": "{}",
     },
   },
 ])(
@@ -720,11 +1350,11 @@ testBuilt.each([
   ({ files }) => {
     const { exitCode, output } = audit(makePackage(files));
     expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
-    expect(output).toContain(`${LEFT_OUT} 2 of the 2 files in test/template: their tsconfig.json extends what isn't there (third-party)\n`);
-    expect(output).toContain("2 TypeScript file(s) can't be type-checked, as the dependencies of test/template aren't installed");
-    const refused = audit(makePackage({ ...files, "test/template/bad.ts": "export const a = null\n" }));
+    expect(output).toContain(`${LEFT_OUT} 2 of the 2 files in test/fixture/template: their tsconfig.json extends what isn't there (third-party)\n`);
+    expect(output).toContain("2 TypeScript file(s) can't be type-checked, as the dependencies of test/fixture/template aren't installed");
+    const refused = audit(makePackage({ ...files, "test/fixture/template/bad.ts": "export const a = null\n" }));
     expect(refused).toMatchObject({ exitCode: 1 });
-    expect(refused.output).toContain("at test/template/bad.ts:1:18");
+    expect(refused.output).toContain("at test/fixture/template/bad.ts:1:18");
     expect(refused.output).toContain("✗ bun fmt failed");
   },
   AUDIT_TIMEOUT_MS,
@@ -733,11 +1363,11 @@ testBuilt.each([
 testBuilt(
   "says both reasons for a template that imports what isn't there and extends it",
   () => {
-    const { exitCode, output } = audit(makePackage({ ...templateExtending(FROM_PACKAGE), "test/template/src/index.ts": `import "third-party";\n` }));
+    const { exitCode, output } = audit(makePackage({ ...templateExtending(FROM_PACKAGE), "test/fixture/template/src/index.ts": `import "third-party";\n` }));
     expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
-    expect(output).toContain(`${LEFT_OUT} 1 of the 3 files in test/template: they import what isn't there (third-party)\n`);
-    expect(output).toContain(`${LEFT_OUT} 2 of the 3 files in test/template: their tsconfig.json extends what isn't there (third-party)\n`);
-    expect(output).toContain("3 TypeScript file(s) can't be type-checked, as the dependencies of test/template aren't installed");
+    expect(output).toContain(`${LEFT_OUT} 1 of the 3 files in test/fixture/template: they import what isn't there (third-party)\n`);
+    expect(output).toContain(`${LEFT_OUT} 2 of the 3 files in test/fixture/template: their tsconfig.json extends what isn't there (third-party)\n`);
+    expect(output).toContain("3 TypeScript file(s) can't be type-checked, as the dependencies of test/fixture/template aren't installed");
   },
   AUDIT_TIMEOUT_MS,
 );
@@ -748,13 +1378,13 @@ testBuilt(
     const { exitCode, output } = audit(makePackage({ ...templateExtending(FROM_PACKAGE), ...INSTALLED_CONFIG }));
     expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
     expect(output).not.toContain(LEFT_OUT);
-    expect(findingsAt(output, "test/template/test/first.ts:1").join()).toContain(FROM_UNDEFINED);
+    expect(findingsAt(output, "test/fixture/template/test/first.ts:1").join()).toContain(FROM_UNDEFINED);
   },
   AUDIT_TIMEOUT_MS,
 );
 
 testBuilt.each([
-  { mistake: "a path that isn't there", files: templateExtending("./gone.json"), says: "/test/template/gone.json'" },
+  { mistake: "a path that isn't there", files: templateExtending("./gone.json"), says: "/test/fixture/template/gone.json'" },
   {
     mistake: "a package its package.json doesn't declare",
     files: templateExtending("undeclared/tsconfig.json"),
@@ -952,15 +1582,18 @@ testBuilt(
   "leaves plain JavaScript without a tsconfig.json out of the rules that need types, says so, and checks TypeScript beside it",
   () => {
     const page = 'document.title = "Home";\nexport const twice = (value) => value.count * 2;\n';
+    // It imports nothing: page.js sets document.title, which no test runner has.
+    const JS_TEST = 'import { expect, test } from "bun:test";\n\ntest("adds", () => {\n  expect(1 + 1).toBe(2);\n});\n';
     const without = (files: Readonly<Record<string, string>>) => {
-      const dir = makePackage({ "src/page.js": page, ...files });
+      // A package with code has a test, here one in JavaScript too.
+      const dir = makePackage({ "src/page.js": page, "src/page.test.js": JS_TEST, ...files });
       for (const file of ["tsconfig.json", "src/greeting.ts", "src/greeting.test.ts"]) unlinkSync(join(dir, file));
       expect(run({ cmd: ["git", "add", "--all"], cwd: dir })).toMatchObject({ exitCode: 0 });
       return audit(dir);
     };
     const plain = without({});
     expect(plain).toMatchObject({ exitCode: 0 });
-    expect(plain.output).toContain(`${LEFT_OUT} 1 JavaScript file(s): no tsconfig.json says what types they can use`);
+    expect(plain.output).toContain(`${LEFT_OUT} 2 JavaScript file(s): no tsconfig.json says what types they can use`);
     expect(without({ "src/page.js": `${page}export const a = null;\n` }).output).toContain(NULL);
 
     const beside = without({ "src/parsed.ts": 'export const parsed: string = JSON.parse("1");\n' });

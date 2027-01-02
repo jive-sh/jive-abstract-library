@@ -8,10 +8,12 @@ import { readManifestFile } from "../../common/manifest-file";
 import { runEvery } from "../../common/run-every";
 import { withCiStepTiming } from "../../public/ci-step-timing";
 import { libraryModules, type LibraryModules } from "../index";
-import { LINT_CHECKS, SOURCE_CHECKS, type SourceCheck } from "./checks";
+import { LINT_CHECKS, SOURCE_CHECKS, type SourceCheck, rememberTypedProblems } from "./checks";
 import type { ISourceChecks, LintInput } from "./interface";
 import { ESLINT_FILES, isSettingsFile, settingsInBunfig, settingsInPackageJson } from "./package-settings";
+import { findPageScripts, refusePageScripts } from "./page-scripts";
 import type { PackageFiles } from "./package-files";
+import { findSecondPackages } from "./nested-packages";
 import { ensureLintingBun, lintCommand, listedPaths, runBunTool, shippedSettingsPath, type BunToolInput } from "./shipped-bun";
 import { findUntypedFiles } from "./untyped-files";
 
@@ -25,11 +27,21 @@ const refuse = (refusals: ReadonlyArray<string>): Effect.Effect<void, string> =>
     ? Effect.void
     : Effect.fail(`Every package is linted and formatted with ${PACKAGE_NAME}'s settings alone, so the audit refuses:\n  ${refusals.join("\n  ")}`);
 
+const refuseSecondPackages = (manifests: ReadonlyArray<string>): Effect.Effect<void, string> =>
+  manifests.length === 0
+    ? Effect.void
+    : Effect.fail(
+        "A repository holds one package, and only an abstract's src/template, a test fixture (in a folder named fixture or fixtures) or a GitHub Action in .github/actions may be another, so the audit refuses:" +
+          manifests.map((manifest) => `\n  ${manifest}: give this package a repository of its own, or make its code a module of this one`).join(""),
+      );
+
 /** What one command checks: which checks, on which paths (every file, when there is none), and whether `bun lint` fixes. */
 interface Asked extends LintInput {
   readonly checks: ReadonlyArray<SourceCheck>;
   /** What to say after a failure of a check that lints. */
   readonly afterLintFailure: string;
+  /** Whether to refuse a second package in the repository, which the audit does and linting while you work doesn't. */
+  readonly refusesSecondPackages: boolean;
 }
 
 export class SourceChecksImpl
@@ -38,11 +50,11 @@ export class SourceChecksImpl
 {
   *checkSource(): EffectGen<void, string> {
     const afterLintFailure = `\n    Lint again, without the rest of the audit: ${yield* this.provided(lintCommand())}`;
-    yield* this.check({ checks: SOURCE_CHECKS, paths: [], fix: false, afterLintFailure });
+    yield* this.check({ checks: SOURCE_CHECKS, paths: [], fix: false, afterLintFailure, refusesSecondPackages: true });
   }
 
   *lintSource(input: LintInput): EffectGen<void, string> {
-    yield* this.check({ ...input, checks: LINT_CHECKS, afterLintFailure: "" });
+    yield* this.check({ ...input, checks: LINT_CHECKS, afterLintFailure: "", refusesSecondPackages: false });
   }
 
   private *check(asked: Asked): EffectGen<void, string> {
@@ -54,9 +66,12 @@ export class SourceChecksImpl
 
     const rootDir = yield* this.dependencies.OSPlatform.getCurrentDirectory();
     const trackedFiles = yield* this.dependencies.Git.listTrackedFiles();
+    const secondPackages = Effect.flatMap(this.provided(findSecondPackages({ rootDir, trackedFiles })), refuseSecondPackages);
     // The settings come first: `bun lint` can read them and fail on them, and what it then says makes sense only after this.
     yield* runEvery([
       Effect.flatMap(this.provided(this.findOwnSettings({ rootDir, settingsPath, trackedFiles })), refuse),
+      Effect.flatMap(this.provided(findPageScripts({ rootDir, trackedFiles })), refusePageScripts),
+      ...(asked.refusesSecondPackages ? [secondPackages] : []),
       this.provided(this.checkFiles({ ...asked, rootDir, settingsPath, trackedFiles })),
     ]);
   }
@@ -84,12 +99,13 @@ export class SourceChecksImpl
     const leftOut = (yield* this.provided(findUntypedFiles({ rootDir, files: everyFile }))).filter((each) => each.files.some((file) => files.includes(file)));
     for (const { description } of leftOut) yield* Effect.log(`The rules that need types leave out ${description}`);
     const untyped = Arr.dedupe(leftOut.flatMap((each) => each.files)).filter((file) => files.includes(file));
+    const typedProblems = yield* rememberTypedProblems({ rootDir, files, untyped });
     const checks = input.checks.map((check) =>
       withCiStepTiming(
         check.timingStep,
         pipe(
           Effect.log(`Running ${check.name}`),
-          Effect.andThen(this.provided(check.run({ rootDir, files, untyped, partial, fix }))),
+          Effect.andThen(this.provided(check.run({ rootDir, files, untyped, partial, fix, typedProblems }))),
           Effect.mapError((reason) => `${check.name} failed: ${reason}${LINT_CHECKS.includes(check) ? input.afterLintFailure : ""}`),
         ),
       ),

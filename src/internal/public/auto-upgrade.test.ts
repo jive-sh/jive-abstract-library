@@ -444,14 +444,11 @@ async function runAutoUpgrade(install: FakeInstall, done: () => boolean): Promis
     },
   );
   const printed = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
-  let maybeExitCode = Option.none<number>();
-  child.exited.then((code) => {
-    maybeExitCode = Option.some(code);
-  });
-  for (let waited = 0; waited < 20_000 && Option.isNone(maybeExitCode) && !done(); waited += 100) await Bun.sleep(100);
+  const readExitCode = () => Option.fromNullOr(child.exitCode);
+  for (let waited = 0; waited < 20_000 && Option.isNone(readExitCode()) && !done(); waited += 100) await Bun.sleep(100);
   await Bun.sleep(300);
   // Before the kill below, which gives a process that is still running an exit code too.
-  const maybeOwnExitCode = maybeExitCode;
+  const maybeOwnExitCode = readExitCode();
   child.kill();
   return { output: (await printed).join(""), maybeExitCode: maybeOwnExitCode };
 }

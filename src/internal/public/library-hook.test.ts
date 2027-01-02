@@ -34,7 +34,9 @@ import { BunRuntime } from "@effect/platform-bun";
 import { makeCicdCommandFactory, runLibraryHook } from ${JSON.stringify(join(import.meta.dir, "../../index.ts"))};
 const { makeCicdCommand } = makeCicdCommandFactory(Layer.empty);
 const audit = makeCicdCommand("audit", "the library's audit", function* () { yield* runLibraryHook("audit"); });
-BunRuntime.runMain(Effect.gen(() => audit.run({ flags: {}, args: [] })));`,
+const build = makeCicdCommand("build", "the library's build", function* () { yield* runLibraryHook("build"); });
+const command = process.argv[2] === "build" ? build : audit;
+BunRuntime.runMain(Effect.gen(() => command.run({ flags: {}, args: [] })));`,
 );
 for (const abstract of [HOISTED, ISOLATED, `none/${ABSTRACT}`]) {
   const { success, logs } = await Bun.build({
@@ -71,9 +73,9 @@ write("isolated/packages/docs/package.json", "{}");
 mkdirSync(join(scratch, "isolated/packages/docs/node_modules"));
 symlinkSync(join(scratch, ISOLATED), join(scratch, "isolated/packages/docs", ABSTRACT));
 
-async function runAbstractsAudit(input: { readonly packageDir: string; readonly hookExitCode: number }) {
+async function runAbstractsHook(input: { readonly hook: "audit" | "build"; readonly packageDir: string; readonly hookExitCode: number }) {
   const cwd = join(scratch, input.packageDir);
-  const child = Bun.spawn([process.execPath, join(ABSTRACT, "dist/program.js")], {
+  const child = Bun.spawn([process.execPath, join(ABSTRACT, "dist/program.js"), input.hook], {
     cwd,
     // PATH holds only the system's commands: the library is not on it.
     env: { ...currentEnvironment(), PATH: "/usr/bin:/bin", LIBRARY_HOOK_TEST: "this environment", HOOK_EXIT_CODE: String(input.hookExitCode) },
@@ -90,7 +92,7 @@ test.each([
 ])(
   "runs the hook of the library the abstract depends on in a $install install, here, with this environment and only the hook's output on stdout",
   async ({ packageDir, library, command }) => {
-    const { cwd, stdout, stderr, exitCode } = await runAbstractsAudit({ packageDir, hookExitCode: 0 });
+    const { cwd, stdout, stderr, exitCode } = await runAbstractsHook({ hook: "audit", packageDir, hookExitCode: 0 });
     expect({ exitCode, stderr }).toMatchObject({ exitCode: 0 });
     expect(stdout).toBe("answer to cicd audit\n");
     expect(stderr).toContain(`Running jive-abstract-library's audit hook: ${join(scratch, library, command)} cicd audit`);
@@ -98,14 +100,21 @@ test.each([
   },
 );
 
+test("tells the library's build, as its audit, that it runs for another abstract", async () => {
+  const { cwd, stdout, stderr, exitCode } = await runAbstractsHook({ hook: "build", packageDir: "hoisted", hookExitCode: 0 });
+  expect({ exitCode, stderr }).toMatchObject({ exitCode: 0 });
+  expect(stdout).toBe("answer to cicd build\n");
+  expect(stderr).toContain(`log in ${cwd} with this environment delegated=1`);
+});
+
 test("fails the calling hook when the library's hook fails", async () => {
-  const { stderr, exitCode } = await runAbstractsAudit({ packageDir: "hoisted", hookExitCode: 3 });
+  const { stderr, exitCode } = await runAbstractsHook({ hook: "audit", packageDir: "hoisted", hookExitCode: 3 });
   expect(exitCode).toBe(1);
   expect(stderr).toContain("✗ jive-library cicd audit exited 3");
 });
 
 test("fails, saying where it looked and what the abstract must do, when the library is not installed", async () => {
-  const { cwd, stdout, stderr, exitCode } = await runAbstractsAudit({ packageDir: "none", hookExitCode: 0 });
+  const { cwd, stdout, stderr, exitCode } = await runAbstractsHook({ hook: "audit", packageDir: "none", hookExitCode: 0 });
   expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 1 });
   expect(stderr).toContain(`✗ jive-abstract-library is not installed for ${join(cwd, ABSTRACT, "dist")} or ${cwd}, so its audit hook can't run`);
   expect(stderr).toContain(`must have it in its "dependencies"`);

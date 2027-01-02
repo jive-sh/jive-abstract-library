@@ -79,6 +79,7 @@ abstract. Each line is what the audit (or the build) names, and the simplest fix
 | An extension on a relative import (`./greeting.ts`) | Drop it: `./greeting` (a `.json` import keeps its own) |
 | An unused parameter before a used one | Delete it, or start its name with `_` |
 | `no-floating-effect`, `yield-star`, `return-yield-star` | `yield*` the Effect, or `return yield*` it |
+| `no-direct-webcrypto` | Route `crypto.subtle` / `SubtleCrypto` operations through an owning crypto module (`crypto/`, `cryptography/`, `modules/*crypto*/`, or `crypto.ts`), or use `effect/crypto` for digests |
 | `maybe-prefix`: the word Option | Name the value for what it holds, as `maybeRepo` for `repoOption`; a function for what it returns |
 | `no-convex-full-table-scan`, `no-convex-unbounded-read` | Query through `.withIndex(...)`, and read with `.take(n)`, `.paginate(...)`, `.first()` or `.unique()` |
 
@@ -439,16 +440,17 @@ Including a folder in the package's `tsconfig.json` still helps an editor, and s
 
 After the type check and the tests, the audit runs [`bun lint`](https://bun.com/docs/lint) and
 [`bun fmt`](https://bun.com/docs/format), Bun's own linter and formatter, with the settings in this package's
-[`bunfig.toml`](bunfig.toml), and between them six rules of its own that need types: `no-inferred-nullish`,
-`no-nullable-object` and `maybe-prefix` for values that can be absent, and `no-floating-effect`, `yield-star` and
-`return-yield-star` for Effects that never run. A package that declares `convex` gets two more, for its Convex queries
+[`bunfig.toml`](bunfig.toml), and between them seven rules of its own that need types: `no-inferred-nullish`,
+`no-nullable-object` and `maybe-prefix` for values that can be absent, `no-floating-effect`, `yield-star` and
+`return-yield-star` for Effects that never run, and `no-direct-webcrypto` for direct WebCrypto usage outside an owning
+cryptography module. A package that declares `convex` gets two more, for its Convex queries
 (below).
 
 **A package turns this on by running the audit**, with no setting to add: its `jive:cicd:audit` script is
 `jive-library cicd audit`, as [above](#a-package-built-with-it), and the lint comes with the version of
 `jive-abstract-library` it installs. A package of another abstract gets it when that abstract's audit runs
 [`runLibraryHook("audit")`](#for-abstracts-extending-this-one). Both tools run via `bun` on `PATH` (Bun 1.5.0 or later),
-and the six rules on the TypeScript 7.1 this package installs, so a package's own version of TypeScript doesn't matter.
+and the seven rules on the TypeScript 7.1 this package installs, so a package's own version of TypeScript doesn't matter.
 A new version of `jive-abstract-library` can bring new rules.
 
 **`null` and `undefined` are banned**, in every written form. A value that may be absent is an Effect
@@ -535,6 +537,17 @@ A generator whose steps are other values, such as an iterator, is never reported
 (`yield* Effect.forkScoped(job);`), nor a fiber or a promise that a statement starts (`Effect.runFork(program);`). The
 rules go by the types, so an Effect under another name is found, and a function that only happens to be named like one is
 not.
+
+**Cryptography routes through an owning module, not direct WebCrypto.** `no-direct-webcrypto` refuses direct
+`SubtleCrypto` usage (`crypto.subtle`, `globalThis.crypto.subtle`, `node:crypto` `webcrypto.subtle`, destructured or
+aliased `SubtleCrypto` values, and `SubtleCrypto` type references) in feature and endpoint code, so callers ask an
+owning cryptography module for domain operations such as sign, verify, seal, or digest (or use `effect/crypto` for
+digests). It goes by the types, so unrelated `.subtle` properties, locally shadowed `SubtleCrypto` interfaces,
+`crypto.randomUUID()`, and `crypto.getRandomValues()` are never reported. Files inside an owning cryptography module
+boundary — a `crypto/` or `cryptography/` folder at any depth (such as `src/internal/modules/crypto/impl.ts` or
+`src/crypto/sealing.ts`), a `modules/*crypto*/` folder (such as `src/internal/modules/web-crypto/impl.ts`), or a
+dedicated `crypto.ts` / `cryptography.ts` file (such as `app/keys/crypto.ts`) — and test files or test-only folders
+(`*.test.*`, `*.spec.*`, `*.test-d.*`, `test/`, `e2e/`) are exempt.
 
 **Code is written the Effect way**, and these rules refuse the other ways:
 
@@ -646,7 +659,7 @@ prints no patch.
 **What is checked** is every JavaScript and TypeScript file a person writes, in any folder: source, tests, scripts,
 templates and fixtures. Files a tool writes are left out in one of two ways: the package's `.gitignore` lists them, as
 it does `dist` or a fixture's built site, or `bunfig.toml` here names them, as it does the files Convex generates.
-The six type-aware rules check each TypeScript file with the options of the nearest `tsconfig.json`, whether or not its
+The seven type-aware rules check each TypeScript file with the options of the nearest `tsconfig.json`, whether or not its
 `include` lists the file, and always with `strictNullChecks` and `noUncheckedIndexedAccess` on.
 
 **Script code lives in files the lint reads.** A page file git tracks (`.astro`, `.vue`, `.svelte`, `.mdx`, `.html` or
@@ -692,11 +705,11 @@ those rules. The other is a package whose dependencies have no types until it tu
 node_modules/jive-abstract-library/bin/jive-library lint
 ```
 
-It runs `bun lint`, the six type-aware rules and, for a package that declares `convex`, the Convex query rules, with the audit's
+It runs `bun lint`, the seven type-aware rules and, for a package that declares `convex`, the Convex query rules, with the audit's
 own code, so it finds what the audit's lint finds. The audit lints
 after the build and the tests, so if those write files that change a type, run them first. `--fix` first writes the fixes `bun lint`
 knows. No other flag of `bun lint` is taken, since some of them leave out rules.
-**Don't use `bun lint` itself for this, even with the settings here:** it can't run the six type-aware rules or the Convex query rules, and doesn't say that
+**Don't use `bun lint` itself for this, even with the settings here:** it can't run the seven type-aware rules or the Convex query rules, and doesn't say that
 it left them out.
 
 **To format a package**, run this in its folder. The audit prints the command when a file needs it:
@@ -881,7 +894,7 @@ release took to download. Neither is a command of the `jive-library` every packa
 
 The audit lints and formats this package with the `bun` that runs it, which must be 1.5.0 or later. `bun fmt` typed in its
 folder uses the same settings, since `bunfig.toml` is its own. To lint it, run `bun src/entrypoints/jive-library.ts lint`: `bun lint`
-has the settings too, but not the six type-aware rules or the Convex query rules.
+has the settings too, but not the seven type-aware rules or the Convex query rules.
 
 Run tests and builds on a person's machine with `HOME` set to a scratch folder inside the package (`.scratch/` is
 gitignored): a build's local install sets up Tab completion in the home folder's shell files.

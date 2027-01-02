@@ -69,7 +69,7 @@ abstract. Each line is what the audit (or the build) names, and the simplest fix
 | Code and no test file | Add a test beside what it tests, in a file named `*.test.ts` |
 | Two versions of `effect` or `convex` in `bun.lock` | Make every dependency take the same version, then run `bun install` |
 | `no-floating-promises`, `no-misused-promises` | `await` the promise, or handle its failure; pass a function that returns nothing where nothing is awaited |
-| `fetch`, `axios`, `got`, `node-fetch`, `undici` | Call HTTP through Effect's `HttpClient`, from `effect/http` |
+| `fetch`, `axios`, `got`, `node-fetch`, `undici` | Call HTTP through Effect's `HttpClient`, from `effect/http`. Code only tests use, such as a file that replaces `fetch`, goes in a folder named `test` or `e2e` (from 0.41.1) |
 | `zod`, `yup`, `io-ts` | Decode with Effect's `Schema` |
 | Prisma, Drizzle, TypeORM, Kysely | Query the database with effect-qb |
 | `console` | `Effect.log` |
@@ -553,12 +553,15 @@ not.
 | a schema named with `Struct`, `Encoded` or `Decoded` at the end, as in `UserStruct = Schema.Struct(…)` | the domain concept alone: `User` | `no-restricted-syntax` |
 
 Three kinds of file are exempt from one rule each, by name: a test (`*.test.ts`, `*.spec.ts` and their JavaScript and
-JSX forms) may call the fake server it started with `fetch`; a `.cjs` file, such as a launcher that runs before Effect is
-loaded, may write with `console`; and `import/extensions` reads only TypeScript, since plain JavaScript that Node.js runs
-needs every extension. TypeScript keeps the extension of a JSON file and of `.cjs` and `.mjs` JavaScript, which it needs.
+JSX forms) may call the fake server it started with `fetch`, and so may the code only tests use, in a folder named
+`test` or `e2e` at any depth, which may also replace `fetch` so that no test reaches the network; a `.cjs` file, such as
+a launcher that runs before Effect is loaded, may write with `console`; and `import/extensions` reads only TypeScript,
+since plain JavaScript that Node.js runs needs every extension. TypeScript keeps the extension of a JSON file and of
+`.cjs` and `.mjs` JavaScript, which it needs.
 
 These get past those rules:
 
+- `fetch` in code a package ships from a folder named `test` or `e2e`, which is for code only tests use;
 - `require()` and `import()` of a library Effect replaces, which `no-restricted-imports` doesn't read;
 - an interface property whose type is a function that returns an `Effect.Effect`, since a data interface holds such
   functions too, and `Effect` imported under another name;

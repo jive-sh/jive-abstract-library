@@ -57,7 +57,7 @@ function makeFixture(files: Readonly<Record<string, string>>): string {
   return dir;
 }
 
-const layer = Layer.merge(BunFileSystem.layer, OSPlatformImpl.layer);
+const layer = Layer.provideMerge(OSPlatformImpl.Layer, BunFileSystem.layer);
 
 const run = <A>(step: EffectGen<A, string, FileSystem.FileSystem | LibraryModules.OSPlatform>): Promise<A> =>
   Effect.runPromise(

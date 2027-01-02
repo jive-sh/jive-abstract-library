@@ -32,7 +32,9 @@
     "jive:cicd:upload-artifacts": "bun src/entrypoints/jive-library.ts cicd upload-artifacts",
     "jive:cicd:deploy": "JIVE_ORGANIZATION=jive-sh bun src/entrypoints/jive-library.ts cicd deploy",
     "dev": "bun src/entrypoints/jive-library.ts dev",
-    "platform-download-times": "bun src/internal/commands/maintainer/main.ts platform-download-times"
+    "platform-download-times": "bun src/internal/commands/maintainer/main.ts platform-download-times",
+    "measure-selection": "bun src/internal/commands/maintainer/main.ts measure-selection",
+    "break-functions": "bun src/internal/commands/maintainer/main.ts break-functions"
   },
   "jive": {
     "library": {

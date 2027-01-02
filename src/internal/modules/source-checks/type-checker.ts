@@ -28,7 +28,7 @@ export const ask = <A>(question: () => Promise<A>): Effect.Effect<A, string> =>
  * The compiler TypeScript 7.1 installs for this machine. Its API looks for it beside its own files, which are inside the
  * executable once `jive-library` is compiled, so it is found from this library's installed package instead.
  */
-function* compilerPath(): EffectGen<string, string, LibraryModules.OSPlatform | FileSystem.FileSystem> {
+export function* compilerPath(): EffectGen<string, string, LibraryModules.OSPlatform | FileSystem.FileSystem> {
   const packageDir = yield* shippedPackageDir();
   const { platform, arch } = process;
   const compiler = `@typescript/typescript-${platform}-${arch}`;
@@ -41,7 +41,7 @@ function* compilerPath(): EffectGen<string, string, LibraryModules.OSPlatform | 
 }
 
 /** The files under each tsconfig.json, by its path: a file belongs to the nearest one above it. */
-function* groupByTsconfig(input: PackageFiles): EffectGen<Record<string, ReadonlyArray<string>>, string, FileSystem.FileSystem> {
+export function* groupByTsconfig(input: PackageFiles): EffectGen<Record<string, ReadonlyArray<string>>, string, FileSystem.FileSystem> {
   const grouped = yield* Effect.forEach(yield* findTsconfigs(input), ({ file, maybeTsconfig }) =>
     Option.match(maybeTsconfig, {
       onNone: () => Effect.fail(`no ${TSCONFIG_FILE} is above ${file}, so its types can't be checked`),

@@ -2,13 +2,13 @@
  * Collects and emits low-cardinality CI command and sub-step telemetry metrics from Jive abstraction
  * `cicd` commands to an organization's bound observability connector via the vendor-agnostic CLI v2 command:
  *
- *   jive org <org> on observability.metric ingestBatch --id cicd --input -
+ *   jive org <org> on observability.metric ingest-batch --id cicd --input -
  *
  * Within a CI job, individual steps spool their metric samples locally as atomic NDJSON lines to a
  * job-scoped spool file (`JIVE_CI_TELEMETRY_SPOOL_FILE`, or derived from `RUNNER_TEMP`, `GITHUB_RUN_ID`,
  * and `GITHUB_JOB` with `0600` permissions) with zero per-step CLI or network calls. A single end-of-job
  * flush (`flushCiCommandTelemetry` / `jive-library cicd flush-telemetry`) merges all spooled samples into
- * one `observability.metric ingestBatch` call and deletes the spool file.
+ * one `observability.metric ingest-batch` call and deletes the spool file.
  *
  * Relies solely on GitHub Actions CI OIDC (`id-token: write`) with zero GitHub Actions secrets,
  * zero direct HTTP calls, and zero vendor-specific names or endpoints. Telemetry runs only in CI and
@@ -27,6 +27,7 @@ import { CI_STEP_TIMINGS_ENV, type CiStepOutcome } from "./ci-step-timing";
 export { CI_TELEMETRY_ACTIVE_ENV, CI_TELEMETRY_DISABLED_ENV, CI_TELEMETRY_SPOOL_FILE_ENV };
 export const TELEMETRY_NAMESPACE = "cicd";
 export const TELEMETRY_RESOURCE_TARGET = "observability.metric";
+/** Connector action name for callers of the wire API. The CLI uses the provider's generated spelling. */
 export const TELEMETRY_ACTION = "ingestBatch";
 export const DEFAULT_CI_TELEMETRY_TIMEOUT_MS = 15_000;
 export const UNKNOWN_ABSTRACTION = "unknown";
@@ -56,7 +57,7 @@ export interface CiMetricBatchItem {
   readonly samples: ReadonlyArray<CiMetricSample>;
 }
 
-/** Stdin `--input -` payload for `observability.metric ingestBatch` (paired with `--id <namespace>`). */
+/** Stdin `--input -` payload for `observability.metric ingest-batch` (paired with `--id <namespace>`). */
 export interface CiIngestBatchInput {
   readonly metrics: ReadonlyArray<CiMetricBatchItem>;
 }
@@ -477,7 +478,7 @@ export function buildCiCommandTelemetryPayload(input: BuildCiCommandTelemetryPay
   };
 }
 
-/** Builds the exact vendor-agnostic CLI v2 command arguments for `observability.metric ingestBatch`, using `jive` on PATH or `bunx @jive-sh/jive`. */
+/** Builds the exact vendor-agnostic CLI v2 command arguments for `observability.metric ingest-batch`, using `jive` on PATH or `bunx @jive-sh/jive`. */
 export function buildCiTelemetryCliCommand(input: { readonly organization: string; readonly maybeJiveBin: Option.Option<string> }): ReadonlyArray<string> {
   return [
     ...Option.match(input.maybeJiveBin, { onNone: () => ["bunx", "@jive-sh/jive"], onSome: (jiveBin) => [jiveBin] }),
@@ -485,7 +486,7 @@ export function buildCiTelemetryCliCommand(input: { readonly organization: strin
     input.organization,
     "on",
     TELEMETRY_RESOURCE_TARGET,
-    TELEMETRY_ACTION,
+    "ingest-batch",
     "--id",
     TELEMETRY_NAMESPACE,
     "--input",
@@ -946,7 +947,7 @@ export function spoolCiCommandTelemetry(record: CiCommandTelemetryRecord, option
 
 /**
  * Reads all metric samples spooled during the current CI job, sends them in a single
- * `observability.metric ingestBatch` CLI call, and deletes the spool file. Strictly fail-open:
+ * `observability.metric ingest-batch` CLI call, and deletes the spool file. Strictly fail-open:
  * honors `JIVE_CI_TELEMETRY_DISABLED`, skips cleanly when the spool is missing/empty or when
  * the organization has no observability connector installed, and never leaks OIDC credentials.
  */

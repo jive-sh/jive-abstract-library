@@ -8,6 +8,7 @@ import {
   CI_TELEMETRY_ACTIVE_ENV,
   CI_TELEMETRY_DISABLED_ENV,
   CI_TELEMETRY_SPOOL_FILE_ENV,
+  TELEMETRY_ACTION,
   buildCiCommandTelemetryPayload,
   buildCiTelemetryBatchFromSpool,
   buildCiTelemetryCliCommand,
@@ -221,13 +222,14 @@ describe("CI command telemetry unit helpers", () => {
   });
 
   test("builds CLI command, isolates secrets from subprocess env, and redacts sensitive tokens", () => {
+    expect(TELEMETRY_ACTION).toBe("ingestBatch");
     expect(buildCiTelemetryCliCommand({ organization: "jive-sh", maybeJiveBin: Option.some("/usr/local/bin/jive") })).toEqual([
       "/usr/local/bin/jive",
       "org",
       "jive-sh",
       "on",
       "observability.metric",
-      "ingestBatch",
+      "ingest-batch",
       "--id",
       "cicd",
       "--input",
@@ -240,7 +242,7 @@ describe("CI command telemetry unit helpers", () => {
       "jive-sh",
       "on",
       "observability.metric",
-      "ingestBatch",
+      "ingest-batch",
       "--id",
       "cicd",
       "--input",
@@ -909,9 +911,11 @@ describe("CI command telemetry subprocess integration", () => {
       .split("\n")
       .map((line) => Schema.decodeSync(InvocationRecord)(line));
     expect(invocations).toHaveLength(2);
+    for (const { args } of invocations) {
+      expect(args).toEqual(["org", "jive-sh", "on", "observability.metric", "ingest-batch", "--id", "cicd", "--input", "-"]);
+    }
 
     const first = Option.getOrThrow(Option.fromUndefinedOr(invocations[0]));
-    expect(first.args).toEqual(["org", "jive-sh", "on", "observability.metric", "ingestBatch", "--id", "cicd", "--input", "-"]);
     expect(first.hasNpmToken).toBe(false);
     expect(first.hasGithubToken).toBe(false);
     expect(first.ci).toBe("true");
@@ -1384,7 +1388,7 @@ describe("CI command telemetry subprocess integration", () => {
     expect(invocations).toHaveLength(1);
 
     const single = Option.getOrThrow(Option.fromUndefinedOr(invocations[0]));
-    expect(single.args).toEqual(["org", "jive-sh", "on", "observability.metric", "ingestBatch", "--id", "cicd", "--input", "-"]);
+    expect(single.args).toEqual(["org", "jive-sh", "on", "observability.metric", "ingest-batch", "--id", "cicd", "--input", "-"]);
     expect(single.hasNpmToken).toBe(false);
     expect(single.hasGithubToken).toBe(false);
     expect(single.ci).toBe("true");

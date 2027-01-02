@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { describe, expect, test } from "bun:test";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Option, Result, pipe } from "effect";
@@ -167,3 +167,140 @@ test("a process that ignores SIGTERM is sent SIGKILL after the grace period, and
   expect(elapsedMs).toBeGreaterThanOrEqual(1_000 + PROCESS_STOP_GRACE_MS);
   expect(elapsedMs).toBeLessThan(1_000 + PROCESS_STOP_GRACE_MS + 3_000);
 }, 15_000);
+
+/** Runs `action` with `PATH` pointing only at `pathDir`, restoring `process.env["PATH"]` afterward. */
+async function withPath<A>(pathDir: string, action: () => Promise<A>): Promise<A> {
+  const maybePrevious = Option.fromUndefinedOr(process.env["PATH"]);
+  process.env["PATH"] = pathDir;
+  try {
+    return await action();
+  } finally {
+    if (Option.isSome(maybePrevious)) {
+      process.env["PATH"] = maybePrevious.value;
+    } else {
+      Reflect.deleteProperty(process.env, "PATH");
+    }
+  }
+}
+
+/** Creates a temporary directory with an optional fake `bun` compiler script and runs `use` with `PATH` set to its bin folder. */
+async function withFakeCompiler<A>(
+  maybeScript: Option.Option<{ readonly body: string; readonly mode: number }>,
+  use: (paths: { readonly binDir: string; readonly root: string; readonly entrypoint: string; readonly outfile: string }) => Promise<A>,
+): Promise<A> {
+  const dir = mkdtempSync(join(tmpdir(), "compile-executable-"));
+  const binDir = join(dir, "bin");
+  const root = join(dir, "project");
+  const entrypoint = join(root, "multi-call.ts");
+  const outfile = join(dir, "multi-call-binary");
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(root, { recursive: true });
+  writeFileSync(entrypoint, 'console.log("hello");\n');
+  if (Option.isSome(maybeScript)) {
+    const compiler = join(binDir, "bun");
+    writeFileSync(compiler, maybeScript.value.body);
+    chmodSync(compiler, maybeScript.value.mode);
+  }
+  try {
+    return await withPath(binDir, () => use({ binDir, root, entrypoint, outfile }));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+describe("compileExecutable", () => {
+  test("preserves target, exact nonzero exit code, and both stdout and stderr when the compiler fails", async () => {
+    const script = [
+      "#!/bin/sh",
+      'printf "%s\\n" "compiler stdout line 1" "compiler stdout line 2"',
+      'printf "%s\\n" "compiler stderr line 1" "compiler stderr line 2" >&2',
+      "exit 42",
+      "",
+    ].join("\n");
+    const ran = await withFakeCompiler(Option.some({ body: script, mode: 0o755 }), ({ root, entrypoint, outfile }) =>
+      onPlatform((osPlatform) => osPlatform.compileExecutable({ entrypoint, outfile, target: "bun-linux-x64", root })),
+    );
+    expect(ran).toEqual(
+      Result.fail(
+        [
+          "Failed to compile bun-linux-x64 (exit code 42):",
+          "stdout:",
+          "compiler stdout line 1",
+          "compiler stdout line 2",
+          "stderr:",
+          "compiler stderr line 1",
+          "compiler stderr line 2",
+        ].join("\n"),
+      ),
+    );
+  });
+
+  test("still fails and reports target and exit code when the failing compiler emits no output", async () => {
+    const script = ["#!/bin/sh", "exit 7", ""].join("\n");
+    const ran = await withFakeCompiler(Option.some({ body: script, mode: 0o755 }), ({ root, entrypoint, outfile }) =>
+      onPlatform((osPlatform) => osPlatform.compileExecutable({ entrypoint, outfile, target: "bun-linux-arm64", root })),
+    );
+    expect(ran).toEqual(Result.fail("Failed to compile bun-linux-arm64 (exit code 7): no output"));
+  });
+
+  test("fails cleanly with launch error detail when the compiler is missing or not executable", async () => {
+    const missing = await withFakeCompiler(Option.none(), ({ root, entrypoint, outfile }) =>
+      onPlatform((osPlatform) => osPlatform.compileExecutable({ entrypoint, outfile, target: "bun-darwin-arm64", root })),
+    );
+    expect(missing).toEqual(
+      expect.objectContaining({ _tag: "Failure", failure: expect.stringMatching(/^Failed to compile bun-darwin-arm64: Failed to run bun: .+/) }),
+    );
+    expect(Option.getOrThrow(Result.getFailure(missing))).not.toContain("exit code");
+
+    const nonExecutable = await withFakeCompiler(Option.some({ body: "#!/bin/sh\nexit 0\n", mode: 0o644 }), ({ root, entrypoint, outfile }) =>
+      onPlatform((osPlatform) => osPlatform.compileExecutable({ entrypoint, outfile, target: "bun-darwin-x64", root })),
+    );
+    expect(nonExecutable).toEqual(
+      expect.objectContaining({ _tag: "Failure", failure: expect.stringMatching(/^Failed to compile bun-darwin-x64: Failed to run bun: .+/) }),
+    );
+    expect(Option.getOrThrow(Result.getFailure(nonExecutable))).not.toContain("exit code");
+  });
+
+  test("succeeds when the compiler exits zero and passes the expected compile flags", async () => {
+    const outcome = await withFakeCompiler(Option.none(), async ({ binDir, root, entrypoint, outfile }) => {
+      const argsFile = join(root, "compiler-args.txt");
+      const compiler = join(binDir, "bun");
+      const script = [
+        "#!/bin/sh",
+        `printf "%s\\n" "$@" > ${JSON.stringify(argsFile)}`,
+        `printf "%s" "compiled-binary" > ${JSON.stringify(outfile)}`,
+        'printf "%s\\n" "compiled successfully"',
+        "exit 0",
+        "",
+      ].join("\n");
+      writeFileSync(compiler, script);
+      chmodSync(compiler, 0o755);
+      const ran = await onPlatform((osPlatform) => osPlatform.compileExecutable({ entrypoint, outfile, target: "bun-linux-x64", root }));
+      return {
+        ran,
+        entrypoint,
+        outfile,
+        root,
+        args: readFileSync(argsFile, "utf8").trim().split("\n"),
+        binary: readFileSync(outfile, "utf8"),
+      };
+    });
+    expect(Result.isSuccess(outcome.ran)).toBe(true);
+    expect(outcome.binary).toBe("compiled-binary");
+    expect(outcome.args).toEqual([
+      "build",
+      "--compile",
+      "--aot",
+      "--trim",
+      "--aot-allow-code-from-disk",
+      "--compile-autoload-package-json",
+      "--target",
+      "bun-linux-x64",
+      "--outfile",
+      outcome.outfile,
+      "--root",
+      outcome.root,
+      outcome.entrypoint,
+    ]);
+  });
+});

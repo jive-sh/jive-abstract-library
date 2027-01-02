@@ -1,6 +1,6 @@
 import { Data, Effect, Option } from "effect";
 import type { EffectGen } from "effective-modules";
-import { environmentVariable } from "../common/environment";
+import { environmentVariable } from "../modules/os-platform/environment";
 import { libraryModules, type LibraryModules } from "../modules";
 
 /**

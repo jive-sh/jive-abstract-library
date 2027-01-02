@@ -1,16 +1,16 @@
 import { Effect, Layer, Logger, type Option, Schema, pipe } from "effect";
 import { effunct, type EffectGen } from "effective-modules";
 import { name as PACKAGE_NAME } from "../../../package.json";
-import { CliError } from "../public/cli/run";
-import { command, type Command, type NoFlags } from "../public/cli/tree";
-import { UNKNOWN_ABSTRACTION } from "../public/ci-telemetry";
-// import { withCiCommandTelemetry } from "../public/ci-telemetry";
-import { BuildPlan } from "../public/build-plan";
-import { DeployPlan, UnifiedDeployPlan } from "../public/deploy-plan";
+import { CliError } from "./cli/run";
+import { command, type Command, type NoFlags } from "./cli/tree";
+import { UNKNOWN_ABSTRACTION } from "./ci-telemetry";
+// import { withCiCommandTelemetry } from "./ci-telemetry";
+import { BuildPlan } from "./build-plan";
+import { DeployPlan, UnifiedDeployPlan } from "./deploy-plan";
 import type { LibraryModules } from "../modules";
-// import { environmentVariable } from "./environment";
-import { layerLive } from "./layer";
-import { stderrLogger } from "./logger";
+// import { environmentVariable } from "../modules/os-platform/environment";
+import { layerLive } from "../modules/layer";
+import { stderrLogger } from "./cli/logger";
 // import { DEPLOY_ENVIRONMENT_ENV_VAR_NAME } from "./pipeline-context";
 import { readDeployEnvironment, readOptionalPipelineContext, readPipelineContext, type PipelineContext } from "./pipeline-context";
 

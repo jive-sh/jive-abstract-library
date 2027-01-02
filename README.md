@@ -868,13 +868,16 @@ the abstract then publishes another file, such as `tsconfig.package.json`.
 ```sh
 bun install
 bun run jive:cicd:audit   # type check, tests, lint and format check
-bun run jive:cicd:build   # dist/base and the platform packages, a local install, then the template step
+bun run jive:cicd:build   # dist/base and the platform packages, the template step, then a local install
 ```
 
-This package builds itself from source, then runs `scripts/build-template.ts` (invoking `jive-abstract-abstraction`'s
-`buildTemplate` helper on targets that build `dist/base/`) to turn `src/template/` into the template `jive create library`
-renders. The sample there depends on this package at `workspace:*`; the build's last step, `scripts/pin-template-version.ts`,
-puts the version of this package's own `package.json` in the built template.
+This package builds itself from source. Its build's `finishBase` step, on targets that build `dist/base/` and only when the
+package being built is this one, runs `jive-abstract-abstraction`'s `buildTemplate` helper to turn `src/template/` into the
+template `jive create library` renders, then puts the version of this package's own `package.json` in it, in place of the
+sample's `workspace:*`: the local install has the template as the published package does. Its audit then runs
+`bun src/internal/commands/maintainer/main.ts compiled-binary-tests`, the tests of the compiled binary, of installs
+and of shell completion on each leg; `bun run platform-download-times` prints how long each platform package of every
+release took to download. Neither is a command of the `jive-library` every package installs.
 
 The audit lints and formats this package with the `bun` that runs it, which must be 1.5.0 or later. `bun fmt` typed in its
 folder uses the same settings, since `bunfig.toml` is its own. To lint it, run `bun src/entrypoints/jive-library.ts lint`: `bun lint`

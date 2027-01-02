@@ -2,9 +2,9 @@ import { Effect, Option, Schema, pipe } from "effect";
 import { LATEST_ENVIRONMENT } from "../../public/manifest";
 import { DeployPlan, UnifiedDeployPlan } from "../../public/deploy-plan";
 import { libraryModules } from "../../modules";
-import { makePipelineCommand } from "../../common/command";
-import { environmentVariable } from "../../common/environment";
-import { DEPLOY_ENVIRONMENT_ENV_VAR_NAME, type PipelineContext } from "../../common/pipeline-context";
+import { makePipelineCommand } from "../../public/cicd-command";
+import { environmentVariable } from "../../modules/os-platform/environment";
+import { DEPLOY_ENVIRONMENT_ENV_VAR_NAME, type PipelineContext } from "../../public/pipeline-context";
 
 const DEFAULT_DEPLOY_RUNNER = "ubuntu-latest";
 const MAIN_BRANCH = "main";

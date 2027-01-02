@@ -41,7 +41,7 @@ import {
   REPAIR_ONLY_FLAG,
   WINDOWS_EXECUTABLE_SUFFIX,
 } from "./constants";
-import { currentEnvironment } from "./environment";
+import { currentEnvironment } from "../modules/os-platform/environment";
 import { COMMAND_LAUNCHER_SOURCE, POSTINSTALL_SOURCE } from "./postinstall-script";
 import { LOCAL_ENVIRONMENT } from "../public/manifest";
 import { COMPGEN_FLAG, COMPLETION_SCRIPT_FLAG, SET_UP_COMPLETION_FLAG, SET_UP_MISSING_COMPLETION_FLAG } from "../public/cli/parse";

@@ -1,7 +1,7 @@
 import { Effect, Option, Schema, pipe } from "effect";
 import { JivePackageConfig } from "../../public/manifest";
 import { libraryModules } from "../../modules";
-import { makeCicdCommand } from "../../common/command";
+import { makeCicdCommand } from "../../public/cicd-command";
 
 export const getConfig = makeCicdCommand("get-config", "print this package's validated jive config as JSON for the pipeline's context job", function* () {
   const { jive } = yield* (yield* libraryModules.Package).load();

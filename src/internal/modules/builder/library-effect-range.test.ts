@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Array as Arr, Option, Schema, pipe } from "effect";
-import { currentEnvironment } from "../../common/environment";
+import { currentEnvironment } from "../os-platform/environment";
 
 /**
  * This library's published source against both ends of the Effect range its peerDependencies allow. A consumer's

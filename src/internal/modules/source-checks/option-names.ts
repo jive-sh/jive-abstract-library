@@ -3,8 +3,8 @@ import type { EffectGen } from "effective-modules";
 import type { Identifier, Node, SourceFile, TypeNode } from "typescript7/ast";
 import * as is from "typescript7/ast/is";
 import { type Checker, SymbolFlags, type Type, isTypeReference } from "typescript7/async";
-import { ask } from "./type-checker";
-import { type TypedRule, answerPerType, findingAt, isEffects, isNode, partsOf } from "./typed-rule";
+import { type CheckedFile, ask } from "./type-checker";
+import { type Finding, type TypedRule, answerPerType, findingAt, isEffects, isNode, partsOf } from "./typed-rule";
 
 const MAYBE = /^maybe(?:[A-Z0-9_$]|$)/;
 
@@ -277,25 +277,25 @@ const judge = (input: Typed & { readonly checker: Checker }): Effect.Effect<Opti
     return (yield* isWrittenWithOptionType({ checker, name })) ? Option.none() : Option.some(Verdict.Returns());
   });
 
-export const maybePrefix: TypedRule = {
-  name: "maybe-prefix",
-  check: (file) =>
-    Effect.gen(function* () {
-      const names = namesToCheck(file.source);
-      if (names.length === 0) return [];
-      const types = yield* ask(() => file.checker.getTypeAtLocation(names.map(({ node }) => node)));
-      const holding = yield* answerPerType(types, isOption);
-      const verdicts = yield* Effect.forEach(
-        Arr.zip(names, Arr.zip(types, holding)),
-        ([name, [type, holdsOption]]) =>
-          Effect.map(
-            judge({ checker: file.checker, name, type, holdsOption }),
-            Option.map((verdict) => ({ name, verdict })),
-          ),
-        { concurrency: "unbounded" },
-      );
-      return Arr.getSomes(verdicts).map(({ name, verdict }) =>
-        findingAt({ rule: "maybe-prefix", file, node: name.node, message: messageFor({ name: name.node.text, verdict }) }),
-      );
-    }),
-};
+export class MaybePrefix implements TypedRule {
+  readonly name = "maybe-prefix";
+
+  *check(file: CheckedFile): EffectGen<ReadonlyArray<Finding>, string> {
+    const names = namesToCheck(file.source);
+    if (names.length === 0) return [];
+    const types = yield* ask(() => file.checker.getTypeAtLocation(names.map(({ node }) => node)));
+    const holding = yield* answerPerType(types, isOption);
+    const verdicts = yield* Effect.forEach(
+      Arr.zip(names, Arr.zip(types, holding)),
+      ([name, [type, holdsOption]]) =>
+        Effect.map(
+          judge({ checker: file.checker, name, type, holdsOption }),
+          Option.map((verdict) => ({ name, verdict })),
+        ),
+      { concurrency: "unbounded" },
+    );
+    return Arr.getSomes(verdicts).map(({ name, verdict }) =>
+      findingAt({ rule: "maybe-prefix", file, node: name.node, message: messageFor({ name: name.node.text, verdict }) }),
+    );
+  }
+}

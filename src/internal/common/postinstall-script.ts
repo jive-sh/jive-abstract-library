@@ -1,5 +1,5 @@
 import { Schema } from "effect";
-import commandLauncherText from "./command-launcher.cjs" with { type: "text" };
+import commandLauncherText from "../modules/builder/command-launcher.cjs" with { type: "text" };
 import postinstallText from "./postinstall.cjs" with { type: "text" };
 
 /**

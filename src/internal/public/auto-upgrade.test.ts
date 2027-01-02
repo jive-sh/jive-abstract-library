@@ -19,7 +19,7 @@ import { Array as Arr, Effect, Exit, Layer, Logger, Option, Result, pipe } from 
 import { BunFileSystem } from "@effect/platform-bun";
 import { TestClock } from "effect/testing";
 import { effunct } from "effective-modules";
-import { currentEnvironment, environmentVariable } from "../common/environment";
+import { currentEnvironment, environmentVariable } from "../modules/os-platform/environment";
 import { PLATFORMS } from "../modules/builder/interface";
 import { DaemonImpl } from "../modules/daemon/impl";
 import type { DaemonRegistration } from "../modules/daemon/interface";

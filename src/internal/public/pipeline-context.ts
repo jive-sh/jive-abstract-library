@@ -1,8 +1,8 @@
 import { Effect, Option, Schema, SchemaIssue, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
-import { CLI_CMD_NAME } from "./constants";
-import { environmentVariable } from "./environment";
-import { parseJson } from "./json";
+import { CLI_CMD_NAME } from "../common/constants";
+import { environmentVariable } from "../modules/os-platform/environment";
+import { parseJson } from "../modules/package/json";
 
 /**
  * JIVE_BUILD_TARGET is a bare string passed to jive:cicd:build and jive:cicd:audit in plan mode

@@ -1,7 +1,7 @@
 import { Effect, FileSystem, Option, pipe } from "effect";
 import { join } from "node:path";
 import { NODE_MODULES_DIR } from "../../common/constants";
-import { ifPresent } from "../../common/if-present";
+import { ifPresent } from "../os-platform/if-present";
 
 /** The file names `bun test` runs (https://bun.com/docs/test/discovery), in any case. */
 export const TEST_FILE = /[._](?:test|spec)\.(?:[cm]?[jt]s|[jt]sx)$/i;

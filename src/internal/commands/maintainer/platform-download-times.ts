@@ -1,3 +1,13 @@
+import { Array as Arr, Console, Effect, Option, Result, Schema, pipe } from "effect";
+import { effunct, type EffectGen } from "effective-modules";
+import { name as PACKAGE_NAME } from "../../../../package.json";
+import { libraryModules, type LibraryModules } from "../../modules";
+import { parseReleaseDownloadTimes, type ReleaseDownloadTimes } from "../../modules/deployer/download-times";
+import { OSPlatformImpl } from "../../modules/os-platform/impl";
+import { SPAWN_PROCESS_DEFAULTS } from "../../modules/os-platform/interface";
+import { runWithLayer } from "../../public/cicd-command";
+import { command } from "../../public/cli/tree";
+
 /**
  * Prints, as markdown, how long every platform package took to download after its release published it,
  * for every release run of every repository that builds with jive-abstract-library: one row per release,
@@ -6,14 +16,6 @@
  *
  *   bun run platform-download-times > times.md
  */
-import { Array as Arr, Console, Effect, Logger, Option, Result, Schema, pipe } from "effect";
-import { effunct, type EffectGen } from "effective-modules";
-import { stderrLogger } from "../src/internal/common/logger";
-import { libraryModules, type LibraryModules } from "../src/internal/modules";
-import { OSPlatformImpl } from "../src/internal/modules/os-platform/impl";
-import { SPAWN_PROCESS_DEFAULTS } from "../src/internal/modules/os-platform/interface";
-import { parseReleaseDownloadTimes, type ReleaseDownloadTimes } from "../src/internal/modules/deployer/download-times";
-import libraryManifest from "../package.json";
 
 const LOG_FETCH_CONCURRENCY = 8;
 /** The step of jive-sh/jive's reusable pipeline that runs the `jive:cicd:deploy` hook. */
@@ -78,7 +80,7 @@ function* buildsWithLibrary(repository: string): EffectGen<boolean, string, Libr
     return false;
   }
   const { name, dependencies, devDependencies } = decoded.success;
-  return Option.contains(name, libraryManifest.name) || libraryManifest.name in dependencies || libraryManifest.name in devDependencies;
+  return Option.contains(name, PACKAGE_NAME) || PACKAGE_NAME in dependencies || PACKAGE_NAME in devDependencies;
 }
 
 /**
@@ -157,7 +159,7 @@ function* program(): EffectGen<void, string, LibraryModules.OSPlatform> {
       if (yield* buildsWithLibrary(nameWithOwner)) repositories.push(nameWithOwner);
     }
   }
-  yield* Effect.log(`Repositories that build with ${libraryManifest.name}: ${repositories.join(", ")}`);
+  yield* Effect.log(`Repositories that build with ${PACKAGE_NAME}: ${repositories.join(", ")}`);
 
   const runs: Array<{ repository: string; run: typeof Run.Type }> = [];
   for (const repository of repositories) {
@@ -184,10 +186,12 @@ function* program(): EffectGen<void, string, LibraryModules.OSPlatform> {
   yield* Console.log(markdown(releases));
 }
 
-const result = await Effect.runPromise(
-  pipe(effunct(program)(), Effect.provide(OSPlatformImpl.Layer), Effect.provide(Logger.layer([stderrLogger])), Effect.result),
-);
-if (Result.isFailure(result)) {
-  process.stderr.write(`✗ ${result.failure}\n`);
-  process.exit(1);
-}
+/** `maintainer platform-download-times` (main.ts): the report above, on stdout. */
+export const platformDownloadTimes = command({
+  description:
+    "print, as markdown, how long each platform package of every release of a package built with " + PACKAGE_NAME + " took to download (needs gh signed in)",
+  flags: {},
+  *run() {
+    yield* runWithLayer(OSPlatformImpl.Layer, program);
+  },
+});

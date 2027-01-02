@@ -1,6 +1,6 @@
 import { Effect, FileSystem, Option, pipe } from "effect";
 import { dirname, join } from "node:path";
-import { NODE_MODULES_DIR, PACKAGE_JSON_FILE } from "./constants";
+import { NODE_MODULES_DIR, PACKAGE_JSON_FILE } from "../../common/constants";
 
 /**
  * The folder of an installed package, found as Node.js finds it for a file in one of `folders`, tried in order: in the

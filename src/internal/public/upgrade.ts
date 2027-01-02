@@ -1,8 +1,8 @@
 import { Effect, Layer, Logger, Option, pipe } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { effunct, type EffectGen } from "effective-modules";
-import { environmentVariable } from "../common/environment";
-import { stderrLogger } from "../common/logger";
+import { environmentVariable } from "../modules/os-platform/environment";
+import { stderrLogger } from "./cli/logger";
 import { libraryModules, type LibraryModules } from "../modules";
 import { InstalledPackageImpl } from "../modules/installed-package/impl";
 import { InstallRun } from "../modules/installed-package/interface";

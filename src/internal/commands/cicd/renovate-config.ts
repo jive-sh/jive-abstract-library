@@ -2,7 +2,7 @@ import { Array as Arr, Effect, FileSystem, Option, Record, Schema, pipe } from "
 import type { EffectGen } from "effective-modules";
 import { resolve } from "node:path";
 import { PACKAGE_JSON_FILE, RENOVATE_CONFIG_FILE, RENOVATE_PRESET } from "../../common/constants";
-import { jsonFileText, parseJson } from "../../common/json";
+import { jsonFileText, parseJson } from "../../modules/package/json";
 import { libraryModules, type LibraryModules } from "../../modules";
 
 /** The platforms whose own folder Renovate 45.57.0 reads a config from: every one but `local` (lib/constants/platforms.ts). */

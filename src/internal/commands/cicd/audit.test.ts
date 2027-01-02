@@ -31,10 +31,10 @@ import {
   RENOVATE_CONFIG_FILE,
   RENOVATE_PRESET,
 } from "../../common/constants";
-import { currentEnvironment, environmentVariable } from "../../common/environment";
-import { jsonFileText } from "../../common/json";
-import { BUILD_TARGET_ENV_VAR_NAME } from "../../common/pipeline-context";
-import { TSCONFIG_FILE } from "../../common/typescript";
+import { currentEnvironment, environmentVariable } from "../../modules/os-platform/environment";
+import { jsonFileText } from "../../modules/package/json";
+import { BUILD_TARGET_ENV_VAR_NAME } from "../../public/pipeline-context";
+import { TSCONFIG_FILE } from "../../modules/typescript/tsconfig";
 import { platformBinaryFile } from "../../modules/builder/impl";
 import { BASE_PACKAGE_DIR, PLATFORMS } from "../../modules/builder/interface";
 import { OUT_OF_REACH_SUFFIX } from "../../public/build-checkout";

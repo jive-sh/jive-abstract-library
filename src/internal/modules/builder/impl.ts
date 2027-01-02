@@ -16,12 +16,12 @@ import {
   WINDOWS_EXECUTABLE_SUFFIX,
   WORKDIR,
 } from "../../common/constants";
-import { jsonFileText } from "../../common/json";
+import { jsonFileText } from "../package/json";
 import { COMMAND_LAUNCHER_SOURCE, POSTINSTALL_SOURCE } from "../../common/postinstall-script";
-import { typeScriptDir } from "../../common/typescript";
+import { typeScriptDir } from "../typescript/tsconfig";
 import { COMPLETION_PROTOCOL, COMPLETION_PROTOCOL_FLAG } from "../../public/cli/parse";
 import { withCiStepTiming } from "../../public/ci-step-timing";
-import { BUILD_TARGET_ENV_VAR_NAME } from "../../common/pipeline-context";
+import { BUILD_TARGET_ENV_VAR_NAME } from "../../public/pipeline-context";
 import { libraryModules } from "../index";
 import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";
 import { BASE_PACKAGE_DIR, PLATFORMS, findPlatformById, type BuildInput, type BuildResult, type IBuilder, type Platform } from "./interface";

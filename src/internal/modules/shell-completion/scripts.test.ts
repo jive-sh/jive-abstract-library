@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { Option, Record } from "effect";
-import { environmentVariable } from "../../common/environment";
+import { environmentVariable } from "../os-platform/environment";
 import { startupBlock, withStartupBlock, withoutStartupBlock } from "./scripts";
 
 /**

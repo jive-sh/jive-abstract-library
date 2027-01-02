@@ -4,7 +4,7 @@ import { Effect, FileSystem, Option, Result, Schema, pipe } from "effect";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { jsonFileText } from "../common/json";
+import { jsonFileText } from "../modules/package/json";
 import { makeJivePackageJsonSchema, makePackageJsonSchema, PackageJsonSchema } from "./manifest";
 import { listCopyablePaths, resolveCopyEntries } from "./copy";
 import {

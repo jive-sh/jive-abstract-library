@@ -1,8 +1,8 @@
 import { Effect, FileSystem, Logger, Option, Schedule, Schema, Stream, pipe, type PlatformError } from "effect";
 import { effunct, type EffectGen } from "effective-modules";
 import { resolve } from "node:path";
-import { layerLive } from "../common/layer";
-import { stderrLogger } from "../common/logger";
+import { layerLive } from "../modules/layer";
+import { stderrLogger } from "./cli/logger";
 import { PACKAGE_JSON_FILE, PACKAGE_SCHEMA_FILE, SOURCE_DIR } from "../common/constants";
 import type { LibraryModules } from "../modules";
 import { libraryModules } from "../modules";

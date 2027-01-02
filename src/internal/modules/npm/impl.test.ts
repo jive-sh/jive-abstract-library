@@ -14,6 +14,8 @@ import type { ProcessResult, SpawnProcessInput } from "../os-platform/interface"
 import { NpmImpl } from "./impl";
 import { Availability, type INpm, type SetupPackageRegistryInput } from "./interface";
 import { DEFAULT_PACKAGE_REGISTRY_SETUP_TIMEOUT_MS } from "./package-registry-setup";
+import { EXPECTED_PUBLISH_REGISTRY_ENV } from "./registry-destination";
+import { hostNpmPlatformLayer, startStandInRegistry } from "./stand-in-registry";
 
 const SPEC = "@test/demo@1.0.0-latest-linux-x64";
 const REGISTRY = "https://registry.example/";
@@ -190,6 +192,18 @@ describe("ensureAvailable", () => {
   });
 });
 
+describe("packageExists", () => {
+  test("asks the registry the package publishes to, or npm's configured one", async () => {
+    const custom = await withNpm(found('"demo"\n'), (npm) => npm.packageExists({ name: "@test/demo", registry: Option.some(REGISTRY) }));
+    expect(custom.result).toEqual(Result.succeed(true));
+    expect(custom.argv.slice(-2)).toEqual(["--registry", REGISTRY]);
+
+    const configured = await withNpm(NOT_FOUND, (npm) => npm.packageExists({ name: "@test/demo", registry: Option.none() }));
+    expect(configured.result).toEqual(Result.succeed(false));
+    expect(configured.argv).not.toContain("--registry");
+  });
+});
+
 describe("publish", () => {
   const setVariable = (name: string, maybeValue: Option.Option<string>) =>
     Option.match(maybeValue, {
@@ -203,16 +217,22 @@ describe("publish", () => {
   const setToken = (maybeToken: Option.Option<string>) => setVariable("NPM_TOKEN", maybeToken);
   const maybeOriginalToken = Option.fromUndefinedOr(process.env["NPM_TOKEN"]);
   const maybeOriginalTmp = Option.fromUndefinedOr(process.env["TMPDIR"]);
+  const maybeOriginalExpectedRegistry = Option.fromUndefinedOr(process.env[EXPECTED_PUBLISH_REGISTRY_ENV]);
+  const maybeOriginalNpmRegistry = Option.fromUndefinedOr(process.env["npm_config_registry"]);
+  const maybeOriginalUpperNpmRegistry = Option.fromUndefinedOr(process.env["NPM_CONFIG_REGISTRY"]);
   afterEach(() => {
     setToken(maybeOriginalToken);
     setVariable("TMPDIR", maybeOriginalTmp);
+    setVariable(EXPECTED_PUBLISH_REGISTRY_ENV, maybeOriginalExpectedRegistry);
+    setVariable("npm_config_registry", maybeOriginalNpmRegistry);
+    setVariable("NPM_CONFIG_REGISTRY", maybeOriginalUpperNpmRegistry);
   });
 
   /**
    * Publishes with npm exiting `exitCode` after `meanwhile` is given the config file's path; returns the outcome, what was
    * logged, npm's arguments, and the config file they name, as npm saw it.
    */
-  async function publish(exitCode: number, meanwhile: (configPath: string) => void = () => {}) {
+  async function publish(exitCode: number, meanwhile: (configPath: string) => void = () => {}, maybeRegistry: Option.Option<string> = Option.none()) {
     const { logs, layer } = capturedLogs();
     const argv: Array<string> = [];
     const configs: Array<{ readonly path: string; readonly text: string }> = [];
@@ -229,7 +249,7 @@ describe("publish", () => {
     const result = await Effect.runPromise(
       pipe(
         effunct(function* () {
-          yield* (yield* libraryModules.Npm).publish({ tarballPath: "/demo.tgz", tag: "latest" });
+          yield* (yield* libraryModules.Npm).publish({ tarballPath: "/demo.tgz", tag: "latest", registry: maybeRegistry });
         })(),
         Effect.provide(pipe(NpmImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer), Layer.provideMerge(FetchHttpClient.layer))),
         Effect.provide(layer),
@@ -250,6 +270,17 @@ describe("publish", () => {
     expect(Option.toArray(Result.getFailure(result))).toEqual([...failure]);
     expect(argv).toEqual([...ARGUMENTS, "--userconfig", path]);
     expect(text).toBe("//registry.npmjs.org/:_authToken=secret\n");
+    expect(existsSync(path)).toBe(false);
+  });
+
+  test("scopes the auth token and passes --registry when publishing to a custom registry", async () => {
+    setToken(Option.some("stand-in-token"));
+    const customRegistry = "http://127.0.0.1:45678/";
+    const { result, argv, configs } = await publish(0, () => {}, Option.some(customRegistry));
+    const { path, text } = Option.getOrThrow(Arr.head(configs));
+    expect(Result.isSuccess(result)).toBe(true);
+    expect(argv).toEqual([...ARGUMENTS, "--registry", customRegistry, "--userconfig", path]);
+    expect(text).toBe("//127.0.0.1:45678/:_authToken=stand-in-token\n");
     expect(existsSync(path)).toBe(false);
   });
 
@@ -282,6 +313,98 @@ describe("publish", () => {
     setToken(maybeToken);
     expect((await publish(0)).argv).toEqual(ARGUMENTS);
   });
+
+  test("exercises the real npm publish path against an isolated stand-in registry and stops before any write on missing or mismatched destinations", async () => {
+    const standIn = startStandInRegistry({ token: "npm-unit-stand-in-token" });
+    const packageDir = mkdtempSync(join(scratch, "stand-in-pkg-"));
+    const outDir = mkdtempSync(join(scratch, "stand-in-out-"));
+    const pkgName = "stand-in-npm-fixture";
+    const pkgVersion = "1.0.0";
+    writeFileSync(
+      join(packageDir, "package.json"),
+      JSON.stringify({
+        name: pkgName,
+        version: pkgVersion,
+        license: "MIT",
+        publishConfig: { access: "public", registry: standIn.url },
+      }),
+    );
+    writeFileSync(join(packageDir, "index.js"), "export const ok = true;\n");
+
+    const baseEnv: Record<string, string> = {
+      ...Rec.remove(Rec.remove(currentEnvironment(), "npm_config_registry"), "NPM_CONFIG_REGISTRY"),
+      TMPDIR: scratch,
+      npm_config_cache: join(scratch, "stand-in-npm-cache"),
+      npm_config_update_notifier: "false",
+      BUN_CONFIG_REGISTRY: "http://127.0.0.1:1/",
+    };
+
+    const runWithStandIn = <A>(use: (npm: INpm) => EffectGen<A, string>) => {
+      const { logs, layer } = capturedLogs();
+      const osPlatform = hostNpmPlatformLayer({ cwd: packageDir, env: baseEnv });
+      return Effect.runPromise(
+        pipe(
+          effunct(function* () {
+            return yield* use(yield* libraryModules.Npm);
+          })(),
+          Effect.provide(
+            pipe(NpmImpl.Layer, Layer.provideMerge(osPlatform), Layer.provideMerge(BunFileSystem.layer), Layer.provideMerge(FetchHttpClient.layer)),
+          ),
+          Effect.provide(layer),
+          Effect.result,
+        ),
+      ).then((result) => ({ result, logs }));
+    };
+
+    try {
+      const packed = await runWithStandIn((npm) => npm.pack(packageDir, outDir));
+      if (Result.isFailure(packed.result)) throw new Error(packed.result.failure);
+      const tarball = packed.result.success;
+
+      setVariable(EXPECTED_PUBLISH_REGISTRY_ENV, Option.some(standIn.url));
+      setVariable("npm_config_registry", Option.none());
+      setVariable("NPM_CONFIG_REGISTRY", Option.none());
+      setToken(Option.some(standIn.token));
+
+      // Negative test 1: missing destination stops before any write.
+      const missing = await runWithStandIn((npm) => npm.publish({ tarballPath: tarball.path, tag: "latest", registry: Option.none() }));
+      expect(Result.isFailure(missing.result)).toBe(true);
+      expect(Result.isFailure(missing.result) && missing.result.failure).toContain("Refusing to write");
+      expect(Result.isFailure(missing.result) && missing.result.failure).toContain("is missing");
+      expect(standIn.writes).toEqual([]);
+
+      // Negative test 2: mismatched destination stops before any write.
+      const mismatched = await runWithStandIn((npm) =>
+        npm.publish({ tarballPath: tarball.path, tag: "latest", registry: Option.some("https://registry.npmjs.org/") }),
+      );
+      expect(Result.isFailure(mismatched.result)).toBe(true);
+      expect(Result.isFailure(mismatched.result) && mismatched.result.failure).toContain("Refusing to write");
+      expect(Result.isFailure(mismatched.result) && mismatched.result.failure).toContain("does not match stand-in test registry");
+      expect(standIn.writes).toEqual([]);
+
+      // Positive test: verified stand-in destination executes real npm publish PUT and serves metadata + tarball.
+      const published = await runWithStandIn((npm) => npm.publish({ tarballPath: tarball.path, tag: "latest", registry: Option.some(standIn.url) }));
+      expect(Result.isSuccess(published.result)).toBe(true);
+      expect(published.logs.some((line) => line.includes(`Verified publish destination ${standIn.url}`))).toBe(true);
+      expect(standIn.writes).toHaveLength(1);
+      expect(standIn.publishedVersions(pkgName)).toEqual([pkgVersion]);
+      expect(standIn.distTags(pkgName)).toEqual({ latest: pkgVersion });
+
+      const exists = await runWithStandIn((npm) => npm.packageExists({ name: pkgName, registry: Option.some(standIn.url) }));
+      expect(exists.result).toEqual(Result.succeed(true));
+
+      const versionExists = await runWithStandIn((npm) => npm.versionExists({ spec: `${pkgName}@${pkgVersion}`, registry: Option.some(standIn.url) }));
+      expect(versionExists.result).toEqual(Result.succeed(true));
+
+      const integrity = await runWithStandIn((npm) => npm.publishedIntegrity({ spec: `${pkgName}@${pkgVersion}`, registry: Option.some(standIn.url) }));
+      expect(integrity.result).toEqual(Result.succeed(Option.some(tarball.integrity)));
+
+      const availability = await runWithStandIn((npm) => npm.availability({ spec: `${pkgName}@${pkgVersion}`, registry: Option.some(standIn.url) }));
+      expect(availability.result).toEqual(Result.succeed(Availability.Downloadable({ tarballUrl: `${standIn.url}${pkgName}/-/${pkgName}-${pkgVersion}.tgz` })));
+    } finally {
+      await standIn.stop();
+    }
+  }, 120_000);
 });
 
 describe("pack", () => {

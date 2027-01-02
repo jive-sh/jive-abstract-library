@@ -10,6 +10,8 @@ import { withCiStepTiming } from "../../public/ci-step-timing";
 import { libraryModules } from "../index";
 import { BASE_PACKAGE_DIR, PLATFORMS, findPlatformById } from "../builder/interface";
 import type { PackedTarball } from "../npm/interface";
+import { EXPECTED_PUBLISH_REGISTRY_ENV, configuredNpmRegistry, resolvePublishDestination, verifyStandInRegistryDestination } from "../npm/registry-destination";
+import { environmentVariable } from "../os-platform/environment";
 import { SPAWN_PROCESS_DEFAULTS } from "../os-platform/interface";
 import type { DeployInput, IDeployer, PlanInput } from "./interface";
 import { baseDistTag, baseVersion, baseVersionOf, platformDistTag, platformVersion, prereleaseOf } from "./versions";
@@ -153,6 +155,35 @@ export class DeployerImpl
     const maybeRegistry = yield* this.readPublishRegistry(baseDir);
     const registryName = Option.getOrElse(maybeRegistry, () => "npm's registry");
 
+    const maybeExpectedRegistry = yield* Effect.sync(() => environmentVariable(EXPECTED_PUBLISH_REGISTRY_ENV));
+    if (Option.isSome(maybeExpectedRegistry)) {
+      const maybeConfiguredRegistry = yield* Effect.sync(configuredNpmRegistry);
+      const baseDestination = resolvePublishDestination({
+        maybeManifestRegistry: maybeRegistry,
+        maybeConfiguredRegistry,
+      });
+      const verifiedBase = yield* verifyStandInRegistryDestination({
+        expectedRegistry: maybeExpectedRegistry.value,
+        maybeResolvedRegistry: baseDestination.maybeRegistry,
+        source: `${BASE_PACKAGE_DIR} (${baseDestination.source})`,
+      });
+      for (const platformPackage of platformPackages) {
+        const maybePlatformRegistry = yield* this.readPublishRegistry(platformPackage.packageDir);
+        const platformDestination = resolvePublishDestination({
+          maybeManifestRegistry: maybePlatformRegistry,
+          maybeConfiguredRegistry,
+        });
+        yield* verifyStandInRegistryDestination({
+          expectedRegistry: maybeExpectedRegistry.value,
+          maybeResolvedRegistry: platformDestination.maybeRegistry,
+          source: `${platformPackage.platform} (${platformDestination.source})`,
+        });
+      }
+      yield* Effect.log(
+        `Verified resolved registry destination ${verifiedBase} for ${name}@${stampedBase} and ${platformPackages.length} platform package(s) before any write`,
+      );
+    }
+
     // `plan` asked the same question when the build ran; an earlier run of this release may have finished since.
     if (yield* this.dependencies.Npm.versionExists({ spec: `${name}@${stampedBase}`, registry: maybeRegistry })) {
       yield* Effect.log(`${name}@${stampedBase} is already on ${registryName}, so an earlier run released it and there is nothing to publish`);
@@ -203,17 +234,17 @@ export class DeployerImpl
     // before publishing the remaining platforms.
     if (Arr.isReadonlyArrayNonEmpty(unpublished)) {
       const [first, ...rest] = unpublished;
-      const exists = yield* this.dependencies.Npm.packageExists(name);
+      const exists = yield* this.dependencies.Npm.packageExists({ name, registry: maybeRegistry });
       if (!exists) {
         yield* Effect.log(`${name} does not exist on the registry yet, so ${first.platform} publishes first to create it`);
-        yield* this.publishOne(first.platform, first.tarball.path, first.distTag);
-        yield* this.waitUntilVisible(name);
+        yield* this.publishOne({ label: first.platform, tarballPath: first.tarball.path, distTag: first.distTag, registry: maybeRegistry });
+        yield* this.waitUntilVisible({ name, registry: maybeRegistry });
       }
       const remaining = exists ? unpublished : rest;
       if (remaining.length > 0) {
         yield* Effect.log(`Publishing ${remaining.length} platform package(s) sequentially`);
         for (const p of remaining) {
-          yield* this.publishOne(p.platform, p.tarball.path, p.distTag);
+          yield* this.publishOne({ label: p.platform, tarballPath: p.tarball.path, distTag: p.distTag, registry: maybeRegistry });
         }
       }
     }
@@ -226,7 +257,7 @@ export class DeployerImpl
     }
 
     yield* Effect.log("Publishing base package");
-    yield* this.publishOne(BASE_PACKAGE_DIR, packed.baseTarball.path, baseTag);
+    yield* this.publishOne({ label: BASE_PACKAGE_DIR, tarballPath: packed.baseTarball.path, distTag: baseTag, registry: maybeRegistry });
     yield* Effect.log(`Published ${unpublished.length + 1} packages`);
   }
 
@@ -377,9 +408,10 @@ export class DeployerImpl
   }
 
   /** Polls until the registry reports the package, so the publishes that follow are updates. */
-  private *waitUntilVisible(name: string): EffectGen<void, string> {
+  private *waitUntilVisible(input: { readonly name: string; readonly registry: Option.Option<string> }): EffectGen<void, string> {
+    const { name, registry } = input;
     for (let attempt = 1; attempt <= 20; attempt++) {
-      if (yield* this.dependencies.Npm.packageExists(name)) {
+      if (yield* this.dependencies.Npm.packageExists({ name, registry })) {
         yield* Effect.log(`Registry shows ${name} (check ${attempt})`);
         return;
       }
@@ -395,10 +427,16 @@ export class DeployerImpl
     return tarball;
   }
 
-  private *publishOne(label: string, tarballPath: string, distTag: string): EffectGen<void, string> {
+  private *publishOne(input: {
+    readonly label: string;
+    readonly tarballPath: string;
+    readonly distTag: string;
+    readonly registry: Option.Option<string>;
+  }): EffectGen<void, string> {
+    const { label, tarballPath, distTag, registry } = input;
     yield* withCiStepTiming(
       `deploy:publish:${label}`,
-      Effect.gen(() => this.dependencies.Npm.publish({ tarballPath, tag: distTag })),
+      Effect.gen(() => this.dependencies.Npm.publish({ tarballPath, tag: distTag, registry })),
     );
     yield* Effect.log(`  - ${label} published`);
   }

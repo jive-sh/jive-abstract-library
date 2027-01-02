@@ -10,6 +10,9 @@ import { effunct } from "effective-modules";
 import { libraryModules } from "../index";
 import { NpmImpl } from "../npm/impl";
 import { Availability, type PlanReleaseInput, type SetupPackageRegistryInput } from "../npm/interface";
+import { EXPECTED_PUBLISH_REGISTRY_ENV } from "../npm/registry-destination";
+import { hostNpmPlatformLayer, startStandInRegistry } from "../npm/stand-in-registry";
+import { currentEnvironment } from "../os-platform/environment";
 import { OSPlatformImpl } from "../os-platform/impl";
 import type { SpawnProcessInput } from "../os-platform/interface";
 import { DeployerImpl } from "./impl";
@@ -848,4 +851,211 @@ describe("npm trusted publishing setup during deploy", () => {
     expect(missingContextInCi.commands.filter(({ args }) => args.includes("package-registry.package"))).toEqual([]);
     expect(missingContextInCi.commands.filter(({ args }) => isNpmSubcommand(args, "publish"))).toHaveLength(3);
   });
+});
+
+describe("publishing end-to-end against an isolated stand-in test registry", () => {
+  const ISOLATED_ENV_KEYS = [
+    EXPECTED_PUBLISH_REGISTRY_ENV,
+    "NPM_TOKEN",
+    "npm_config_registry",
+    "NPM_CONFIG_REGISTRY",
+    "CI",
+    "GITHUB_ACTIONS",
+    "JIVE_ORGANIZATION",
+    "GITHUB_REPOSITORY_OWNER",
+    "GITHUB_REPOSITORY",
+    "GITHUB_WORKFLOW_REF",
+    "JIVE_PIPELINE_CONTEXT",
+    "JIVE_DEPLOY_ENVIRONMENT",
+    "GITHUB_TOKEN",
+    "ACTIONS_ID_TOKEN_REQUEST_URL",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+  ] as const;
+
+  const setEnv = (name: string, maybeValue: Option.Option<string>) =>
+    Option.match(maybeValue, {
+      onNone: () => {
+        delete process.env[name];
+      },
+      onSome: (value) => {
+        process.env[name] = value;
+      },
+    });
+
+  async function withIsolatedPublishEnv<A>(overrides: Readonly<Record<string, string>>, body: () => Promise<A>): Promise<A> {
+    const saved = ISOLATED_ENV_KEYS.map((key) => [key, Option.fromUndefinedOr(process.env[key])] as const);
+    try {
+      for (const key of ISOLATED_ENV_KEYS) delete process.env[key];
+      for (const [key, value] of Object.entries(overrides)) process.env[key] = value;
+      return await body();
+    } finally {
+      for (const [key, maybePrev] of saved) setEnv(key, maybePrev);
+    }
+  }
+
+  function writeBuiltRelease(input: {
+    readonly dir: string;
+    readonly name: string;
+    readonly maybeBaseRegistry: Option.Option<string>;
+    readonly maybePlatformRegistry: Option.Option<string>;
+  }) {
+    const write = (folder: string, manifest: object) => {
+      mkdirSync(join(input.dir, "dist", folder), { recursive: true });
+      writeFileSync(join(input.dir, "dist", folder, "package.json"), JSON.stringify(manifest));
+    };
+    const publishConfigOf = (maybeRegistry: Option.Option<string>) =>
+      Option.match(maybeRegistry, {
+        onNone: () => ({}),
+        onSome: (registry) => ({ publishConfig: { access: "public", registry } }),
+      });
+    write("base", { name: input.name, version: "1.0.0-local", license: "MIT", ...publishConfigOf(input.maybeBaseRegistry) });
+    write("linux-x64", {
+      name: `${input.name}-linux-x64`,
+      version: "1.0.0-local-linux-x64",
+      license: "MIT",
+      os: ["linux"],
+      cpu: ["x64"],
+      files: ["multi-call-binary"],
+      ...publishConfigOf(input.maybePlatformRegistry),
+    });
+    writeFileSync(join(input.dir, "dist", "linux-x64", "multi-call-binary"), "#!/bin/sh\necho ok\n");
+  }
+
+  async function runRealDeploy(input: { readonly dir: string; readonly envOverrides: Readonly<Record<string, string>> }) {
+    const logs: Array<string> = [];
+    const capture = Logger.make(({ logLevel, message }) => {
+      logs.push(`${logLevel}: ${Array.isArray(message) ? message.join(" ") : String(message)}`);
+    });
+    const childEnv: Record<string, string> = {
+      ...pipe(
+        currentEnvironment(),
+        Record.remove("NPM_TOKEN"),
+        Record.remove("GITHUB_TOKEN"),
+        Record.remove("ACTIONS_ID_TOKEN_REQUEST_URL"),
+        Record.remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
+        Record.remove("JIVE_ORGANIZATION"),
+        Record.remove("GITHUB_REPOSITORY"),
+        Record.remove("GITHUB_ACTIONS"),
+        Record.remove("npm_config_registry"),
+        Record.remove("NPM_CONFIG_REGISTRY"),
+      ),
+      TMPDIR: scratch,
+      npm_config_cache: join(input.dir, "npm-cache"),
+      npm_config_update_notifier: "false",
+      BUN_CONFIG_REGISTRY: "http://127.0.0.1:1/",
+      ...input.envOverrides,
+    };
+    const layer = pipe(
+      DeployerImpl.Layer,
+      Layer.provideMerge(NpmImpl.Layer),
+      Layer.provideMerge(hostNpmPlatformLayer({ cwd: input.dir, env: childEnv })),
+      Layer.provideMerge(BunFileSystem.layer),
+      Layer.provideMerge(FetchHttpClient.layer),
+    );
+    const result = await withIsolatedPublishEnv(input.envOverrides, () =>
+      Effect.runPromise(
+        pipe(
+          Effect.result(
+            effunct(function* () {
+              yield* (yield* libraryModules.Deployer).deploy({
+                environment: "latest",
+                sourceCommitSha: "abcdef1234",
+                maybeJobSummaryPath: Option.none(),
+                maybeRepository: Option.none(),
+              });
+            })(),
+          ),
+          Effect.provide(layer),
+          Effect.provide(Logger.layer([capture])),
+        ),
+      ),
+    );
+    return { result, logs };
+  }
+
+  test("stops before any write when the resolved registry destination is missing or mismatched, then publishes cleanly to the verified stand-in registry", async () => {
+    const standIn = startStandInRegistry({ token: "deployer-stand-in-test-token" });
+    const packageName = "stand-in-deployer-fixture";
+
+    try {
+      // Negative test 1: missing destination stops before any write.
+      const missingDir = mkdtempSync(join(scratch, "stand-in-missing-"));
+      writeBuiltRelease({
+        dir: missingDir,
+        name: packageName,
+        maybeBaseRegistry: Option.none(),
+        maybePlatformRegistry: Option.none(),
+      });
+      const missing = await runRealDeploy({
+        dir: missingDir,
+        envOverrides: { [EXPECTED_PUBLISH_REGISTRY_ENV]: standIn.url, NPM_TOKEN: standIn.token },
+      });
+      expect(Result.isFailure(missing.result)).toBe(true);
+      expect(Result.isFailure(missing.result) && missing.result.failure).toContain("Refusing to write");
+      expect(Result.isFailure(missing.result) && missing.result.failure).toContain("is missing");
+      expect(standIn.writes).toEqual([]);
+
+      // Negative test 2: mismatched base destination stops before any write.
+      const mismatchedBaseDir = mkdtempSync(join(scratch, "stand-in-mismatch-base-"));
+      writeBuiltRelease({
+        dir: mismatchedBaseDir,
+        name: packageName,
+        maybeBaseRegistry: Option.some("https://registry.npmjs.org/"),
+        maybePlatformRegistry: Option.some(standIn.url),
+      });
+      const mismatchedBase = await runRealDeploy({
+        dir: mismatchedBaseDir,
+        envOverrides: { [EXPECTED_PUBLISH_REGISTRY_ENV]: standIn.url, NPM_TOKEN: standIn.token },
+      });
+      expect(Result.isFailure(mismatchedBase.result)).toBe(true);
+      expect(Result.isFailure(mismatchedBase.result) && mismatchedBase.result.failure).toContain("Refusing to write");
+      expect(Result.isFailure(mismatchedBase.result) && mismatchedBase.result.failure).toContain("does not match stand-in test registry");
+      expect(standIn.writes).toEqual([]);
+
+      // Negative test 3: mismatched platform destination stops before any write.
+      const mismatchedPlatformDir = mkdtempSync(join(scratch, "stand-in-mismatch-platform-"));
+      writeBuiltRelease({
+        dir: mismatchedPlatformDir,
+        name: packageName,
+        maybeBaseRegistry: Option.some(standIn.url),
+        maybePlatformRegistry: Option.some("http://127.0.0.1:1/"),
+      });
+      const mismatchedPlatform = await runRealDeploy({
+        dir: mismatchedPlatformDir,
+        envOverrides: { [EXPECTED_PUBLISH_REGISTRY_ENV]: standIn.url, NPM_TOKEN: standIn.token },
+      });
+      expect(Result.isFailure(mismatchedPlatform.result)).toBe(true);
+      expect(Result.isFailure(mismatchedPlatform.result) && mismatchedPlatform.result.failure).toContain("Refusing to write");
+      expect(Result.isFailure(mismatchedPlatform.result) && mismatchedPlatform.result.failure).toContain("does not match stand-in test registry");
+      expect(standIn.writes).toEqual([]);
+
+      // Positive test: verified destination publishes platform + base through real npm pack, npm publish, npm view and HEAD tarball verification.
+      const validDir = mkdtempSync(join(scratch, "stand-in-valid-"));
+      writeBuiltRelease({
+        dir: validDir,
+        name: packageName,
+        maybeBaseRegistry: Option.some(standIn.url),
+        maybePlatformRegistry: Option.some(standIn.url),
+      });
+      const published = await runRealDeploy({
+        dir: validDir,
+        envOverrides: {
+          [EXPECTED_PUBLISH_REGISTRY_ENV]: standIn.url,
+          NPM_TOKEN: standIn.token,
+          npm_config_registry: standIn.url,
+        },
+      });
+      expect(Result.isSuccess(published.result)).toBe(true);
+      expect(published.logs.some((line) => line.includes(`Verified resolved registry destination ${standIn.url}`))).toBe(true);
+      expect(standIn.writes).toHaveLength(2);
+      expect(standIn.publishedVersions(packageName)).toEqual(["1.0.0-latest-linux-x64", "1.0.0"]);
+      expect(standIn.distTags(packageName)).toEqual({
+        "latest-linux-x64": "1.0.0-latest-linux-x64",
+        latest: "1.0.0",
+      });
+      expect(standIn.tarballDownloads.some((entry) => entry.method === "HEAD" && entry.status === 200)).toBe(true);
+    } finally {
+      await standIn.stop();
+    }
+  }, 120_000);
 });

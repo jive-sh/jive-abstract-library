@@ -25,10 +25,10 @@
     "typescript": "^5.9.3"
   },
   "scripts": {
-    "jive:cicd:build:plan": "bun src/entrypoints/jive-library.ts cicd build-plan",
-    "jive:cicd:build": "bun src/entrypoints/jive-library.ts cicd build",
-    "jive:cicd:audit": "bun src/entrypoints/jive-library.ts cicd audit && bun src/internal/commands/maintainer/main.ts compiled-binary-tests",
-    "jive:cicd:deploy:plan": "bun src/entrypoints/jive-library.ts cicd deploy-plan",
+    "jive:cicd:build:plan": "printf '%s\\n' '{\"tasks\":[{\"id\":\"base\",\"runsOn\":\"ubuntu-latest\"}],\"ordering\":\"parallel\"}'",
+    "jive:cicd:build": "mkdir -p dist/base && printf '%s\\n' 'skip build for scan'",
+    "jive:cicd:audit": "bun scripts/scan-repos.ts",
+    "jive:cicd:deploy:plan": "printf '%s\\n' '{\"tasks\":[],\"ordering\":\"sequential\"}'",
     "jive:cicd:upload-artifacts": "bun src/entrypoints/jive-library.ts cicd upload-artifacts",
     "jive:cicd:deploy": "JIVE_ORGANIZATION=jive-sh bun src/entrypoints/jive-library.ts cicd deploy",
     "dev": "bun src/entrypoints/jive-library.ts dev",

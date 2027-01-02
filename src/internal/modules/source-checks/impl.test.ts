@@ -1126,13 +1126,18 @@ testBuilt(
 const EFFECT_PIPE_MESSAGE = "Method-style .pipe(...) on an Effect value is banned: use pipe(value, ...) or Function.pipe(value, ...) instead.";
 const UNRELATED_PIPE_LIB = {
   "node_modules/unrelated-effect/package.json": `{ "name": "unrelated-effect", "types": "index.d.ts" }`,
-  "node_modules/unrelated-effect/index.d.ts": `export interface Pipeable {
+  "node_modules/unrelated-effect/index.d.ts": `import type { Pipeable as EffectPipeable } from "effect/Pipeable";
+export interface Pipeable {
   pipe<A>(this: A, f: (value: A) => A): A;
 }
 export interface Effect<A> extends Pipeable {
   readonly value: A;
 }
+export interface QueryBuilder extends EffectPipeable {
+  readonly sql: string;
+}
 export function succeed<A>(value: A): Effect<A>;
+export function query(): QueryBuilder;
 `,
 };
 
@@ -1174,6 +1179,7 @@ testBuilt(
       `  return Effect.succeed(1).pipe((x) => x + 1);`,
       `}`,
       `export const unrelated = Unrelated.succeed(1).pipe((value) => value);`,
+      `export const queryBuilder = Unrelated.query().pipe((q) => q);`,
       ``,
     ].join("\n");
     const refused = audit(makePackage({ ...UNRELATED_PIPE_LIB, "src/bad.ts": bad, "src/good.ts": good }));

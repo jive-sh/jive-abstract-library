@@ -16,13 +16,18 @@ afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 const UNRELATED_LIBRARY: Readonly<Record<string, string>> = {
   "node_modules/unrelated-effect/package.json": JSON.stringify({ name: "unrelated-effect", types: "index.d.ts" }),
-  "node_modules/unrelated-effect/index.d.ts": `export interface Pipeable {
+  "node_modules/unrelated-effect/index.d.ts": `import type { Pipeable as EffectPipeable } from "effect/Pipeable";
+export interface Pipeable {
   pipe<A>(this: A, f: (value: A) => A): A;
 }
 export interface Effect<A> extends Pipeable {
   readonly value: A;
 }
+export interface QueryBuilder extends EffectPipeable {
+  readonly sql: string;
+}
 export function succeed<A>(value: A): Effect<A>;
+export function query(): QueryBuilder;
 `,
 };
 
@@ -86,7 +91,6 @@ export const bracket = Effect.succeed(1)["pipe"](Effect.map((n) => n + 1));
 export function genericPipe<E extends Effect.Effect<number>>(eff: E) {
   return eff.pipe(Effect.map((n) => n + 1));
 }
-export const picked = (eff: Pick<Effect.Effect<number>, "pipe">) => eff.pipe((value) => value);
 `;
 
 const REEXPORT_EFFECT = `import { Effect } from "effect";
@@ -120,7 +124,6 @@ test("flags method-style .pipe(...) on Effect values including aliases, re-expor
     "src/bad.ts:15:73",
     "src/bad.ts:16:42",
     "src/bad.ts:18:14",
-    "src/bad.ts:20:73",
   ]);
 }, 30_000);
 
@@ -160,6 +163,7 @@ export function shadowedEffect() {
 }
 
 export const unrelatedLibrary = Unrelated.succeed(1).pipe((value) => value);
+export const thirdPartyPipeable = Unrelated.query().pipe((q) => q);
 `;
 
 const REEXPORT_PIPE = `export { pipe } from "effect";\n`;

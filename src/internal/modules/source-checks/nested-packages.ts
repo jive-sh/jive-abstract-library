@@ -133,7 +133,7 @@ function* findUnconfigured(
 }
 
 /** The packages inside this one: each folder the files are in, below the package's root, that holds a package.json of its own. */
-function* findNestedPackages(input: PackageFiles): EffectGen<ReadonlyArray<string>, string, FileSystem.FileSystem> {
+export function* findNestedPackages(input: PackageFiles): EffectGen<ReadonlyArray<string>, string, FileSystem.FileSystem> {
   const { rootDir, files } = input;
   const fs = yield* FileSystem.FileSystem;
   const folders = Arr.dedupe(files.flatMap((file) => foldersOf({ rootDir, file }))).filter((folder) => folder !== rootDir);

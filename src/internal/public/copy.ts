@@ -1,4 +1,4 @@
-import { Effect, FileSystem, Option, PlatformError } from "effect";
+import { Effect, FileSystem, Option, PlatformError, pipe } from "effect";
 import { posix, relative, resolve, sep } from "node:path";
 import {
   BIN_DIR,
@@ -67,29 +67,32 @@ function isReserved(path: string, reservedPaths: ReadonlyArray<string>): boolean
  * folders are never entered, and a folder reached twice through a symlink is listed once.
  */
 export function listCopyableEntries(input: CopyablePathsInput): Effect.Effect<ReadonlyArray<CopyEntry>, string, FileSystem.FileSystem> {
-  return Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const reservedPaths = [...RESERVED_COPY_PATHS, ...input.extraReservedPaths];
-    const visited = new Set<string>();
-    const entries: Array<CopyEntry> = [];
+  return pipe(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const reservedPaths = [...RESERVED_COPY_PATHS, ...input.extraReservedPaths];
+      const visited = new Set<string>();
+      const entries: Array<CopyEntry> = [];
 
-    const walk = (dir: string): Effect.Effect<void, PlatformError.PlatformError> =>
-      Effect.gen(function* () {
-        const real = yield* fs.realPath(dir);
-        if (visited.has(real)) return;
-        visited.add(real);
-        for (const child of [...(yield* fs.readDirectory(dir))].sort()) {
-          const absolute = resolve(dir, child);
-          const path = relative(input.rootDir, absolute).split(sep).join("/");
-          if (isReserved(path, reservedPaths)) continue;
-          const kind: CopyKind = (yield* fs.stat(absolute)).type === "Directory" ? "folder" : "file";
-          entries.push({ path, kind });
-          if (kind === "folder") yield* walk(absolute);
-        }
-      });
-    yield* walk(input.rootDir);
-    return entries.sort((a, b) => a.path.localeCompare(b.path));
-  }).pipe(Effect.mapError((e) => (typeof e === "string" ? e : e.message)));
+      const walk = (dir: string): Effect.Effect<void, PlatformError.PlatformError> =>
+        Effect.gen(function* () {
+          const real = yield* fs.realPath(dir);
+          if (visited.has(real)) return;
+          visited.add(real);
+          for (const child of [...(yield* fs.readDirectory(dir))].sort()) {
+            const absolute = resolve(dir, child);
+            const path = relative(input.rootDir, absolute).split(sep).join("/");
+            if (isReserved(path, reservedPaths)) continue;
+            const kind: CopyKind = (yield* fs.stat(absolute)).type === "Directory" ? "folder" : "file";
+            entries.push({ path, kind });
+            if (kind === "folder") yield* walk(absolute);
+          }
+        });
+      yield* walk(input.rootDir);
+      return entries.sort((a, b) => a.path.localeCompare(b.path));
+    }),
+    Effect.mapError((e) => (typeof e === "string" ? e : e.message)),
+  );
 }
 
 /** The paths `listCopyableEntries` finds, which the generated schema offers as `jive.library.copy`'s only values. */

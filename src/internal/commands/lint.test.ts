@@ -44,6 +44,10 @@ const TYPED_ONLY = [
   { rule: "no-inferred-nullish", text: UNLISTED },
   { rule: "no-nullable-object", text: "export const environment = { ...process.env };\n" },
   { rule: "maybe-prefix", text: 'import { Option } from "effect";\n\nexport const age = Option.some(1);\n' },
+  {
+    rule: "no-effect-pipe-method",
+    text: 'import { Effect } from "effect";\n\nexport const program = Effect.succeed(1).pipe(Effect.map((n) => n + 1));\n',
+  },
 ];
 
 describe("a package with only a finding of a type-aware rule", () => {

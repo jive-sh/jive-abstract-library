@@ -40,7 +40,7 @@ const Jobs = Schema.Struct({
     }),
   ),
 });
-const Dependencies = Schema.Record(Schema.String, Schema.String).pipe(Schema.withDecodingDefaultKey(Effect.succeed({})));
+const Dependencies = pipe(Schema.Record(Schema.String, Schema.String), Schema.withDecodingDefaultKey(Effect.succeed({})));
 const Manifest = Schema.Struct({ name: Schema.OptionFromOptionalKey(Schema.String), dependencies: Dependencies, devDependencies: Dependencies });
 
 function* gh(args: ReadonlyArray<string>): EffectGen<Result.Result<string, string>, string, LibraryModules.OSPlatform> {

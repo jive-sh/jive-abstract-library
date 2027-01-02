@@ -148,7 +148,7 @@ function makePackage(files: Readonly<Record<string, string>>): string {
   for (const dependency of ["effect", "effective-modules", "@types", "bun-types", "typescript"])
     symlinkSync(join(root, "node_modules", dependency), join(dir, "node_modules", dependency));
   // Forced, as a package that tracks a file its .gitignore lists did.
-  const tracked = Object.keys(all).filter((path) => !path.startsWith("../") && !/node_modules\/(?:third-party|convex)\//.test(path));
+  const tracked = Object.keys(all).filter((path) => !path.startsWith("../") && !/node_modules\/(?:third-party|convex|unrelated-effect)\//.test(path));
   expect(run({ cmd: ["git", "init", "--quiet"], cwd: dir })).toMatchObject({ exitCode: 0 });
   expect(run({ cmd: ["git", "add", "--force", "--", ...tracked], cwd: dir })).toMatchObject({ exitCode: 0 });
   return dir;
@@ -1119,6 +1119,121 @@ testBuilt(
     const { exitCode, output } = audit(makePackage({ "src/kept.ts": `${UNRUN_HEAD}${UNRUN_KEPT}`, "src/kept.test.ts": UNRUN_KEPT_TEST }));
     expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
     expect(output).toContain("0 problem(s) in 4 files");
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+const EFFECT_PIPE_MESSAGE = "Method-style .pipe(...) on an Effect value is banned: use pipe(value, ...) or Function.pipe(value, ...) instead.";
+const UNRELATED_PIPE_LIB = {
+  "node_modules/unrelated-effect/package.json": `{ "name": "unrelated-effect", "types": "index.d.ts" }`,
+  "node_modules/unrelated-effect/index.d.ts": `import type { Pipeable as EffectPipeable } from "effect/Pipeable";
+export interface Pipeable {
+  pipe<A>(this: A, f: (value: A) => A): A;
+}
+export interface Effect<A> extends Pipeable {
+  readonly value: A;
+}
+export interface QueryBuilder extends EffectPipeable {
+  readonly sql: string;
+}
+export function succeed<A>(value: A): Effect<A>;
+export function query(): QueryBuilder;
+`,
+};
+
+testBuilt(
+  "reports method-style Effect .pipe(...) chains and accepts functional pipe, Function.pipe, Node streams, shadowed names and unrelated libraries",
+  () => {
+    const bad = [
+      `import { Effect, Option } from "effect";`,
+      `export const copyStyle = Effect.gen(function* () {`,
+      `  return yield* Effect.succeed("ok");`,
+      `}).pipe(Effect.mapError(String));`,
+      `export const maybeIncremented = Option.some(1).pipe(Option.map((n) => n + 1));`,
+      ``,
+    ].join("\n");
+    const good = [
+      `import { Effect, Function, Function as Fn, pipe, pipe as runPipe } from "effect";`,
+      `import type { Readable, Writable } from "node:stream";`,
+      `import * as Unrelated from "unrelated-effect";`,
+      ``,
+      `export const withPipe = pipe(`,
+      `  Effect.succeed(1),`,
+      `  Effect.map((n) => n + 1),`,
+      `);`,
+      `export const withAlias = runPipe(`,
+      `  Effect.succeed(1),`,
+      `  Effect.map((n) => n + 1),`,
+      `);`,
+      `export const withFn = Function.pipe(`,
+      `  Effect.succeed(1),`,
+      `  Effect.map((n) => n + 1),`,
+      `);`,
+      `export const withFnAlias = Fn.pipe(`,
+      `  Effect.succeed(1),`,
+      `  Effect.map((n) => n + 1),`,
+      `);`,
+      `export const streamPipe = (readable: Readable, writable: Writable) => readable.pipe(writable);`,
+      `export function shadowed() {`,
+      `  const Effect = { succeed: (n: number) => ({ pipe: (f: (x: number) => number) => f(n) }) };`,
+      `  return Effect.succeed(1).pipe((x) => x + 1);`,
+      `}`,
+      `export const unrelated = Unrelated.succeed(1).pipe((value) => value);`,
+      `export const queryBuilder = Unrelated.query().pipe((q) => q);`,
+      ``,
+    ].join("\n");
+    const refused = audit(makePackage({ ...UNRELATED_PIPE_LIB, "src/bad.ts": bad, "src/good.ts": good }));
+    expect(refused).toMatchObject({ exitCode: 1 });
+    expect(findingsAt(refused.output, "src/bad.ts:4").join("\n")).toContain(`${EFFECT_PIPE_MESSAGE}  no-effect-pipe-method`);
+    expect(findingsAt(refused.output, "src/bad.ts:5").join("\n")).toContain(`${EFFECT_PIPE_MESSAGE}  no-effect-pipe-method`);
+    expect(refused.output).not.toContain("at src/good.ts:");
+
+    const clean = audit(makePackage({ ...UNRELATED_PIPE_LIB, "src/good.ts": good }));
+    expect(clean).toMatchObject({ exitCode: 0 });
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+testBuilt(
+  "reports mixed namespace and named imports of Effect within a package while accepting either consistent style and keeping import/extensions",
+  () => {
+    const mixed = audit(
+      makePackage({
+        "src/program.ts": `import * as e from "effect";\nexport const program = e.pipe(e.Effect.succeed(1), e.Effect.map((n) => n + 1));\n`,
+        "src/other.ts": `import * as e from "effect";\nexport const maybeOther = e.Option.some(1);\n`,
+        "design/src/index.ts": `import { Effect } from "effect";\nexport const design = Effect.void;\n`,
+      }),
+    );
+    expect(mixed).toMatchObject({ exitCode: 1 });
+    expect(findingsAt(mixed.output, "design/src/index.ts:1").join("\n")).toContain("consistent-effect-imports");
+    expect(mixed.output).not.toContain("at src/program.ts:");
+
+    const consistentNamespace = audit(
+      makePackage({
+        "src/program.ts": [
+          `import * as e from "effect";`,
+          `import { HttpClient } from "effect/http";`,
+          `export const program = [`,
+          `  e.pipe(`,
+          `    e.Effect.succeed(1),`,
+          `    e.Effect.map((n) => n + 1),`,
+          `  ),`,
+          `  HttpClient,`,
+          `];`,
+          ``,
+        ].join("\n"),
+        "design/src/index.ts": `import * as e from "effect";\nexport const design = e.Effect.void;\n`,
+      }),
+    );
+    expect(consistentNamespace).toMatchObject({ exitCode: 0 });
+
+    const withRelativeExt = audit(
+      makePackage({
+        "src/program.ts": `import * as e from "effect";\nimport { greeting } from "./greeting.ts";\nexport const program = [e.Effect.void, greeting];\n`,
+      }),
+    );
+    expect(withRelativeExt).toMatchObject({ exitCode: 1 });
+    expect(findingsAt(withRelativeExt.output, "src/program.ts:2").join("\n")).toContain("import/extensions");
   },
   AUDIT_TIMEOUT_MS,
 );

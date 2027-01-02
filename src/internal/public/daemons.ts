@@ -1,4 +1,4 @@
-import { Effect, FileSystem } from "effect";
+import { Effect, FileSystem, pipe } from "effect";
 import { basename, resolve } from "node:path";
 import { DAEMON_SOURCE_DIR } from "../common/constants";
 
@@ -13,17 +13,20 @@ const SOURCE_SUFFIX = ".ts";
 const TEST_SUFFIX = ".test.ts";
 
 export function discoverDaemonNames(rootDir: string): Effect.Effect<ReadonlyArray<string>, string, FileSystem.FileSystem> {
-  return Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const dir = resolve(rootDir, DAEMON_SOURCE_DIR);
-    if (!(yield* fs.exists(dir))) return [];
+  return pipe(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = resolve(rootDir, DAEMON_SOURCE_DIR);
+      if (!(yield* fs.exists(dir))) return [];
 
-    const children = yield* fs.readDirectory(dir);
-    return [...children]
-      .filter((child) => child.endsWith(SOURCE_SUFFIX) && !child.endsWith(TEST_SUFFIX))
-      .map((child) => basename(child, SOURCE_SUFFIX))
-      .sort();
-  }).pipe(Effect.mapError((e) => (typeof e === "string" ? e : e.message)));
+      const children = yield* fs.readDirectory(dir);
+      return [...children]
+        .filter((child) => child.endsWith(SOURCE_SUFFIX) && !child.endsWith(TEST_SUFFIX))
+        .map((child) => basename(child, SOURCE_SUFFIX))
+        .sort();
+    }),
+    Effect.mapError((e) => (typeof e === "string" ? e : e.message)),
+  );
 }
 
 /** The package being worked on: the working directory, since the dev server is run from a package root. */

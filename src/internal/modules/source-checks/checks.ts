@@ -3,10 +3,11 @@ import type { EffectGen } from "effective-modules";
 import { TYPESCRIPT_FILE } from "../typescript/tsconfig";
 import { libraryModules, type LibraryModules } from "../index";
 import { declaresConvex } from "./convex-scans";
+import { findMixedEffectImports } from "./effect-imports";
 import type { PackageFiles } from "./package-files";
 import { formatChange } from "./format-change";
 import { bunToolCommand, listedPaths, named, runBunTool } from "./shipped-bun";
-import type { Finding } from "./typed-rule";
+import { type Finding, byPlace } from "./typed-rule";
 import { type TypedProblems, findTypedProblems } from "./typed-rules";
 
 /** The files the rules that read types check: the TypeScript files among `files` whose types are known. */
@@ -17,6 +18,8 @@ type TypedProblemsOnce = Effect.Effect<TypedProblems, string, LibraryModules.OSP
 
 /** The files `bun lint` reads in a package. */
 export interface CheckedPackage extends PackageFiles {
+  /** Every file `bun lint` reads in the package, even when `files` is only a requested subset. */
+  readonly everyFile: ReadonlyArray<string>;
   /** Those among them whose types can't be known, which the rules that need types leave out. */
   readonly untyped: ReadonlyArray<string>;
   /** Whether `files` is only part of what `bun lint` reads in the package, so that it has to be told which. */
@@ -111,16 +114,19 @@ export function printFinding({ rule, path, line, column, lineText, message }: Fi
 const typedRules: SourceCheck = {
   name: "type-aware rules",
   timingStep: "audit:type-aware-lint",
-  *run({ files, untyped, typedProblems }) {
+  *run({ rootDir, files, everyFile, untyped, typedProblems }) {
     const typed = typedFilesOf({ files, untyped });
-    if (typed.length === 0) {
+    const importFindings = yield* findMixedEffectImports({ rootDir, files: everyFile, reportedFiles: files });
+    if (typed.length === 0 && importFindings.length === 0) {
       yield* Effect.log("Nothing for these rules to check: no TypeScript file whose types are known");
       return;
     }
-    const findings = (yield* typedProblems).typed;
+    const typedFindings = typed.length === 0 ? [] : (yield* typedProblems).typed;
+    const findings = byPlace([...typedFindings, ...importFindings]);
     const annotated = Option.isSome(yield* (yield* libraryModules.OSPlatform).readEnv("GITHUB_ACTIONS"));
     for (const finding of findings) yield* Effect.log(printFinding(finding, { annotated }));
-    yield* Effect.log(`${findings.length} problem(s) in ${typed.length} files`);
+    const checkedCount = typed.length > 0 ? typed.length : files.length;
+    yield* Effect.log(`${findings.length} problem(s) in ${checkedCount} files`);
     if (findings.length > 0) return yield* Effect.fail(FIX_TYPED_FINDINGS);
   },
 };

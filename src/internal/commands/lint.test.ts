@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { currentEnvironment } from "../common/environment";
+import { currentEnvironment } from "../modules/os-platform/environment";
 
 const PACKAGE_ROOT = resolve(import.meta.dir, "../../..");
 const TIMEOUT_MS = 60_000;

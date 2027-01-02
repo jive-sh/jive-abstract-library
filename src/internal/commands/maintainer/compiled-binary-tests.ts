@@ -1,15 +1,26 @@
-/** This library's integration tests run after the ordinary platform audit. No fixture becomes part of its dist/ artifact. */
 import { BunFileSystem } from "@effect/platform-bun";
-import { Effect, FileSystem, Option, Record, Result, pipe } from "effect";
+import { Effect, FileSystem, Layer, Option, Record, Schema, type Scope, pipe } from "effect";
+import type { EffectGen } from "effective-modules";
 import { FetchHttpClient, HttpClient } from "effect/http";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { checkEnvironment, environmentVariable } from "../src/internal/common/environment";
-import { BUILD_TARGET_ENV_VAR_NAME } from "../src/internal/common/pipeline-context";
-import { findPlatformById } from "../src/internal/modules/builder/interface";
+import { name as PACKAGE_NAME } from "../../../../package.json";
+import { PACKAGE_JSON_FILE } from "../../common/constants";
+import { findPlatformById } from "../../modules/builder/interface";
+import { checkEnvironment, environmentVariable } from "../../modules/os-platform/environment";
+import { readManifestFile } from "../../modules/package/manifest-file";
+import { runWithLayer } from "../../public/cicd-command";
+import { command } from "../../public/cli/tree";
+import { packageRootDir } from "../../public/daemons";
+import { BUILD_TARGET_ENV_VAR_NAME } from "../../public/pipeline-context";
 
-const ROOT = resolve(import.meta.dir, "..");
+/**
+ * This library's integration tests, which its own audit runs after the ordinary platform audit: the tests that need the
+ * compiled binary, installs of the built package on macOS and Windows, and shell completion in every shell of the leg. No
+ * fixture becomes part of its dist/ artifact.
+ */
+
 const AUDIT_TEST_FILE = "./src/internal/commands/cicd/audit.test.ts";
 /** The Windows tests in audit.test.ts start with "on Windows". */
 const TEST_ARGS_BY_TARGET: Readonly<Record<string, ReadonlyArray<string>>> = {
@@ -17,13 +28,13 @@ const TEST_ARGS_BY_TARGET: Readonly<Record<string, ReadonlyArray<string>>> = {
   "windows-x64": [AUDIT_TEST_FILE, "--test-name-pattern", "^on Windows"],
 };
 
-const runCompiledTests = Effect.gen(function* () {
+function* runCompiledTests(root: string): EffectGen<void, string> {
   const maybeTestArgs = Option.flatMap(environmentVariable(BUILD_TARGET_ENV_VAR_NAME), (target) => Record.get(TEST_ARGS_BY_TARGET, target.trim()));
   if (Option.isNone(maybeTestArgs)) return;
 
   const child = yield* Effect.sync(() =>
     Bun.spawnSync(["bun", "test", ...maybeTestArgs.value], {
-      cwd: ROOT,
+      cwd: root,
       env: Record.remove(checkEnvironment(), BUILD_TARGET_ENV_VAR_NAME),
       stdout: "inherit",
       stderr: "inherit",
@@ -32,17 +43,17 @@ const runCompiledTests = Effect.gen(function* () {
   if (child.exitCode !== 0) {
     return yield* Effect.fail(`compiled-binary tests exited with code ${child.exitCode}`);
   }
-});
+}
 
-const runInstallTests = Effect.gen(function* () {
+function* runInstallTests(root: string): EffectGen<void, string> {
   const maybeTarget = environmentVariable(BUILD_TARGET_ENV_VAR_NAME);
   if (Option.isNone(maybeTarget)) return;
   const target = maybeTarget.value.trim();
   if (!["darwin-arm64", "darwin-x64", "windows-x64"].includes(target)) return;
   const exitCode = yield* Effect.sync(() => {
-    const root = mkdtempSync(join(tmpdir(), "library-install-"));
+    const scratch = mkdtempSync(join(tmpdir(), "library-install-"));
     try {
-      const home = realpathSync(root);
+      const home = realpathSync(scratch);
       const cwd = join(home, "fixture");
       mkdirSync(cwd);
       const system = Record.getSomes({
@@ -51,56 +62,74 @@ const runInstallTests = Effect.gen(function* () {
         COMSPEC: environmentVariable("COMSPEC"),
         PATHEXT: environmentVariable("PATHEXT"),
       });
-      return Bun.spawnSync([process.execPath, resolve(ROOT, "scripts/audit-package-install.ts"), target], {
+      return Bun.spawnSync([process.execPath, resolve(root, "scripts/audit-package-install.ts"), target], {
         cwd,
         env: { ...system, CI: "1", HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, TEMP: home, TMP: home, TMPDIR: home },
         stdout: "inherit",
         stderr: "inherit",
       }).exitCode;
     } finally {
-      rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+      rmSync(scratch, { recursive: true, force: true, maxRetries: 5 });
     }
   });
   if (exitCode !== 0) return yield* Effect.fail(`package install tests exited with code ${exitCode}`);
-});
+}
 
 // The upstream standalone release contains one executable. Pin the asset digest independently of the download.
 // https://api.github.com/repos/fish-shell/fish-shell/releases/assets/926582725
 const FISH_URL = "https://github.com/fish-shell/fish-shell/releases/download/4.10.0/fish-4.10.0-linux-x86_64.tar.xz";
 const FISH_SHA256 = "94536e26ee0edfc849ca6fa51dd43250365d3f26f17340a1d54af1749c8ffae6";
 
-const downloadFish = Effect.gen(function* () {
+function* downloadFish(): EffectGen<Uint8Array, string, HttpClient.HttpClient> {
   const client = yield* HttpClient.HttpClient;
-  const response = yield* client.get(FISH_URL);
+  const response = yield* pipe(
+    client.get(FISH_URL),
+    Effect.mapError((e) => `fish download failed: ${e.message}`),
+  );
   if (response.status !== 200) return yield* Effect.fail(`fish download returned HTTP ${response.status}`);
-  return new Uint8Array(yield* response.arrayBuffer);
-});
+  return new Uint8Array(
+    yield* pipe(
+      response.arrayBuffer,
+      Effect.mapError((e) => `fish download failed: ${e.message}`),
+    ),
+  );
+}
 
-const linuxX64Fish = Effect.gen(function* () {
-  const archive = yield* pipe(downloadFish, Effect.timeout("60 seconds"));
+function* linuxX64Fish(): EffectGen<string, string, HttpClient.HttpClient | FileSystem.FileSystem | Scope.Scope> {
+  const archive = yield* pipe(
+    Effect.gen(downloadFish),
+    Effect.timeout("60 seconds"),
+    Effect.mapError((e) => (typeof e === "string" ? e : `fish download: ${e.message}`)),
+  );
   const digest = new Bun.CryptoHasher("sha256").update(archive).digest("hex");
   if (digest !== FISH_SHA256) return yield* Effect.fail(`fish archive SHA-256 mismatch: expected ${FISH_SHA256}, got ${digest}`);
   yield* Effect.log(`Verified ${FISH_URL} (SHA-256 ${digest})`);
 
   // The scope covers the test process too. Only the fish fixture receives the absolute path, even if fish is already installed.
   const fs = yield* FileSystem.FileSystem;
-  const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "library-fish-" });
+  const cwd = yield* pipe(
+    fs.makeTempDirectoryScoped({ prefix: "library-fish-" }),
+    Effect.mapError((e) => e.message),
+  );
   const file = join(cwd, "fish.tar.xz");
-  yield* fs.writeFile(file, archive);
+  yield* pipe(
+    fs.writeFile(file, archive),
+    Effect.mapError((e) => e.message),
+  );
   const extracted = yield* Effect.try({
     try: () => Bun.spawnSync(["/usr/bin/tar", "-xf", file, "--no-same-owner", "--no-same-permissions", "fish"], { cwd, env: { PATH: "/usr/bin:/bin" } }),
     catch: (cause) => `could not start tar for fish: ${String(cause)}`,
   });
   if (extracted.exitCode !== 0) return yield* Effect.fail(`fish extraction failed: ${extracted.stderr.toString()}`);
   return join(cwd, "fish");
-});
+}
 
 /** Run independently of base's changed-file selection. Bun exits zero for skipped tests and filters that match nothing. */
-const runCompletionTests = Effect.gen(function* () {
+function* runCompletionTests(root: string): EffectGen<void, string, HttpClient.HttpClient | FileSystem.FileSystem | Scope.Scope> {
   const maybePlatform = Option.flatMap(environmentVariable(BUILD_TARGET_ENV_VAR_NAME), (target) => findPlatformById(target.trim()));
   if (Option.isNone(maybePlatform)) return;
   const { id, os } = maybePlatform.value;
-  const maybeFish = id === "linux-x64" ? Option.some(yield* linuxX64Fish) : Option.fromNullOr(Bun.which("fish"));
+  const maybeFish = id === "linux-x64" ? Option.some(yield* linuxX64Fish()) : Option.fromNullOr(Bun.which("fish"));
   const suites = [{ executable: "pwsh", name: "PowerShell", tests: 1 }];
   if (os !== "win32") {
     suites.push({ executable: "bash", name: "bash", tests: 2 });
@@ -115,7 +144,7 @@ const runCompletionTests = Effect.gen(function* () {
   const child = yield* Effect.try({
     try: () =>
       Bun.spawnSync([process.execPath, "test", "./src/internal/modules/shell-completion/scripts.test.ts", "--test-name-pattern", pattern], {
-        cwd: ROOT,
+        cwd: root,
         env: {
           ...Record.remove(checkEnvironment(), BUILD_TARGET_ENV_VAR_NAME),
           ...Record.getSomes({ JIVE_TEST_FISH: maybeFish }),
@@ -135,19 +164,30 @@ const runCompletionTests = Effect.gen(function* () {
     const passed = lines.filter((line) => line.startsWith(`(pass) ${name} > `)).length;
     if (passed < tests) return yield* Effect.fail(`${id}: expected at least ${tests} passing ${name} completion tests, got ${passed}`);
   }
-});
-
-const result = await Effect.runPromise(
-  pipe(
-    runCompiledTests,
-    Effect.andThen(runInstallTests),
-    Effect.andThen(runCompletionTests),
-    Effect.scoped,
-    Effect.provide([BunFileSystem.layer, FetchHttpClient.layer]),
-    Effect.result,
-  ),
-);
-if (Result.isFailure(result)) {
-  process.stderr.write(`✗ ${result.failure}\n`);
-  process.exit(1);
 }
+
+const Named = Schema.Struct({ name: Schema.OptionFromOptionalKey(Schema.String) });
+
+/** This library's own repository, where its test files are: the tests run there and nowhere else. */
+function* libraryRoot(): EffectGen<string, string, FileSystem.FileSystem> {
+  const root = yield* packageRootDir;
+  const { name } = yield* pipe(
+    Schema.decodeUnknownEffect(Named)(yield* readManifestFile(resolve(root, PACKAGE_JSON_FILE))),
+    Effect.mapError((e) => `${resolve(root, PACKAGE_JSON_FILE)} can't be read: ${e.message}`),
+  );
+  return Option.contains(name, PACKAGE_NAME) ? root : yield* Effect.fail(`this runs ${PACKAGE_NAME}'s own tests, so only in its own repository`);
+}
+
+/** `maintainer compiled-binary-tests` (main.ts): what this library's own audit runs after `cicd audit` on each leg. */
+export const compiledBinaryTests = command({
+  description: `run ${PACKAGE_NAME}'s tests of its compiled binary, its installs and its shell completion on this JIVE_BUILD_TARGET leg, in its own repository`,
+  flags: {},
+  *run() {
+    yield* runWithLayer(Layer.mergeAll(BunFileSystem.layer, FetchHttpClient.layer), function* () {
+      const root = yield* libraryRoot();
+      yield* runCompiledTests(root);
+      yield* runInstallTests(root);
+      yield* Effect.scoped(Effect.gen(() => runCompletionTests(root)));
+    });
+  },
+});

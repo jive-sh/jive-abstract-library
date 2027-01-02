@@ -1,5 +1,5 @@
 import { Array as Arr, Option, Record as Rec, Schema, String as Str, pipe } from "effect";
-import { DEPLOY_ENVIRONMENT_ENV_VAR_NAME, PIPELINE_CONTEXT_ENV_VAR_NAME } from "../../common/pipeline-context";
+import { DEPLOY_ENVIRONMENT_ENV_VAR_NAME, PIPELINE_CONTEXT_ENV_VAR_NAME } from "../../public/pipeline-context";
 import { buildCiTelemetryCliEnv, redactCiTelemetryText, resolveCiOrganization } from "../../public/ci-telemetry";
 import { isEnvironment, LOCAL_ENVIRONMENT } from "../../public/manifest";
 import type { SetupPackageRegistryInput } from "./interface";

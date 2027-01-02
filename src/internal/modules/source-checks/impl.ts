@@ -3,14 +3,15 @@ import { implementing, type EffectGen } from "effective-modules";
 import { dirname, resolve } from "node:path";
 import { name as PACKAGE_NAME } from "../../../../package.json";
 import { BUNFIG_FILE, PACKAGE_JSON_FILE } from "../../common/constants";
-import { errorMessage } from "../../common/json";
-import { readManifestFile } from "../../common/manifest-file";
-import { runEvery } from "../../common/run-every";
+import { errorMessage } from "../package/json";
+import { readManifestFile } from "../package/manifest-file";
+import { runEvery } from "../../public/run-every";
 import { withCiStepTiming } from "../../public/ci-step-timing";
 import { libraryModules, type LibraryModules } from "../index";
 import { LINT_CHECKS, SOURCE_CHECKS, type SourceCheck, rememberTypedProblems } from "./checks";
 import type { ISourceChecks, LintInput } from "./interface";
 import { ESLINT_FILES, isSettingsFile, settingsInBunfig, settingsInPackageJson } from "./package-settings";
+import { findCatchAllFolders, refuseCatchAllFolders } from "./catch-all-folders";
 import { findPageScripts, refusePageScripts } from "./page-scripts";
 import type { PackageFiles } from "./package-files";
 import { findSecondPackages } from "./nested-packages";
@@ -40,8 +41,11 @@ interface Asked extends LintInput {
   readonly checks: ReadonlyArray<SourceCheck>;
   /** What to say after a failure of a check that lints. */
   readonly afterLintFailure: string;
-  /** Whether to refuse a second package in the repository, which the audit does and linting while you work doesn't. */
-  readonly refusesSecondPackages: boolean;
+  /**
+   * Whether to check how the repository is laid out (a second package in it, a folder named utils, common, shared or
+   * helpers), which the audit does and linting while you work doesn't.
+   */
+  readonly checksLayout: boolean;
 }
 
 export class SourceChecksImpl
@@ -50,11 +54,11 @@ export class SourceChecksImpl
 {
   *checkSource(): EffectGen<void, string> {
     const afterLintFailure = `\n    Lint again, without the rest of the audit: ${yield* this.provided(lintCommand())}`;
-    yield* this.check({ checks: SOURCE_CHECKS, paths: [], fix: false, afterLintFailure, refusesSecondPackages: true });
+    yield* this.check({ checks: SOURCE_CHECKS, paths: [], fix: false, afterLintFailure, checksLayout: true });
   }
 
   *lintSource(input: LintInput): EffectGen<void, string> {
-    yield* this.check({ ...input, checks: LINT_CHECKS, afterLintFailure: "", refusesSecondPackages: false });
+    yield* this.check({ ...input, checks: LINT_CHECKS, afterLintFailure: "", checksLayout: false });
   }
 
   private *check(asked: Asked): EffectGen<void, string> {
@@ -71,7 +75,7 @@ export class SourceChecksImpl
     yield* runEvery([
       Effect.flatMap(this.provided(this.findOwnSettings({ rootDir, settingsPath, trackedFiles })), refuse),
       Effect.flatMap(this.provided(findPageScripts({ rootDir, trackedFiles })), refusePageScripts),
-      ...(asked.refusesSecondPackages ? [secondPackages] : []),
+      ...(asked.checksLayout ? [secondPackages, refuseCatchAllFolders(findCatchAllFolders(trackedFiles))] : []),
       this.provided(this.checkFiles({ ...asked, rootDir, settingsPath, trackedFiles })),
     ]);
   }

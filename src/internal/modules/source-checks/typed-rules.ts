@@ -1,17 +1,27 @@
 import { Effect, type FileSystem, Option } from "effect";
 import type { EffectGen } from "effective-modules";
 import type { LibraryModules } from "../index";
-import { convexQueries } from "./convex-scans";
-import { noInferredNullish } from "./inferred-nullish";
-import { noNullableObject } from "./nullable-objects";
-import { maybePrefix } from "./option-names";
+import { ConvexQueries } from "./convex-scans";
+import { NoInferredNullish } from "./inferred-nullish";
+import { NoNullableObject } from "./nullable-objects";
+import { MaybePrefix } from "./option-names";
 import type { PackageFiles } from "./package-files";
 import { type CheckedFile, withCheckedFiles } from "./type-checker";
 import type { Finding, TypedRule } from "./typed-rule";
-import { noFloatingEffect, returnYieldStar, yieldStar } from "./unrun-effects";
+import { NoFloatingEffect, ReturnYieldStar, YieldStar } from "./unrun-effects";
 
 /** The rules `bun lint` can't express, because they read more of a type than Bun gives a rule of ours. */
-const TYPED_RULES: ReadonlyArray<TypedRule> = [noInferredNullish, noNullableObject, maybePrefix, noFloatingEffect, yieldStar, returnYieldStar];
+const TYPED_RULES: ReadonlyArray<TypedRule> = [
+  new NoInferredNullish(),
+  new NoNullableObject(),
+  new MaybePrefix(),
+  new NoFloatingEffect(),
+  new YieldStar(),
+  new ReturnYieldStar(),
+];
+
+/** The Convex query rules, for a package that declares convex. */
+const CONVEX_RULES: ReadonlyArray<TypedRule> = [new ConvexQueries()];
 
 /** What the rules that read types find in one package, from one TypeScript 7.1 program. */
 export interface TypedProblems {
@@ -26,7 +36,7 @@ const byPlace = (findings: ReadonlyArray<Finding>): ReadonlyArray<Finding> =>
 
 const runAll = (rules: ReadonlyArray<TypedRule>) => (file: CheckedFile) =>
   Effect.map(
-    Effect.forEach(rules, (rule) => rule.check(file), { concurrency: "unbounded" }),
+    Effect.forEach(rules, (rule) => Effect.gen(() => rule.check(file)), { concurrency: "unbounded" }),
     (perRule) => perRule.flat(),
   );
 
@@ -40,7 +50,7 @@ export function* findTypedProblems(
   const { rootDir, files, withConvex } = input;
   if (files.length === 0) return { typed: [], maybeConvex: withConvex ? Option.some([]) : Option.none() };
   const perFile = yield* withCheckedFiles({ rootDir, files }, (file) =>
-    Effect.all({ typed: runAll(TYPED_RULES)(file), convex: withConvex ? runAll([convexQueries])(file) : Effect.succeed([]) }, { concurrency: "unbounded" }),
+    Effect.all({ typed: runAll(TYPED_RULES)(file), convex: withConvex ? runAll(CONVEX_RULES)(file) : Effect.succeed([]) }, { concurrency: "unbounded" }),
   );
   return {
     typed: byPlace(perFile.flatMap(({ typed }) => typed)),
@@ -50,6 +60,6 @@ export function* findTypedProblems(
 
 /** Every Convex query problem in `files`: the Convex query rules alone, as jive-abstract-organization runs them on its generated code. */
 export function* findConvexProblems(input: PackageFiles): EffectGen<ReadonlyArray<Finding>, string, FileSystem.FileSystem | LibraryModules.OSPlatform> {
-  const perFile = yield* withCheckedFiles(input, runAll([convexQueries]));
+  const perFile = yield* withCheckedFiles(input, runAll(CONVEX_RULES));
   return byPlace(perFile.flat());
 }

@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Option, Record, Schema } from "effect";
 import { DeployPlan, UnifiedDeployPlan } from "../../public/deploy-plan";
-import { currentEnvironment } from "../../common/environment";
-import { DEPLOY_ENVIRONMENT_ENV_VAR_NAME, PIPELINE_CONTEXT_EXAMPLE, type PipelineContext } from "../../common/pipeline-context";
+import { currentEnvironment } from "../../modules/os-platform/environment";
+import { DEPLOY_ENVIRONMENT_ENV_VAR_NAME, PIPELINE_CONTEXT_EXAMPLE, type PipelineContext } from "../../public/pipeline-context";
 
 const ENTRYPOINT = resolve(import.meta.dir, "../../../entrypoints/jive-library.ts");
 const NAME = "jive-deploy-plan-test";

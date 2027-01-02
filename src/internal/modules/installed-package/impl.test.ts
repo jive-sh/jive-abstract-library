@@ -6,7 +6,7 @@ import { Effect, Logger, Option, Result, pipe } from "effect";
 import { effunct, type EffectGen } from "effective-modules";
 import { installedPackageLayer } from "../../public/upgrade";
 import { libraryModules } from "../index";
-import { jsonFileText } from "../../common/json";
+import { jsonFileText } from "../package/json";
 import { InstallRun, type IInstalledPackage, type Install, type PackageManagerName, type PlatformPackage } from "./interface";
 
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "installed-package-test-")));

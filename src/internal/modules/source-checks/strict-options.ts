@@ -3,8 +3,8 @@ import type { EffectGen } from "effective-modules";
 import { relative, resolve, sep } from "node:path";
 import type { CompilerOptions } from "typescript";
 import { name as PACKAGE_NAME } from "../../../../package.json";
-import { shippedPackageDir } from "../../common/shipped-package";
-import { TSCONFIG_FILE, readTsconfigChain } from "../../common/typescript";
+import { shippedPackageDir } from "../installed-package/shipped-package";
+import { TSCONFIG_FILE, readTsconfigChain } from "../typescript/tsconfig";
 import type { LibraryModules } from "../index";
 
 /** The options `strict` turns on, each unless a config sets it itself: those TypeScript 5.9 marks as strict flags. */

@@ -1,9 +1,10 @@
 import { Array as Arr, Effect, Option, pipe } from "effect";
+import type { EffectGen } from "effective-modules";
 import type { Expression, Node, SourceFile } from "typescript7/ast";
 import * as is from "typescript7/ast/is";
 import { type Checker, type Type, TypeFlags } from "typescript7/async";
-import { ask } from "./type-checker";
-import { type TypedRule, answerPerType, findingAt, hasPart, messageOf, partsOf } from "./typed-rule";
+import { type CheckedFile, ask } from "./type-checker";
+import { type Finding, type TypedRule, answerPerType, findingAt, hasPart, messageOf, partsOf } from "./typed-rule";
 
 /*
  * Finds an object that is passed on whole though any of its properties can be null or undefined, as `{ ...process.env }`: no
@@ -76,26 +77,26 @@ const isGivenBack = (input: { readonly checker: Checker; readonly type: Type; re
     return places.some((place) => own.some(({ id }) => id === place.id));
   });
 
-export const noNullableObject: TypedRule = {
-  name: "no-nullable-object",
-  check: (file) =>
-    Effect.gen(function* () {
-      const { source, checker } = file;
-      const taken = takenObjects(source);
-      if (taken.length === 0) return [];
-      const types = yield* ask(() => checker.getTypeAtLocation(taken.map(({ typed }) => typed)));
-      const absences = yield* answerPerType(types, absenceUnderAnyName(checker));
-      const nullable = pipe(
-        Arr.zipWith(Arr.zip(taken, types), absences, ([object, type], absence) => ({ ...object, type, absence })),
-        Arr.filter(({ absence }) => absence.isNull || absence.isUndefined),
-      );
-      const reported = yield* Effect.filter(nullable, ({ type, expected }) => Effect.map(isGivenBack({ checker, type, expected }), (given) => !given), {
-        concurrency: "unbounded",
-      });
-      return reported.map(({ node, absence }) => {
-        const { can, converter } = messageOf(absence);
-        const message = `Any property of this object ${can}, and it is passed on whole: keep those that are set with Record.getSomes(Record.map(object, ${converter})).`;
-        return findingAt({ rule: "no-nullable-object", file, node, message });
-      });
-    }),
-};
+export class NoNullableObject implements TypedRule {
+  readonly name = "no-nullable-object";
+
+  *check(file: CheckedFile): EffectGen<ReadonlyArray<Finding>, string> {
+    const { source, checker } = file;
+    const taken = takenObjects(source);
+    if (taken.length === 0) return [];
+    const types = yield* ask(() => checker.getTypeAtLocation(taken.map(({ typed }) => typed)));
+    const absences = yield* answerPerType(types, absenceUnderAnyName(checker));
+    const nullable = pipe(
+      Arr.zipWith(Arr.zip(taken, types), absences, ([object, type], absence) => ({ ...object, type, absence })),
+      Arr.filter(({ absence }) => absence.isNull || absence.isUndefined),
+    );
+    const reported = yield* Effect.filter(nullable, ({ type, expected }) => Effect.map(isGivenBack({ checker, type, expected }), (given) => !given), {
+      concurrency: "unbounded",
+    });
+    return reported.map(({ node, absence }) => {
+      const { can, converter } = messageOf(absence);
+      const message = `Any property of this object ${can}, and it is passed on whole: keep those that are set with Record.getSomes(Record.map(object, ${converter})).`;
+      return findingAt({ rule: "no-nullable-object", file, node, message });
+    });
+  }
+}

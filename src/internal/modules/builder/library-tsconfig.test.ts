@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Array as Arr, Option, Schema } from "effect";
-import { currentEnvironment } from "../../common/environment";
+import { currentEnvironment } from "../os-platform/environment";
 
 /**
  * This library's published tsconfig.json, as a consumer gets it: the built dist/base (which CI builds before the tests) is

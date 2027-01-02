@@ -1,5 +1,5 @@
 import { Array as Arr, Option, Schema } from "effect";
-import { namedGroups } from "../../common/named-groups";
+import { namedGroups } from "../os-platform/named-groups";
 import { BASE_PACKAGE_DIR } from "../builder/interface";
 
 /**

@@ -105,4 +105,10 @@ const checkFile = (file: CheckedFile): Effect.Effect<ReadonlyArray<Finding>, str
     });
   });
 
-export const noInferredNullish: TypedRule = { name: "no-inferred-nullish", check: checkFile };
+export class NoInferredNullish implements TypedRule {
+  readonly name = "no-inferred-nullish";
+
+  *check(file: CheckedFile): EffectGen<ReadonlyArray<Finding>, string> {
+    return yield* checkFile(file);
+  }
+}

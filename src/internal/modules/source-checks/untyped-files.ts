@@ -1,6 +1,6 @@
 import { type FileSystem, Option } from "effect";
 import type { EffectGen } from "effective-modules";
-import { TSCONFIG_FILE, TYPESCRIPT_FILE, cannotFollowLinks } from "../../common/typescript";
+import { TSCONFIG_FILE, TYPESCRIPT_FILE, cannotFollowLinks } from "../typescript/tsconfig";
 import type { LibraryModules } from "../index";
 import { findUntypedFolders } from "./nested-packages";
 import { type PackageFiles, findTsconfigs } from "./package-files";

@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { currentEnvironment } from "../../common/environment";
+import { currentEnvironment } from "../os-platform/environment";
 import { parseReleaseDownloadTimes } from "./download-times";
 
 const scratch = mkdtempSync(join(tmpdir(), "download-times-test-"));
@@ -41,8 +41,8 @@ describe("reading download times back from a deploy job's log", () => {
   });
 });
 
-describe.skipIf(process.platform === "win32")("scripts/platform-download-times.ts", () => {
-  const SCRIPT = join(import.meta.dir, "../../../../scripts/platform-download-times.ts");
+describe.skipIf(process.platform === "win32")("maintainer platform-download-times", () => {
+  const MAINTAINER_CLI = join(import.meta.dir, "../../commands/maintainer/main.ts");
   const run = (id: number) => ({
     databaseId: id,
     createdAt: `2026-12-0${id}T10:00:00Z`,
@@ -86,7 +86,7 @@ describe.skipIf(process.platform === "win32")("scripts/platform-download-times.t
     writeFileSync(join(folder, "gh"), `#!/bin/sh\ncat "${folder}/answers/$(echo "$*" | tr / _)" 2>/dev/null || { echo "${refusal}" >&2; exit 1; }\n`);
     chmodSync(join(folder, "gh"), 0o755);
     const { exitCode, stdout, stderr } = Bun.spawnSync({
-      cmd: [process.execPath, SCRIPT],
+      cmd: [process.execPath, MAINTAINER_CLI, "platform-download-times"],
       env: { ...currentEnvironment(), PATH: `${folder}:/usr/bin:/bin` },
     });
     return { exitCode, stdout: stdout.toString(), stderr: stderr.toString() };

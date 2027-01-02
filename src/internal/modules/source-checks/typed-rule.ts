@@ -1,4 +1,5 @@
 import { Effect, HashMap, Option } from "effect";
+import type { EffectGen } from "effective-modules";
 import type { Node } from "typescript7/ast";
 import type { Symbol as TypeSymbol, Type, TypeFlags } from "typescript7/async";
 import { type CheckedFile, ask } from "./type-checker";
@@ -14,10 +15,11 @@ export interface Finding {
   readonly message: string;
 }
 
-/** A rule that needs types, one TypeScript file at a time. */
+/** A rule that needs types, one TypeScript file at a time: each rule is a class that implements it. */
 export interface TypedRule {
   readonly name: string;
-  readonly check: (file: CheckedFile) => Effect.Effect<ReadonlyArray<Finding>, string>;
+  /** What the rule finds in `file`, whose checker is the one of the program the file is in. */
+  check(file: CheckedFile): EffectGen<ReadonlyArray<Finding>, string>;
 }
 
 export function findingAt(input: { readonly rule: string; readonly file: CheckedFile; readonly node: Node; readonly message: string }): Finding {

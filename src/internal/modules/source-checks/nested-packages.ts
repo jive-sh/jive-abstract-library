@@ -3,10 +3,10 @@ import type { EffectGen } from "effective-modules";
 import { isBuiltin } from "node:module";
 import { dirname, extname, relative, resolve } from "node:path";
 import { PACKAGE_JSON_FILE } from "../../common/constants";
-import { findPackage } from "../../common/find-package";
-import { errorMessage } from "../../common/json";
-import { readManifestFile } from "../../common/manifest-file";
-import { TSCONFIG_FILE, filesReadBy, packageConfigsOf, readTsconfig } from "../../common/typescript";
+import { findPackage } from "../installed-package/find-package";
+import { errorMessage } from "../package/json";
+import { readManifestFile } from "../package/manifest-file";
+import { TSCONFIG_FILE, filesReadBy, packageConfigsOf, readTsconfig } from "../typescript/tsconfig";
 import { type PackageFiles, findTsconfigs, foldersOf } from "./package-files";
 
 /** The files of a folder with a package.json of its own whose types can't be known, for one reason. A folder can have two. */

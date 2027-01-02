@@ -2,8 +2,8 @@ import { Array as Arr, Effect, FileSystem, Option, Result, Schema, SchemaIssue, 
 import { effunct, implementing, type EffectGen } from "effective-modules";
 import { resolve } from "node:path";
 import { DAEMON_HOME_DIR, DAEMON_LOG_MAX_BYTES, DAEMON_LOG_MAX_FILES, DAEMON_LOG_SUBDIR, DAEMON_REGISTRY_SUBDIR } from "../../common/constants";
-import { ifPresent } from "../../common/if-present";
-import { namedGroups } from "../../common/named-groups";
+import { ifPresent } from "../os-platform/if-present";
+import { namedGroups } from "../os-platform/named-groups";
 import { discoverDaemonNames } from "../../public/daemons";
 import { libraryModules } from "../index";
 import { SPAWN_PROCESS_DEFAULTS, type IOSPlatform } from "../os-platform/interface";

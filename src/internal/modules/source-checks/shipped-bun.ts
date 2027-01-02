@@ -2,8 +2,8 @@ import { Effect, Option, Record } from "effect";
 import type { EffectGen } from "effective-modules";
 import { relative, resolve, sep } from "node:path";
 import { BUNFIG_FILE } from "../../common/constants";
-import { checkEnvironment } from "../../common/environment";
-import { shippedPackageDir } from "../../common/shipped-package";
+import { checkEnvironment } from "../os-platform/environment";
+import { shippedPackageDir } from "../installed-package/shipped-package";
 import { libraryModules, type LibraryModules } from "../index";
 import { SPAWN_PROCESS_DEFAULTS, type ProcessResult, type ProcessStdio } from "../os-platform/interface";
 

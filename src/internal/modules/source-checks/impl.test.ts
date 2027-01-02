@@ -19,10 +19,10 @@ import { Array as Arr, Effect, Option, Result, Schema, pipe } from "effect";
 import { effunct } from "effective-modules";
 import { name as LIBRARY, version as LIBRARY_VERSION } from "../../../../package.json";
 import { BIN_DIR, BUNFIG_FILE, CLI_CMD_NAME, COMMANDS_DIR, DELEGATED_AUDIT_ENV, PACKAGE_JSON_FILE, POSTINSTALL_SCRIPT } from "../../common/constants";
-import { currentEnvironment, environmentVariable } from "../../common/environment";
-import { BUILD_TARGET_ENV_VAR_NAME } from "../../common/pipeline-context";
+import { currentEnvironment, environmentVariable } from "../os-platform/environment";
+import { BUILD_TARGET_ENV_VAR_NAME } from "../../public/pipeline-context";
 import { COMMAND_LAUNCHER_SOURCE, POSTINSTALL_SOURCE } from "../../common/postinstall-script";
-import { TSCONFIG_FILE } from "../../common/typescript";
+import { TSCONFIG_FILE } from "../typescript/tsconfig";
 import { platformBinaryFile } from "../builder/impl";
 import { BASE_PACKAGE_DIR, PLATFORMS } from "../builder/interface";
 import { OSPlatformImpl } from "../os-platform/impl";
@@ -775,6 +775,24 @@ testBuilt(
       { place: "src/chosen.ts:6:17", name: "maybeRenamed" },
     ];
     expect(found).toEqual(expected.map(({ place, name }) => `error: This holds an Option: start its name with maybe, as in ${name}.  maybe-prefix ${place}`));
+  },
+  AUDIT_TIMEOUT_MS,
+);
+
+testBuilt(
+  "refuses a folder named utils, common, shared or helpers, naming each, and leaves one in a test fixture alone",
+  () => {
+    const { exitCode, output } = audit(
+      makePackage({
+        "src/utils/greet.ts": 'export const greet = "hi";\n',
+        "test/fixtures/common/data.ts": "export const data = 1;\n",
+      }),
+    );
+    expect({ exitCode, output }).toMatchObject({ exitCode: 1 });
+    expect(output).toContain(
+      "✗ A folder is named for what its files do, never utils, common, shared or helpers, so the audit refuses:\n  src/utils/: move each file to the module that owns its concept\n",
+    );
+    expect(output).not.toContain("test/fixtures/common/");
   },
   AUDIT_TIMEOUT_MS,
 );

@@ -21,7 +21,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFile
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { CI_TELEMETRY_ACTIVE_ENV, CI_TELEMETRY_DISABLED_ENV, CI_TELEMETRY_SPOOL_FILE_ENV } from "../common/constants";
-import { currentEnvironment } from "../common/environment";
+import { currentEnvironment } from "../modules/os-platform/environment";
 import { CI_STEP_TIMINGS_ENV, type CiStepOutcome } from "./ci-step-timing";
 
 export { CI_TELEMETRY_ACTIVE_ENV, CI_TELEMETRY_DISABLED_ENV, CI_TELEMETRY_SPOOL_FILE_ENV };

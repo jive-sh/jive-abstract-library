@@ -2,9 +2,9 @@ import { Effect, FileSystem, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
 import { existsSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
-import { name as PACKAGE_NAME } from "../../../package.json";
-import { libraryModules, type LibraryModules } from "../modules";
-import { BUNFIG_FILE, NODE_MODULES_DIR } from "./constants";
+import { name as PACKAGE_NAME } from "../../../../package.json";
+import { libraryModules, type LibraryModules } from "..";
+import { BUNFIG_FILE, NODE_MODULES_DIR } from "../../common/constants";
 
 /** Where Bun's isolated installs keep every package, each beside links to only what it depends on. */
 const ISOLATED_STORE = join(NODE_MODULES_DIR, ".bun");
@@ -16,7 +16,7 @@ const ISOLATED_STORE = join(NODE_MODULES_DIR, ".bun");
 export function* shippedPackageDir(): EffectGen<string, never, LibraryModules.OSPlatform> {
   const osPlatform = yield* libraryModules.OSPlatform;
   const executable = yield* osPlatform.getExecutablePath();
-  if (!Bun.isStandaloneExecutable) return resolve(import.meta.dir, "../../..");
+  if (!Bun.isStandaloneExecutable) return resolve(import.meta.dir, "../../../..");
   const ownDir = resolve(dirname(executable), "..");
   if (existsSync(join(ownDir, BUNFIG_FILE))) return ownDir;
   const cwd = yield* osPlatform.getCurrentDirectory();

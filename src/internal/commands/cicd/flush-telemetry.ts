@@ -1,6 +1,6 @@
 import { Effect, Option } from "effect";
 import { CI_TELEMETRY_SPOOL_FILE_ENV } from "../../common/constants";
-import { currentEnvironment } from "../../common/environment";
+import { currentEnvironment } from "../../modules/os-platform/environment";
 import { command, flag } from "../../public/cli/tree";
 import { DEFAULT_CI_TELEMETRY_TIMEOUT_MS, flushCiCommandTelemetry, runCiTelemetryCli } from "../../public/ci-telemetry";
 

@@ -2,8 +2,8 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import * as path from "node:path";
 import { Array as Arr, Effect, Option, Predicate, Record, Result, Schema, String as Str, pipe } from "effect";
 import type { EffectGen } from "effective-modules";
-import { errorMessage, parseJson } from "../../common/json";
-import { namedGroups } from "../../common/named-groups";
+import { errorMessage, parseJson } from "../package/json";
+import { namedGroups } from "../os-platform/named-groups";
 import { PackageManagerName, type Install } from "./interface";
 
 /*

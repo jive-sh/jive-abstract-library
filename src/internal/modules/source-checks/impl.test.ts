@@ -166,6 +166,9 @@ function makeIsolatedPackage(files: Readonly<Record<string, string>>): string {
   return dir;
 }
 
+/** A file `bun test` preloads, so that nothing a test runs reaches the network. */
+const OFFLINE = `globalThis.fetch = Object.assign(() => Promise.resolve(new Response("offline")), { preconnect: () => {} });\n`;
+
 const audit = (dir: string) => run({ cmd: ["bun", "run", "jive:cicd:audit"], cwd: dir });
 
 testBuilt(
@@ -183,6 +186,10 @@ testBuilt(
       // A launcher that runs before Effect loads writes with console, and a test may call its fake server with fetch.
       "src/launcher.cjs": `console.log("starting");\n`,
       "src/greeting.test.ts": `import { expect, test } from "bun:test";\n\ntest("runs", () => {\n  expect(typeof fetch).toBe("function");\n});\n`,
+      // Code only tests use may replace fetch, in a test or e2e folder at any depth.
+      "test/offline.ts": OFFLINE,
+      "src/deep/test/offline.ts": OFFLINE,
+      "e2e/support/offline.ts": OFFLINE,
       "src/allowed.ts": [
         `import { Schema, type Data, type Effect } from "effect";`,
         `import { name } from "../package.json";`,
@@ -249,7 +256,7 @@ testBuilt(
     writeFileSync(join(dir, "test", "fixture", "dist", "site.js"), "export const built = null\n");
     const { exitCode, output } = audit(dir);
     expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
-    expect(output).toContain("No problems in 4 files");
+    expect(output).toContain("No problems in 7 files");
     expect(output).not.toContain("own lint script");
     expect(output).not.toContain("own fmt script");
     expect(output).not.toContain(CHANGE_HEADER);
@@ -397,6 +404,10 @@ const BANNED: ReadonlyArray<{ readonly form: string; readonly code: string; read
   { form: "database-library", code: `export { drizzle } from "drizzle-orm/bun-sqlite";`, line: 1, refusal: "Query the database with effect-qb." },
   { form: "console", code: `console.log("done");\nexport const a = 1;`, line: 1, refusal: "no-console" },
   { form: "console-in-a-test.test", code: `import { test } from "bun:test";\n\ntest("a", () => {\n  console.log("a");\n});`, line: 4, refusal: "no-console" },
+  { form: "test/console-in-a-test-helper", code: `console.log("a");\nexport const a = 1;`, line: 1, refusal: "no-console" },
+  // A folder's whole name counts, and a file's name doesn't.
+  { form: "testing/fetch", code: `export const a = fetch("https://example.com");`, line: 1, refusal: HTTP },
+  { form: "test-fetch", code: `export const a = fetch("https://example.com");`, line: 1, refusal: HTTP },
   { form: "fetch", code: `export const a = fetch("https://example.com");`, line: 1, refusal: HTTP },
   { form: "fetch-through-globalThis", code: `export const a = globalThis.fetch("https://example.com");`, line: 1, refusal: HTTP },
   { form: "floating-promise", code: "Promise.resolve(1);\nexport const a = 1;", line: 1, refusal: "@typescript-eslint/no-floating-promises" },

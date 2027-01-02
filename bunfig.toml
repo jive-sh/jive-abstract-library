@@ -81,6 +81,12 @@ maxWarnings = 0 # a warning fails the audit too
 files = ["*.{test,spec}.{ts,tsx,js,jsx}"]
 rules = { "@typescript-eslint/no-unsafe-argument" = "off", "@typescript-eslint/no-unsafe-assignment" = "off", "no-restricted-globals" = "off" }
 
+# Code only tests use, in a folder named test or e2e, may replace fetch, as a file bun test preloads does so that no test reaches
+# the network, and may call a fake server as a test may.
+[[lint.overrides]]
+files = ["**/{test,e2e}/**/*.{ts,tsx,js,jsx}"]
+rules = { "no-restricted-globals" = "off" }
+
 # A plain CommonJS launcher runs before Effect is loaded, so it writes with console.
 [[lint.overrides]]
 files = ["*.cjs"]

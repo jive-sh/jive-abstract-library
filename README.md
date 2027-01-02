@@ -362,7 +362,8 @@ nothing refuses in a package that turns `noUnusedLocals` off.
 A Convex backend turns them off, since its functions import generated files with unused names. The other options stay the
 package's own, since they say what TypeScript reads and emits, not what it checks: `lib`,
 `types`, `jsx`, `paths`, `include` and the rest. A folder that is a package of its own whose dependencies aren't installed,
-a fixture or a template, isn't type-checked, so its `tsconfig.json` isn't read either.
+a fixture or a template, fails the audit explicitly with missing type-check coverage until its dependencies are installed
+(or the package itself is built when the folder extends or imports the package by its own name).
 
 - Its `include` and `exclude` use `${configDir}`, so they name the extending package's own `src`, `dist` and
   `node_modules`, never this package's. Every `.ts`, `.tsx`, `.mts` and `.cts` file under `src` is included, so the audit
@@ -419,18 +420,19 @@ above it.** So a type error in a test, a script or a folder that no config names
 ```text
 Type-checking 5 TypeScript file(s) more with the options of tsconfig.json
 Type-checking 17 TypeScript file(s) more with the options of design/tsconfig.json
-2 TypeScript file(s) can't be type-checked, as the dependencies of test/fixture aren't installed
 ```
 
 - **A folder that needs other options has a `tsconfig.json` of its own**, such as one with the DOM in `lib`. The name counts: a
   `tsconfig.dashboard.json` is only read by what names it.
 - **Of its options, those about output are left out**, as `rootDir` and `composite`, since nothing is written.
 - **Of `src/view.ts` and `src/view.tsx`, TypeScript itself reads only the first.** This checks both.
-- **A package of its own whose dependencies aren't installed**, a fixture or a template, is only counted. No type check could say
-  anything about it. Install its dependencies before the audit to have it checked.
-- **A file that imports the package by its own name**, as an example of its use does, gets the package as the build
-  left it in `dist`, by its `exports`. So such a file needs the build before the audit, as a pipeline has it, and the audit
-  says so when there is none.
+- **A package of its own whose dependencies or extended `tsconfig.json` aren't installed**, a fixture or a template, fails the
+  audit explicitly, naming each unchecked file and the missing dependency or extended config, while still running a type check
+  with fallback options from the root `tsconfig.json` so real type errors surface immediately. Install its dependencies before
+  the audit to have it fully checked.
+- **A file or nested `tsconfig.json` that references the package by its own name**, as an example or an abstract's template
+  does, gets the package as the build left it in `dist`, by its `exports`. So such a file or template needs the build before
+  the audit, as a pipeline has it, and the audit says so when there is none.
 - **Declaration files** (`.d.ts`) are left out: with `skipLibCheck`, TypeScript checks none of them.
 
 Including a folder in the package's `tsconfig.json` still helps an editor, and spares the second run.
@@ -677,7 +679,8 @@ folder and what is missing:
 - those whose own `tsconfig.json` extends such a dependency, since TypeScript then reads them with other settings. The folder's
   `package.json` has to declare it. A path it extends that isn't there is a mistake, and fails the audit.
 
-Install the folder's dependencies before the audit to have those files checked too. Everything else still applies to them. A
+Install the folder's dependencies before the audit to have those files checked too (the audit's type check fails explicitly
+on missing type-check coverage for any tracked TypeScript file in such a folder). Everything else still applies to them. A
 `package.json` can't hide a package's own source: a file that can run has all it imports, and what the package's own
 `tsconfig.json` reads is never left out for its settings. The audit fails, naming the file, on one there that isn't valid code.
 

@@ -9,7 +9,7 @@ import { TSCONFIG_FILE, TYPESCRIPT_FILE, filesReadBy, typeScriptDir } from "../.
 import { libraryModules, type LibraryModules } from "../../modules";
 import { PLATFORMS } from "../../modules/builder/interface";
 import { SPAWN_PROCESS_DEFAULTS } from "../../modules/os-platform/interface";
-import { findUntypedFolders } from "../../modules/source-checks/nested-packages";
+import { type UntypedFolder, findUntypedFolders } from "../../modules/source-checks/nested-packages";
 import { type PackageFiles, findTsconfigs } from "../../modules/source-checks/package-files";
 import { refuseRelaxedOptions } from "../../modules/source-checks/strict-options";
 import checkTypesText from "./check-types.cjs" with { type: "text" };
@@ -32,24 +32,32 @@ function* listTypeScript(rootDir: string): EffectGen<ReadonlyArray<string>, stri
   return yield* Effect.filter(tracked, (file) => Effect.mapError(fs.exists(resolve(rootDir, file)), (e) => e.message), { concurrency: 16 });
 }
 
+/** Files that root `tsconfig.json` leaves out, split into those ready to type-check and those missing dependencies or extended configs. */
+interface LeftOutFiles {
+  readonly checkable: ReadonlyArray<string>;
+  readonly unchecked: ReadonlyArray<UntypedFolder>;
+}
+
 /**
- * Those that `tsc -p tsconfig.json` doesn't read: neither included nor imported by one that is. It leaves out, and says so, the
- * packages inside this one, such as a fixture or a template, whose dependencies nobody installed.
+ * Those that `tsc -p tsconfig.json` doesn't read: neither included nor imported by one that is. Files in a nested package
+ * whose dependencies or extended `tsconfig.json` aren't installed are reported explicitly and still checked against available
+ * types, rather than silently skipped.
  */
-function* findLeftOut(input: PackageFiles): EffectGen<ReadonlyArray<string>, string, TypeCheckModules> {
-  const { rootDir, files } = input;
+function* findLeftOut(input: PackageFiles & { readonly maybeBuiltOwnName: Option.Option<string> }): EffectGen<LeftOutFiles, string, TypeCheckModules> {
+  const { rootDir, files, maybeBuiltOwnName } = input;
   const read = yield* filesReadBy(resolve(rootDir, TSCONFIG_FILE));
   const unread = files.filter((file) => !read.has(resolve(rootDir, file)));
+  const unreadSet = new Set(unread);
   // Every file of a folder tells whether its dependencies are installed, not only the ones left out.
-  const folders = Arr.dedupe((yield* findUntypedFolders(input)).map(({ folder }) => folder)).filter((folder) =>
-    unread.some((file) => file.startsWith(`${folder}/`)),
-  );
-  const checkable = unread.filter((file) => !folders.some((folder) => file.startsWith(`${folder}/`)));
-  if (checkable.length < unread.length) {
-    const uninstalled = unread.length - checkable.length;
-    yield* Effect.log(`${uninstalled} TypeScript file(s) can't be type-checked, as the dependencies of ${folders.join(", ")} aren't installed`);
-  }
-  return checkable;
+  const untypedFolders = yield* findUntypedFolders({ rootDir, files }, maybeBuiltOwnName);
+  const unchecked = untypedFolders
+    .map((each) => ({ ...each, files: each.files.filter((file) => unreadSet.has(file)).sort() }))
+    .filter((each) => each.files.length > 0);
+  const uncheckedSet = new Set(unchecked.flatMap((each) => each.files));
+  return {
+    checkable: unread.filter((file) => !uncheckedSet.has(file)),
+    unchecked,
+  };
 }
 
 const Named = Schema.Struct({ name: Schema.OptionFromOptionalKey(Schema.String) });
@@ -103,17 +111,23 @@ function* findOwnPackage(rootDir: string): EffectGen<Option.Option<OwnPackage>, 
 
 /** Type-checks files with the options of one tsconfig.json, by its path. */
 function* checkWith(
-  input: PackageFiles & { readonly tsconfig: string; readonly maybeOwn: Option.Option<OwnPackage> },
+  input: PackageFiles & {
+    readonly tsconfig: string;
+    readonly maybeOwn: Option.Option<OwnPackage>;
+    readonly maybeFallbackTsconfig: Option.Option<string>;
+  },
 ): EffectGen<void, string, TypeCheckModules> {
-  const { rootDir, files, maybeOwn } = input;
+  const { rootDir, files, maybeOwn, maybeFallbackTsconfig } = input;
   const tsconfig = relative(rootDir, input.tsconfig).split(sep).join("/");
   yield* Effect.log(`Type-checking ${files.length} TypeScript file(s) more with the options of ${tsconfig}`);
   const checking = {
+    rootDir,
     typeScriptDir: yield* typeScriptDir(rootDir),
     tsconfig: input.tsconfig,
     files: files.map((file) => resolve(rootDir, file)),
     // Lists, so that the script reads what isn't there as no entry.
     own: Option.toArray(maybeOwn).map(({ name, maybeBuiltIn }) => ({ name, folders: Option.toArray(maybeBuiltIn) })),
+    fallbackTsconfigs: Option.toArray(maybeFallbackTsconfig),
   };
   const { exitCode } = yield* (yield* libraryModules.OSPlatform).spawnProcess({
     ...SPAWN_PROCESS_DEFAULTS,
@@ -129,29 +143,69 @@ function* checkWith(
   return yield* Effect.fail(`${failure}. A file there imports this package by its name, and it isn't built: run the jive:cicd:build hook first`);
 }
 
+/** Fails explicitly when any tracked TypeScript file lacks full type-check coverage due to uninstalled dependencies or extended configs. */
+function refuseUnchecked(input: {
+  readonly unchecked: ReadonlyArray<UntypedFolder>;
+  readonly maybeOwn: Option.Option<OwnPackage>;
+}): ReadonlyArray<Effect.Effect<void, string>> {
+  const { unchecked, maybeOwn } = input;
+  return unchecked.map(({ folder, files, missing, reason }) => {
+    const onlyUnbuiltOwn =
+      missing.length > 0 && Option.exists(maybeOwn, ({ name, maybeBuiltIn }) => Option.isNone(maybeBuiltIn) && missing.every((each) => each === name));
+    const fix = onlyUnbuiltOwn
+      ? `Run the jive:cicd:build hook first, or install the dependencies of ${folder}, so the audit can type-check every tracked TypeScript file`
+      : `Install the dependencies of ${folder} so the audit can type-check every tracked TypeScript file`;
+    const listed = files.map((file) => `  ${file}`).join("\n");
+    return Effect.fail(`${files.length} TypeScript file(s) in ${folder} can't be type-checked: ${reason}:\n${listed}\n${fix}`);
+  });
+}
+
 /**
  * Type-checks every TypeScript file git tracks that the package's tsconfig.json leaves out, each with the options of the
  * tsconfig.json nearest to it, as the rules that need types do. So a test, a script or a folder with a config of its own is
  * checked without anyone having to include it. A config of its own that type-checks less than the shared one fails, as the
- * package's own does.
+ * package's own does. Tracked files in a nested package whose dependencies or extended config aren't installed fail explicitly
+ * with missing coverage and are still checked against available types so real type errors surface immediately.
  */
 export function* checkLeftOutFiles(): EffectGen<void, string, TypeCheckModules> {
   const rootDir = yield* (yield* libraryModules.OSPlatform).getCurrentDirectory();
   const tracked = yield* listTypeScript(rootDir);
   if (tracked.length === 0) return;
-  const files = yield* findLeftOut({ rootDir, files: tracked });
-  const groups = pipe(
-    yield* findTsconfigs({ rootDir, files }),
+  const maybeOwn = yield* findOwnPackage(rootDir);
+  const maybeBuiltOwn = Option.flatMap(maybeOwn, ({ name, maybeBuiltIn }) => Option.map(maybeBuiltIn, (builtDir) => ({ rootDir, name, builtDir })));
+  const maybeBuiltOwnName = Option.map(maybeBuiltOwn, ({ name }) => name);
+  const { checkable, unchecked } = yield* findLeftOut({ rootDir, files: tracked, maybeBuiltOwnName });
+  const ownTsconfig = resolve(rootDir, TSCONFIG_FILE);
+
+  const checkableGroups = pipe(
+    yield* findTsconfigs({ rootDir, files: checkable }),
     Arr.flatMap(({ file, maybeTsconfig }) => Option.toArray(Option.map(maybeTsconfig, (tsconfig) => ({ file, tsconfig })))),
     Arr.groupBy(({ tsconfig }) => tsconfig),
   );
-  const maybeOwn = yield* findOwnPackage(rootDir);
-  const ownTsconfig = resolve(rootDir, TSCONFIG_FILE);
-  yield* runEvery(
-    Object.entries(groups).flatMap(([tsconfig, group]) => [
-      // The type check refuses the package's own tsconfig.json itself.
-      ...(tsconfig === ownTsconfig ? [] : [Effect.gen(() => refuseRelaxedOptions({ rootDir, tsconfig }))]),
-      Effect.gen(() => checkWith({ rootDir, tsconfig, maybeOwn, files: group.map(({ file }) => file) })),
-    ]),
+  const uncheckedFiles = Arr.dedupe(unchecked.flatMap(({ files }) => files));
+  const uncheckedGroups = pipe(
+    yield* findTsconfigs({ rootDir, files: uncheckedFiles }),
+    Arr.flatMap(({ file, maybeTsconfig }) => Option.toArray(Option.map(maybeTsconfig, (tsconfig) => ({ file, tsconfig })))),
+    Arr.groupBy(({ tsconfig }) => tsconfig),
   );
+
+  yield* runEvery([
+    ...Object.entries(checkableGroups).flatMap(([tsconfig, group]) => [
+      // The type check refuses the package's own tsconfig.json itself.
+      ...(tsconfig === ownTsconfig ? [] : [Effect.gen(() => refuseRelaxedOptions({ rootDir, tsconfig, maybeBuiltOwn }))]),
+      Effect.gen(() => checkWith({ rootDir, tsconfig, maybeOwn, maybeFallbackTsconfig: Option.none(), files: group.map(({ file }) => file) })),
+    ]),
+    ...Object.entries(uncheckedGroups).map(([tsconfig, group]) =>
+      Effect.gen(() =>
+        checkWith({
+          rootDir,
+          tsconfig,
+          maybeOwn,
+          maybeFallbackTsconfig: tsconfig === ownTsconfig ? Option.none() : Option.some(ownTsconfig),
+          files: group.map(({ file }) => file),
+        }),
+      ),
+    ),
+    ...refuseUnchecked({ unchecked, maybeOwn }),
+  ]);
 }

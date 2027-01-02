@@ -4,7 +4,7 @@ import { relative, resolve, sep } from "node:path";
 import type { CompilerOptions } from "typescript";
 import { name as PACKAGE_NAME } from "../../../../package.json";
 import { shippedPackageDir } from "../installed-package/shipped-package";
-import { TSCONFIG_FILE, readTsconfigChain } from "../typescript/tsconfig";
+import { type BuiltOwnPackage, TSCONFIG_FILE, readTsconfigChain } from "../typescript/tsconfig";
 import type { LibraryModules } from "../index";
 
 /** The options `strict` turns on, each unless a config sets it itself: those TypeScript 5.9 marks as strict flags. */
@@ -83,10 +83,14 @@ const SHARED = `${PACKAGE_NAME}/${TSCONFIG_FILE}`;
  * value and the config of its chain that sets it. So a package can't type-check with less than the shared options, whether
  * it overrides one or extends nothing.
  */
-export function* refuseRelaxedOptions(input: { readonly rootDir: string; readonly tsconfig: string }): EffectGen<void, string, LibraryModules.OSPlatform> {
-  const { rootDir, tsconfig } = input;
+export function* refuseRelaxedOptions(input: {
+  readonly rootDir: string;
+  readonly tsconfig: string;
+  readonly maybeBuiltOwn: Option.Option<BuiltOwnPackage>;
+}): EffectGen<void, string, LibraryModules.OSPlatform> {
+  const { rootDir, tsconfig, maybeBuiltOwn } = input;
   const shared = yield* readTsconfigChain(resolve(yield* shippedPackageDir(), TSCONFIG_FILE));
-  const { options, configs } = yield* readTsconfigChain(tsconfig);
+  const { options, configs } = yield* readTsconfigChain(tsconfig, maybeBuiltOwn);
   const relaxed = findRelaxedOptions({ options, shared: shared.options });
   if (relaxed.length === 0) return;
   const shown = (path: string) => relative(rootDir, path).split(sep).join("/");

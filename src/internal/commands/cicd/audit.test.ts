@@ -323,16 +323,13 @@ const PARTLY_READ = {
   "tools/run.ts": "export const run = 1;\n",
   "design/tsconfig.json": '{ "extends": "../tsconfig.json", "include": ["."] }',
   "design/page.ts": "export const page = 1;\n",
-  "fixture/package.json": FIXTURE,
-  "fixture/index.ts": 'export { third } from "third-party";\n',
-  "fixture/theme.ts": "export const theme = 1;\n",
   // In JavaScript, which needs no types of Bun's, as tsconfig.json gives none.
   "test/sum.test.js": 'import { expect, test } from "bun:test";\n\ntest("adds", () => {\n  expect(1 + 1).toBe(2);\n});\n',
 };
 const failuresIn = (output: string): ReadonlyArray<string> => output.split("\n").filter((line) => line.startsWith("✗ "));
 const LEFT_OUT = "✗ the type check of files that tsconfig.json leaves out exited 2, with the options of";
 
-test("type-checks what tsconfig.json leaves out too, and says how much, and what can't be checked", async () => {
+test("type-checks what tsconfig.json leaves out too, and says how much", async () => {
   const dir = await makePackageOf(PARTLY_READ);
   writeFileSync(join(dir, "test", "untracked.ts"), 'export const untracked: number = "one";\n');
   rmSync(join(dir, "test", "fakes", "api.ts"));
@@ -340,11 +337,44 @@ test("type-checks what tsconfig.json leaves out too, and says how much, and what
   const { output, exitCode } = await audit({ dir, launch: FROM_SOURCE });
   expect({ exitCode, output }).toMatchObject({ exitCode: 0 });
   expect(output.split("\n").filter((line) => line.includes("TypeScript file(s)"))).toEqual([
-    "2 TypeScript file(s) can't be type-checked, as the dependencies of fixture aren't installed",
     "Type-checking 1 TypeScript file(s) more with the options of design/tsconfig.json",
     "Type-checking 3 TypeScript file(s) more with the options of tsconfig.json",
   ]);
 }, 60_000);
+
+test("fails explicitly on a fixture whose dependencies aren't installed, catches type errors in it, and passes once installed", async () => {
+  const uninstalled = {
+    ...PARTLY_READ,
+    "fixture/package.json": FIXTURE,
+    "fixture/index.ts": 'export { third } from "third-party";\nexport const wrong: number = "one";\n',
+    "fixture/theme.ts": "export const theme = 1;\n",
+  };
+  const failed = await audit({ dir: await makePackageOf(uninstalled), launch: FROM_SOURCE });
+  expect({ exitCode: failed.exitCode, output: failed.output }).toMatchObject({ exitCode: 1 });
+  expect(Bun.stripANSI(failed.output)).toContain("fixture/index.ts:2:14 - error TS2322");
+  expect(failed.output).toContain(
+    "✗ 1 TypeScript file(s) in fixture can't be type-checked: they import what isn't there (third-party):\n  fixture/index.ts\nInstall the dependencies of fixture",
+  );
+  // A sibling file in the same folder without missing imports is still checked normally.
+  const siblingError = await audit({
+    dir: await makePackageOf({ ...uninstalled, "fixture/theme.ts": 'export const theme: number = "one";\n' }),
+    launch: FROM_SOURCE,
+  });
+  expect(siblingError.exitCode).toBe(1);
+  expect(Bun.stripANSI(siblingError.output)).toContain("fixture/theme.ts:1:14 - error TS2322");
+
+  // Once the fixture's dependency is installed and its code is correctly typed, the audit passes.
+  const installed = {
+    ...PARTLY_READ,
+    "fixture/package.json": FIXTURE,
+    "fixture/node_modules/third-party/package.json": '{ "name": "third-party", "types": "index.d.ts" }',
+    "fixture/node_modules/third-party/index.d.ts": "export const third: number;\n",
+    "fixture/index.ts": 'export { third } from "third-party";\nexport const answer: number = 1;\n',
+    "fixture/theme.ts": "export const theme = 1;\n",
+  };
+  const green = await audit({ dir: await makePackageOf(installed), launch: FROM_SOURCE });
+  expect({ exitCode: green.exitCode, output: green.output }).toMatchObject({ exitCode: 0 });
+}, 120_000);
 
 test.each([
   { where: "a folder in no tsconfig", file: "test/hooks.ts", tsconfig: "tsconfig.json" },
@@ -413,6 +443,45 @@ test("finds the package's own name where the build left the package, by what tha
   const unexported = await audit({ dir: await makePackageOf(using("other.js", "1")), launch: FROM_SOURCE });
   expect(Bun.stripANSI(unexported.output)).toContain("example/app.ts:1:27 - error TS2307");
   expect(failuresIn(unexported.output)).toEqual([`${LEFT_OUT} example/tsconfig.json`]);
+}, 120_000);
+
+test("type-checks an abstract template that extends and imports the package's own built output, and fails before a build", async () => {
+  const rootTsconfig = JSON.stringify({
+    extends: SHARED_TSCONFIG,
+    compilerOptions: { types: [] },
+    include: ["src"],
+    exclude: ["dist", "node_modules", "src/template"],
+  });
+  const template = (value: string) => ({
+    ...PARTLY_READ,
+    "tsconfig.json": rootTsconfig,
+    "package.json": '{ "name": "acme-widgets" }',
+    ".gitignore": "node_modules\ndist\n",
+    "src/template/package.json": '{ "name": "example-widget", "dependencies": { "acme-widgets": "workspace:*" } }',
+    "src/template/tsconfig.json": '{ "extends": "acme-widgets/tsconfig.package.json" }',
+    "src/template/app.ts": `import { size } from "acme-widgets/config.js";\nexport const own: number = ${value};\nexport const total = size + own;\n`,
+  });
+  const built = {
+    "dist/published/package.json": JSON.stringify({
+      name: "acme-widgets",
+      exports: { "./config.js": { types: "./src/config.ts" }, "./tsconfig.package.json": "./tsconfig.package.json" },
+    }),
+    "dist/published/tsconfig.package.json": JSON.stringify({ extends: SHARED_TSCONFIG, compilerOptions: { types: [] } }),
+    "dist/published/src/config.ts": "export const size: number = 1;\n",
+  };
+  // Before a build, missing coverage fails explicitly and still surfaces a real type error via fallback options.
+  const unbuilt = await audit({ dir: await makePackageOf(template('"one"')), launch: FROM_SOURCE });
+  expect({ exitCode: unbuilt.exitCode, output: unbuilt.output }).toMatchObject({ exitCode: 1 });
+  expect(Bun.stripANSI(unbuilt.output)).toContain("src/template/app.ts:2:14 - error TS2322");
+  expect(unbuilt.output).toContain("src/template/app.ts");
+  expect(unbuilt.output).toContain("Run the jive:cicd:build hook first");
+
+  // Once built, a correctly typed template passes, and a type error in it fails.
+  const green = await audit({ dir: await makePackageOf({ ...template("1"), ...built }), launch: FROM_SOURCE });
+  expect({ exitCode: green.exitCode, output: green.output }).toMatchObject({ exitCode: 0 });
+  const mistyped = await audit({ dir: await makePackageOf({ ...template('"one"'), ...built }), launch: FROM_SOURCE });
+  expect({ exitCode: mistyped.exitCode, output: mistyped.output }).toMatchObject({ exitCode: 1 });
+  expect(Bun.stripANSI(mistyped.output)).toContain("src/template/app.ts:2:14 - error TS2322");
 }, 120_000);
 
 test.each([

@@ -611,7 +611,9 @@ function* typeCheck(context: AuditContext): EffectGen<void, string, AuditCoreMod
     const exitCode = yield* runCheck({ command: tscCommand, args: typeChecking });
     if (exitCode !== 0) return yield* Effect.fail(`tsc exited ${exitCode}`);
   });
-  const strictness = Effect.gen(() => refuseRelaxedOptions({ rootDir: context.rootDir, tsconfig: resolve(context.rootDir, TSCONFIG_FILE) }));
+  const strictness = Effect.gen(() =>
+    refuseRelaxedOptions({ rootDir: context.rootDir, tsconfig: resolve(context.rootDir, TSCONFIG_FILE), maybeBuiltOwn: Option.none() }),
+  );
   yield* runEvery([included, ...(Option.isSome(maybeTsconfig) ? [strictness, Effect.gen(checkLeftOutFiles)] : [])]);
 }
 

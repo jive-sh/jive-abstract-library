@@ -1,7 +1,21 @@
-import { Data, type Option } from "effect";
+import { Data, type Option, Schema } from "effect";
 import type { EffectGen } from "effective-modules";
 import type { Repository } from "../../public/pipeline-context";
 import type { DeployPlan } from "../../public/deploy-plan";
+
+/** Registry chosen by the built manifest, when it overrides npm's configuration. */
+export const PublishConfig = Schema.Struct({
+  publishConfig: Schema.OptionFromOptionalKey(Schema.Struct({ registry: Schema.OptionFromOptionalKey(Schema.NonEmptyString) })),
+});
+
+export interface BaseTarball {
+  readonly spec: string;
+  readonly registry: Option.Option<string>;
+  /** A no-op plan has no packed artifact to compare with the registry. */
+  readonly maybeExpectedIntegrity: Option.Option<string>;
+}
+
+export type TarballProbe = { readonly kind: "platform" } | ({ readonly kind: "base" } & Pick<BaseTarball, "maybeExpectedIntegrity">);
 
 export interface PublishInput {
   readonly tarballPath: string;
@@ -63,13 +77,10 @@ export interface INpm {
    */
   setupPackageRegistry(input: SetupPackageRegistryInput): EffectGen<void>;
   publish(input: PublishInput): EffectGen<void, string>;
-  /**
-   * Whether `spec` (`<name>@<version>`) can be installed from `registry` yet: the registry lists the version
-   * and its tarball downloads. npm accepts a publish minutes before it does both. `registry` is the one the
-   * package publishes to; none means npm's configured registry. Every failure is reported as not yet, with
-   * its reason, since the caller retries.
-   */
-  availability(input: { readonly spec: string; readonly registry: Option.Option<string> }): EffectGen<Availability>;
+  /** Platform checks use HEAD. Base checks verify the entire response and fail on conflicting bytes. */
+  availability(input: { readonly spec: string; readonly registry: Option.Option<string> }, probe: TarballProbe): EffectGen<Availability, string>;
+  /** Wait for a complete download with the listed integrity and, after packing, the original bytes. Never publishes. */
+  waitForBase(input: BaseTarball): EffectGen<void, string>;
   /**
    * Whether `registry` lists `spec` (`<name>@<version>`): the registry the package publishes to, or npm's
    * configured one when none is given. A missing package and a missing version are both false; anything but
@@ -84,7 +95,7 @@ export interface INpm {
   publishedIntegrity(input: { readonly spec: string; readonly registry: Option.Option<string> }): EffectGen<Option.Option<string>, string>;
   /**
    * What publishing `<name>@<version>` to `registry` would do: nothing for a private package, or when the registry
-   * already lists that version, since npm refuses to publish over it; otherwise a deploy whose URL is the version's npm
+   * already serves that version with its listed integrity; otherwise a deploy whose URL is the version's npm
    * page. Every package whose deploy publishes to npm plans with this, so a push without a version bump is skipped.
    */
   planRelease(input: PlanReleaseInput): EffectGen<DeployPlan, string>;

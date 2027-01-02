@@ -27,7 +27,7 @@ import { platformBinaryFile } from "../builder/impl";
 import { BASE_PACKAGE_DIR, PLATFORMS } from "../builder/interface";
 import { OSPlatformImpl } from "../os-platform/impl";
 import type { SpawnProcessInput } from "../os-platform/interface";
-import { CHANGE_HEADER, printFinding } from "./checks";
+import { CHANGE_HEADER, TAGGED_ENUM_CHECK_ENV, printFinding } from "./checks";
 import { ensureLintingBun, requireLintingBun, runBunTool } from "./shipped-bun";
 
 /**
@@ -67,9 +67,13 @@ const env = {
   [DELEGATED_AUDIT_ENV]: "1",
 };
 
-function run(input: { readonly cmd: ReadonlyArray<string>; readonly cwd: string }) {
-  const result = Bun.spawnSync([...input.cmd], { cwd: input.cwd, env });
+function runWithEnv(input: { readonly cmd: ReadonlyArray<string>; readonly cwd: string; readonly extraEnv: Readonly<Record<string, string>> }) {
+  const result = Bun.spawnSync([...input.cmd], { cwd: input.cwd, env: { ...env, ...input.extraEnv } });
   return { exitCode: result.exitCode, output: `${result.stdout.toString()}\n${result.stderr.toString()}` };
+}
+
+function run(input: { readonly cmd: ReadonlyArray<string>; readonly cwd: string }) {
+  return runWithEnv({ ...input, extraEnv: {} });
 }
 
 /** Populates an installed copy of the base package in scratch when `dist/base/` was built on another CI matrix leg. */
@@ -2077,3 +2081,36 @@ test("the linter and the formatter leave out the same generated files", () => {
   // The formatter's other patterns limit it to JavaScript and TypeScript.
   expect(fmt.ignorePatterns.filter((pattern) => pattern.startsWith("**/"))).toEqual([...lint.ignorePatterns]);
 });
+
+testBuilt(
+  "checks exported closed-case contracts for Data.TaggedEnum when JIVE_CHECK_TAGGED_ENUMS=1 is set and leaves existing contracts untouched by default",
+  () => {
+    const dir = makePackage({
+      "src/outcome.ts": [
+        `export type CiStepOutcome = "success" | "failure" | "cancelled";`,
+        `export interface CiStepTiming {`,
+        `  readonly step: string;`,
+        `  readonly outcome: CiStepOutcome;`,
+        `}`,
+        ``,
+      ].join("\n"),
+    });
+    expect(audit(dir)).toMatchObject({ exitCode: 0 });
+    const checked = runWithEnv({ cmd: ["bun", "run", "jive:cicd:audit"], cwd: dir, extraEnv: { [TAGGED_ENUM_CHECK_ENV]: "1" } });
+    expect(checked).toMatchObject({ exitCode: 1 });
+    expect(checked.output).toContain("tagged-enum-contract");
+    expect(checked.output).toContain("at src/outcome.ts:1:13");
+
+    const taggedDir = makePackage({
+      "src/outcome.ts": [
+        `import { Data } from "effect";`,
+        `export type CiStepOutcome = Data.TaggedEnum<{ readonly Success: {}; readonly Failure: {}; readonly Cancelled: {} }>;`,
+        `export const CiStepOutcome = Data.taggedEnum<CiStepOutcome>();`,
+        ``,
+      ].join("\n"),
+    });
+    const taggedChecked = runWithEnv({ cmd: ["bun", "run", "jive:cicd:audit"], cwd: taggedDir, extraEnv: { [TAGGED_ENUM_CHECK_ENV]: "1" } });
+    expect(taggedChecked).toMatchObject({ exitCode: 0 });
+  },
+  AUDIT_TIMEOUT_MS,
+);

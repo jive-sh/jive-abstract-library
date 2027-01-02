@@ -27,6 +27,12 @@ export interface CheckedPackage extends PackageFiles {
   readonly typedProblems: TypedProblemsOnce;
 }
 
+/** Opt-in env var enabling the `tagged-enum-contract` check during the staged adoption window. */
+export const TAGGED_ENUM_CHECK_ENV = "JIVE_CHECK_TAGGED_ENUMS";
+
+const isTaggedEnumCheckEnabled = (maybeValue: Option.Option<string>): boolean =>
+  Option.exists(maybeValue, (value) => value === "1" || value.toLowerCase() === "true");
+
 /**
  * What the type-aware rules find in the package's typed files, with the Convex query rules when package.json declares convex,
  * worked out the first time it is asked for and then remembered.
@@ -39,7 +45,8 @@ export const rememberTypedProblems = (input: {
   Effect.cached(
     Effect.gen(function* () {
       const withConvex = yield* declaresConvex(input.rootDir);
-      return yield* findTypedProblems({ rootDir: input.rootDir, files: typedFilesOf(input), withConvex });
+      const withTaggedEnums = isTaggedEnumCheckEnabled(yield* (yield* libraryModules.OSPlatform).readEnv(TAGGED_ENUM_CHECK_ENV));
+      return yield* findTypedProblems({ rootDir: input.rootDir, files: typedFilesOf(input), withConvex, withTaggedEnums });
     }),
   );
 
